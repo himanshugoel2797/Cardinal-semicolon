@@ -14,6 +14,7 @@
 #   ACCEL=auto|kvm|tcg
 #   SMP=2           guest CPU count
 #   HOST_PORT=1337  host UDP port forwarded to guest 10.0.2.15:1337
+#   UPLOAD_PORT=1338 host UDP port forwarded to guest 10.0.2.15:1338
 #   BOOT_WAIT=20    max seconds to wait for CoreNetDebug to come up
 #   LOG=path        serial log file (default build/net-serial.log)
 #   EXTRA="..."     extra qemu args
@@ -26,6 +27,7 @@ MACHINE="${MACHINE:-q35}"
 ACCEL="${ACCEL:-auto}"
 SMP="${SMP:-2}"
 HOST_PORT="${HOST_PORT:-1337}"
+UPLOAD_PORT="${UPLOAD_PORT:-1338}"
 BOOT_WAIT="${BOOT_WAIT:-20}"
 LOG="${LOG:-$REPO_ROOT/build/net-serial.log}"
 EXTRA="${EXTRA:-}"
@@ -54,7 +56,7 @@ qemu-system-x86_64 \
   -vga std -display none \
   -no-reboot -no-shutdown \
   -serial file:"$LOG" \
-  -netdev "user,id=n0,hostfwd=udp:127.0.0.1:${HOST_PORT}-10.0.2.15:1337" \
+  -netdev "user,id=n0,hostfwd=udp:127.0.0.1:${HOST_PORT}-10.0.2.15:1337,hostfwd=udp:127.0.0.1:${UPLOAD_PORT}-10.0.2.15:1338" \
   -device virtio-net-pci,netdev=n0 \
   $EXTRA >/dev/null 2>&1 &
 qpid=$!
@@ -104,5 +106,26 @@ if [ "$PY_STATUS" -ne 0 ]; then
   echo "[run-net] RESULT: FAIL" >&2
   exit 1
 fi
+
+echo "[run-net] testing reliable blob upload (RDT) to 127.0.0.1:${UPLOAD_PORT} -> guest 10.0.2.15:1338"
+tmp_blob="$(mktemp)"
+trap 'rm -f "$tmp_blob"; cleanup' EXIT
+printf 'cardinal rdt network selftest payload 0123456789abcdef\n' > "$tmp_blob"
+set +e
+upload_out="$(python3 "$REPO_ROOT/scripts/cardinal-net.py" upload 127.0.0.1 --port "$UPLOAD_PORT" --name net-selftest.txt --file "$tmp_blob" --timeout 2 --retries 4 2>&1)"
+upload_status=$?
+set -e
+echo "$upload_out"
+if [ "$upload_status" -ne 0 ]; then
+  echo "[run-net] RESULT: FAIL (RDT upload failed)" >&2
+  exit 1
+fi
+digest="$(printf '%s\n' "$upload_out" | sed -n 's/.*digest=0x\([0-9a-f]*\).*/\1/p' | tail -1)"
+if [ -z "$digest" ] || ! grep -aq "upload complete: name='net-selftest.txt'.*digest=0x${digest}" "$LOG"; then
+  echo "[run-net] RESULT: FAIL (guest did not report matching upload digest)" >&2
+  grep -a "CoreNetDebug" "$LOG" | tail -20 >&2 || true
+  exit 1
+fi
+echo "[run-net] guest confirmed upload digest=0x${digest}"
 echo "[run-net] RESULT: PASS"
 exit 0
