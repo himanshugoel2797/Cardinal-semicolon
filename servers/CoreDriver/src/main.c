@@ -5,6 +5,7 @@
  * https://opensource.org/licenses/MIT
  */
 
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -104,8 +105,21 @@ int module_init()
                 // decompress celf's elf section
                 ModuleHeader *hdr = (ModuleHeader *)mod_loc;
 
+                // The ELF is loaded in place, so its PROGBITS sections must land at
+                // their sh_addralign offsets. The initrd only guarantees 8-byte
+                // alignment for hdr->data; copy it to a 64-byte-aligned buffer like
+                // module_load() does for kernel modules (otherwise optimized module
+                // code can #GP on an aligned SSE move against .rodata).
+                enum { MOD_ALIGN = 64 };
+                uint8_t *raw = (uint8_t *)malloc((size_t)hdr->uncompressed_len + MOD_ALIGN);
+                if (raw == NULL)
+                    PANIC("[CoreDriver] module load buffer alloc failed.");
+                uint8_t *elf = (uint8_t *)(((uintptr_t)raw + (MOD_ALIGN - 1)) &
+                                           ~(uintptr_t)(MOD_ALIGN - 1));
+                memcpy(elf, hdr->data, hdr->uncompressed_len);
+
                 int (*entry_pt)() = NULL;
-                if (elf_load(hdr->data, hdr->uncompressed_len, &entry_pt))
+                if (elf_load(elf, hdr->uncompressed_len, &entry_pt))
                     PANIC("[CoreDriver] Elf load failed");
 
                 int (*entry_pt_real)(void *) = (int (*)(void *))entry_pt;

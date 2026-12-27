@@ -8,7 +8,13 @@ SET(ISA_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/kernel/inc/platform/x86_64/")
 # linker is driven through clang (not invoked directly) so it honours --target,
 # -nostdlib and friends.
 SET(ISA_TARGET "x86_64-elf")
-SET(ISA_LINKER_EXEC "clang --target=${ISA_TARGET} -fuse-ld=lld")
+# The driver phase must use a target triple clang recognizes as an ELF/Linux-like
+# toolchain so it drives lld directly. On non-x86_64 hosts (e.g. aarch64 conda
+# clang) the bare x86_64-elf triple falls back to invoking the host gcc as the
+# linker driver, which then rejects x86_64 flags such as -m64. The emitted object
+# format is the same x86_64 ELF; -nostdlib/-ffreestanding keep it bare-metal.
+SET(ISA_LINK_TARGET "x86_64-unknown-linux-gnu")
+SET(ISA_LINKER_EXEC "clang --target=${ISA_LINK_TARGET} -fuse-ld=lld")
 SET(ISA_ASM_COMPILER "clang")
 
 SET(ISA_C_FLAGS "--target=${ISA_TARGET} -g -fno-plt -fno-pic -fno-stack-protector -nostdinc -std=gnu11 -ffreestanding -Wall -Wextra -Wno-unused-label -Wno-unused-function -Wno-unused-but-set-variable -Wno-unused-but-set-parameter -Wno-unused-variable -Wno-trigraphs -Werror -mno-red-zone -mcmodel=large -mno-aes -mno-mmx -mno-pclmul -mno-sse -mno-sse2 -mno-sse3 -mno-sse4 -mno-sse4a -mno-fma4 -mno-ssse3")

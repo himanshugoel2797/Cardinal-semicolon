@@ -1,7 +1,6 @@
-#include <stdio.h>
-
-void main()
+// Minimal first userspace task placeholder.
+void main(void)
 {
-    while (1)
+    for (;;)
         ;
 }
