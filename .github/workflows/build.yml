@@ -37,6 +37,12 @@ jobs:
           ld.lld --version | head -1
           cmake --version | head -1
 
+      - name: Dispatch generator unit tests
+        run: python3 tools/dispatchgen/tests/test_dispatchgen.py
+
+      - name: Host unit tests
+        run: ./scripts/run-tests.sh
+
       - name: Build host tools (sign_exec)
         run: |
           cmake -S utils -B utils_build -G Ninja -DCMAKE_BUILD_TYPE=Debug
@@ -117,10 +123,18 @@ jobs:
           test -f build/ISO/os-test.iso
 
       # No /dev/kvm on GitHub runners, so force TCG and allow a generous timeout.
-      # The whole service stack plus the full in-OS test suite (~100 tests across
+      # The whole service stack plus the full in-OS test suite (~110 tests across
       # every Sys*/Core* module) is slow under TCG, so budget accordingly.
       - name: Run in-OS test suite
         run: ACCEL=tcg TIMEOUT=900 ./scripts/run-tests-qemu.sh
+
+      - name: Build network-test ISO
+        run: |
+          cmake --build build --target net-image
+          test -f build/ISO/os-net.iso
+
+      - name: Run QEMU network echo/RDT test
+        run: ACCEL=tcg BOOT_WAIT=180 ./scripts/run-net-qemu.sh
 
       - name: Upload serial log on failure
         if: failure()
