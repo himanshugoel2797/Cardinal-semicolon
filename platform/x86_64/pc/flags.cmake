@@ -57,6 +57,22 @@ COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-net.iso" "ISO/isodir"
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
 DEPENDS image)
 
+# DHCP network-test ISO: boots with cardinal.dhcp (no static IP) + CoreNetDebug.
+add_custom_target(dhcp-image
+COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_dhcp.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-dhcp.iso" "ISO/isodir"
+COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
+DEPENDS image)
+
+# Driver-port test ISO: boots with static QEMU slirp IP + CoreNetDebug. Driven
+# by scripts/run-drivers-qemu.sh with NVMe/virtio-blk/e1000/virtio-input/rng/
+# console/HDAudio devices attached.
+add_custom_target(drivers-image
+COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_drivers.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-drivers.iso" "ISO/isodir"
+COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
+DEPENDS image)
+
 # Local-only ISO for the death-test harness: boots with "cardinal.test
 # cardinal.harness". Driven by scripts/systest-harness.py; NOT used in web CI.
 add_custom_target(harness-image

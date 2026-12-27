@@ -22,6 +22,18 @@ Implemented so far on this branch:
   UDP echo and RDT upload pass. (`udp_bind`/`rdt_listen` still use direct
   callbacks until the event/capability model is added; moving servers out of
   ring 0 remains Phase 3/4.)
+- **Network stack completion**: `servers/CoreNetwork` now includes outbound ARP
+  resolution with cache aging, interface configuration/routing, DHCP client
+  (`cardinal.dhcp`), DNS A-record resolver, outbound ICMP echo, and an IPv4 TCP
+  stack (active/passive open, OOO reassembly, Go-Back-N retransmit, FIN/TIME-WAIT)
+  with SysTest suites. QEMU live checks cover static-IP and DHCP-booted UDP echo +
+  RDT upload, and TCP loopback/retransmit tests pass in-OS.
+- **Driver ports**: ported the June Lisp-only drivers back to C: NVMe,
+  e1000/e1000e, virtio-blk, virtio-input (keyboard + absolute tablet), virtio-rng,
+  virtio-console, and the HDAudio playback/endpoint/volume path with CoreAudio
+  registry integration. `CoreDriver` now iterates PCI devices and binds the first
+  matching `devices.txt` rule per device; `virtio_common` BAR mapping no longer
+  drops low address bits (which previously aliased unaligned virtio BARs).
 
 ## 1. Current state / baseline
 

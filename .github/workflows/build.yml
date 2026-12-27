@@ -136,6 +136,24 @@ jobs:
       - name: Run QEMU network echo/RDT test
         run: ACCEL=tcg BOOT_WAIT=180 ./scripts/run-net-qemu.sh
 
+      - name: Build DHCP-test ISO
+        run: |
+          cmake --build build --target dhcp-image
+          test -f build/ISO/os-dhcp.iso
+
+      - name: Run QEMU DHCP network test
+        run: |
+          ACCEL=tcg BOOT_WAIT=180 WAIT_PATTERN='\[CoreNetwork\] DHCP bound' \
+            ISO=build/ISO/os-dhcp.iso ./scripts/run-net-qemu.sh
+
+      - name: Build driver-test ISO
+        run: |
+          cmake --build build --target drivers-image
+          test -f build/ISO/os-drivers.iso
+
+      - name: Run QEMU driver-port test
+        run: ACCEL=tcg BOOT_WAIT=180 ./scripts/run-drivers-qemu.sh
+
       - name: Upload serial log on failure
         if: failure()
         uses: actions/upload-artifact@v4

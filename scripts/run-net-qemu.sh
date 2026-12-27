@@ -15,7 +15,8 @@
 #   SMP=2           guest CPU count
 #   HOST_PORT=1337  host UDP port forwarded to guest 10.0.2.15:1337
 #   UPLOAD_PORT=1338 host UDP port forwarded to guest 10.0.2.15:1338
-#   BOOT_WAIT=20    max seconds to wait for CoreNetDebug to come up
+#   BOOT_WAIT=20    max seconds to wait for the service to come up
+#   WAIT_PATTERN=regex serial marker to wait for (default CoreNetDebug enabled)
 #   LOG=path        serial log file (default build/net-serial.log)
 #   EXTRA="..."     extra qemu args
 set -uo pipefail
@@ -29,6 +30,7 @@ SMP="${SMP:-2}"
 HOST_PORT="${HOST_PORT:-1337}"
 UPLOAD_PORT="${UPLOAD_PORT:-1338}"
 BOOT_WAIT="${BOOT_WAIT:-20}"
+WAIT_PATTERN="${WAIT_PATTERN:-\[CoreNetDebug\] enabled}"
 LOG="${LOG:-$REPO_ROOT/build/net-serial.log}"
 EXTRA="${EXTRA:-}"
 
@@ -63,17 +65,17 @@ qpid=$!
 cleanup() { kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true; }
 trap cleanup EXIT
 
-echo "[run-net] waiting up to ${BOOT_WAIT}s for CoreNetDebug..."
+echo "[run-net] waiting up to ${BOOT_WAIT}s for /${WAIT_PATTERN}/..."
 deadline=$((SECONDS + BOOT_WAIT))
 while [ "$SECONDS" -lt "$deadline" ]; do
-  if grep -q "\[CoreNetDebug\] enabled" "$LOG" 2>/dev/null; then
+  if grep -aqE "$WAIT_PATTERN" "$LOG" 2>/dev/null; then
     break
   fi
   sleep 0.25
 done
 
-if ! grep -q "\[CoreNetDebug\] enabled" "$LOG" 2>/dev/null; then
-  echo "[run-net] FAIL: CoreNetDebug did not enable (boot hang/panic?)" >&2
+if ! grep -aqE "$WAIT_PATTERN" "$LOG" 2>/dev/null; then
+  echo "[run-net] FAIL: service did not come up (boot hang/panic?)" >&2
   tail -60 "$LOG" >&2
   exit 1
 fi

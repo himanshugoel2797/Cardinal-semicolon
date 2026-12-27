@@ -52,34 +52,59 @@ Possible values for ARCH:
 Possible values for PLATFORM:
 - "pc"
 
+## Network stack
+
+`servers/CoreNetwork` implements Ethernet framing, IPv4 (checksums, routing via
+netmask/gateway), ARP (reply + outbound resolution with cache aging), ICMP echo
+request/reply, UDP (bind/send/receive), RDT reliable delivery over UDP, a DHCP
+client (`cardinal.dhcp` cmdline), a DNS A-record resolver, and an IPv4 TCP stack
+(active/passive open, in-order delivery with out-of-order reassembly, Go-Back-N
+retransmission, FIN/TIME-WAIT teardown). CoreNetDebug exposes cmdline-gated UDP
+echo (1337) and RDT upload (1338) endpoints.
+
 ## Device Support Status
 
-### AHCI
-Port from Cardinal, on-hold until object model is fully fleshed out.
+### Storage
+- **AHCI**: controller bring-up, port init, IRQ handling.
+- **NVMe**: controller + admin/IO queues, IDENTIFY, PRP reads/writes, registers
+  namespaces with CoreStorage.
+- **virtio-blk**: single request queue, 3-descriptor chain, registers with
+  CoreStorage.
+- **USB mass storage**: registers with CoreStorage.
 
-### Intel HD Graphics
-Studying PRMs and testing display initialization and mode set for Haswell.
+### Networking
+- **e1000 / e1000e**: legacy descriptor rings for 82540EM and 82574L, MSI or
+  polling RX pump, registers with CoreNetwork.
+- **VirtioNet**: virtio-net with RX/TX queues and MSI/poll task.
+- **RTL8139 / RTL8169**: register with CoreNetwork.
+- **Intel WiFi**: firmware/device scaffolding, no full 802.11 stack yet.
 
-### Intel HD Audio
-Node enumeration working, path-finding and CoreAudio development to go.
+### Display / Input
+- **Linear framebuffer**: fallback display registered with CoreDisplay.
+- **VirtioGpu**: virtio-gpu scanout registered with CoreDisplay.
+- **Intel HD Graphics**: Haswell/Ironlake scaffolding.
+- **PS/2**: keyboard + mouse register with CoreInput.
+- **USB HID**: keyboard/mouse over USB.
+- **VirtioInput**: keyboard, mouse, and absolute tablet register with CoreInput.
 
-### Intel WiFi
-No driver code yet, studying FreeBSD iwm driver and 802.11 specification. Expecting to start work after Network stack is minimally functional.
+### Audio
+- **Intel HDAudio**: controller reset, CORB/RIRB, codec graph/endpoint
+  enumeration, playback stream + tone path, volume/mute, jack/state polling,
+  registers cards with CoreAudio.
+- **USB Audio**: not yet ported.
 
-### Linear Framebuffer
-Driver implemented, acts as fallback display driver.
+### Misc
+- **VirtioRng**: entropy source (`virtio_rng_bytes`).
+- **VirtioConsole**: single-port RX/TX console with banner and poll task.
+- **USB UHCI / EHCI / xHCI**: host controllers + HID/hub/storage/serial class
+  drivers.
 
-### PS/2
-Keyboard support working, Mouse support bugged. Does not register to CoreInput yet.
+## Microkernel transition
 
-### RTL8169
-WIP, Minimum required functionality for all RTL8169 based NICs.
-
-### RTL8139
-Development dropped due to lack of MSI support.
-
-### VirtioGpu
-Works if not used in conjunction with VirtioNet, registers properly with CoreDisplay. 3d Acceleration not available yet.
-
-### VirtioNet
-Works if not used in conjunction with VirtioGpu, registers with CoreNetwork.
+- `modules/SysIPC` provides capability handles, per-task capability tables, and
+  named endpoints with generated dispatch tables.
+- `tools/dispatchgen/dispatchgen.py` generates C request/reply structs, client
+  stubs, and server dispatch tables from `.iface` IDL.
+- `servers/inc/CoreNetwork/corenetwork.iface` wraps the CoreNetwork UDP-send API;
+  CoreNetDebug uses the generated client stub.
+- See `docs/architecture/microkernel-transition.md` for the phased plan.
