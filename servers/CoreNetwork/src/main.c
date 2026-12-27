@@ -14,6 +14,7 @@ extern list_t interface_list;
 extern int devIDs[network_device_type_count];
 
 void corenetwork_register_tests(void);
+cs_error corenetwork_ipc_init(void);
 
 int module_init() {
 
@@ -24,6 +25,11 @@ int module_init() {
         devIDs[i] = 0;
 
     corenetwork_register_tests();
+
+    // Publish the generated SysIPC dispatch table for service clients.
+    cs_error ipc_err = corenetwork_ipc_init();
+    if (ipc_err != CS_OK)
+        DEBUG_PRINT("[CoreNetwork] SysIPC endpoint registration failed\r\n");
 
     return 0;
 }

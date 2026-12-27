@@ -11,6 +11,8 @@
 #include "boot_information.h"
 #include "CoreNetwork/udp.h"
 #include "CoreNetwork/rdt.h"
+#include "SysIPC/ipc.h"
+#include "corenetwork_iface.h"
 
 // CoreNetDebug -- an optional, cmdline-gated network debug endpoint built on the
 // general UDP + RDT facilities CoreNetwork exports. It gives a swap-free, far-
@@ -32,10 +34,39 @@ static void echo_handler(void *ctx, void *iface, uint32_t src_ip,
                          const uint8_t *src_mac, uint16_t src_port,
                          uint16_t dst_port, const void *payload, int len) {
     (void)ctx;
-    (void)src_ip;
-    // Bounce the payload back to where it came from (responder-driven: we reply
-    // to the captured src_mac, so no ARP resolution is needed).
-    udp_send_to(iface, src_ip, src_mac, dst_port, src_port, payload, len);
+    // Bounce the payload back to where it came from through the CoreNetwork
+    // SysIPC service interface (generated client stub + dispatch table). In
+    // stage 1 this still runs in kernel space; the same call becomes a real
+    // cross-address-space IPC when CoreNetwork moves to its own task.
+    ipc_cap_t cap = IPC_CAP_INVALID;
+    if (ipc_endpoint_lookup("corenetwork", &cap) != CS_OK) {
+        DEBUG_PRINT("[CoreNetDebug] corenetwork endpoint unavailable\r\n");
+        return;
+    }
+
+    corenetwork_udp_send_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.iface = (uint64_t)(uintptr_t)iface;
+    req.dst_ip = src_ip;
+    memcpy(req.dst_mac, src_mac, 6);
+    req.src_port = dst_port;
+    req.dst_port = src_port;
+
+    if (len < 0)
+        len = 0;
+    if (len > (int)sizeof(req.payload))
+        len = (int)sizeof(req.payload);
+    req.payload_len = (uint16_t)len;
+    if (len > 0 && payload != NULL)
+        memcpy(req.payload, payload, (size_t)len);
+
+    corenetwork_udp_send_rep_t rep;
+    memset(&rep, 0, sizeof(rep));
+    cs_error err = corenetwork_udp_send(cap, &req, &rep);
+    if (err != CS_OK || rep.status != 0) {
+        DEBUG_PRINT("[CoreNetDebug] udp_send via SysIPC failed\r\n");
+    }
+    ipc_cap_release(cap);
 }
 
 static void on_upload(void *ctx, void *iface, uint32_t src_ip,

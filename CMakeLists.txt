@@ -50,6 +50,37 @@ ENABLE_LANGUAGE(ASM)
 SET(KERN_STDLIB_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/common/inc")
 #TARGET_INCLUDE_DIRECTORIES(${CELF_NAME}.celf SYSTEM PUBLIC "${KERN_STDLIB_INCLUDE_DIR}")
 
+# Host-side C dispatch-table generator for SysIPC interfaces. Generated files
+# live under build/generated and are compiled into the server module; clients
+# include the generated header from the same directory.
+FIND_PACKAGE(Python3 COMPONENTS Interpreter REQUIRED)
+SET(DISPATCHGEN "${CMAKE_CURRENT_SOURCE_DIR}/tools/dispatchgen/dispatchgen.py")
+SET(GENERATED_IPC_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+FILE(MAKE_DIRECTORY "${GENERATED_IPC_DIR}")
+ADD_CUSTOM_COMMAND(
+    OUTPUT "${GENERATED_IPC_DIR}/corenetwork_iface.h" "${GENERATED_IPC_DIR}/corenetwork_iface.c"
+    COMMAND "${Python3_EXECUTABLE}" "${DISPATCHGEN}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/servers/inc/CoreNetwork/corenetwork.iface"
+            --header "${GENERATED_IPC_DIR}/corenetwork_iface.h"
+            --source "${GENERATED_IPC_DIR}/corenetwork_iface.c"
+    DEPENDS "${DISPATCHGEN}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/servers/inc/CoreNetwork/corenetwork.iface"
+    COMMENT "Generating CoreNetwork IPC dispatch table"
+    VERBATIM)
+ADD_CUSTOM_COMMAND(
+    OUTPUT "${GENERATED_IPC_DIR}/ipc_test_iface.h" "${GENERATED_IPC_DIR}/ipc_test_iface.c"
+    COMMAND "${Python3_EXECUTABLE}" "${DISPATCHGEN}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/modules/SysIPC/test/ipc_test.iface"
+            --header "${GENERATED_IPC_DIR}/ipc_test_iface.h"
+            --source "${GENERATED_IPC_DIR}/ipc_test_iface.c"
+    DEPENDS "${DISPATCHGEN}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/modules/SysIPC/test/ipc_test.iface"
+    COMMENT "Generating SysIPC test interface dispatch table"
+    VERBATIM)
+ADD_CUSTOM_TARGET(ipc_interfaces ALL
+    DEPENDS "${GENERATED_IPC_DIR}/corenetwork_iface.h" "${GENERATED_IPC_DIR}/corenetwork_iface.c"
+            "${GENERATED_IPC_DIR}/ipc_test_iface.h" "${GENERATED_IPC_DIR}/ipc_test_iface.c")
+
 #Build common
 ADD_SUBDIRECTORY("${CMAKE_CURRENT_SOURCE_DIR}/common") 
 

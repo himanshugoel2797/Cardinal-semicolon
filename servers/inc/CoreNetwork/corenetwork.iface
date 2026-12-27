@@ -1,0 +1,11 @@
+# CoreNetwork service interface (microkernel transition stage 1).
+#
+# The server (servers/CoreNetwork) registers this dispatch table with SysIPC and
+# clients call the generated stubs. In stage 1 the `iface` field carries the
+# in-kernel interface handle as an opaque u64; when CoreNetwork moves to its own
+# address space this becomes a capability handle and no raw pointer crosses the
+# boundary.
+interface corenetwork version 1 {
+    op udp_send(in u64 iface, in u32 dst_ip, in bytes dst_mac[6], in u16 src_port, in u16 dst_port, in u16 payload_len, in bytes payload[1500], out i32 status);
+    op ping(out u32 version);
+}
