@@ -79,3 +79,7 @@ CMakeSettings.json
 /.cache/
 .claude/
 tests_build/
+
+# Python bytecode
+__pycache__/
+*.pyc
