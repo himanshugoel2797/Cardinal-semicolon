@@ -48,6 +48,15 @@ COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-test.iso" "ISO/isodir"
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
 DEPENDS image)
 
+# Network-test ISO: boots with cardinal.ip=10.0.2.15 (QEMU slirp) and
+# cardinal.netdbg (CoreNetDebug echo 1337 / upload 1338). Driven by
+# scripts/run-net-qemu.sh.
+add_custom_target(net-image
+COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_net.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-net.iso" "ISO/isodir"
+COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
+DEPENDS image)
+
 # Local-only ISO for the death-test harness: boots with "cardinal.test
 # cardinal.harness". Driven by scripts/systest-harness.py; NOT used in web CI.
 add_custom_target(harness-image
