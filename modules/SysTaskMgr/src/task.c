@@ -28,6 +28,10 @@
 
 #define MAX_CORES 256
 
+#define USER_ADDR_LIMIT ((uintptr_t)1 << 47)
+#define KERNEL_ADDR_MIN ((uintptr_t)0xffff800000000000ULL)
+#define TASK_MAX_MAP_SIZE GiB(1)
+
 // thread/process id allocator
 static _Atomic cs_id cur_id = 1;
 
@@ -69,6 +73,126 @@ static TLS core_desc_t *tls_core_descs(void)
     int off = core_descs_off;
     local_spinlock_unlock(&core_descs_off_lock);
     return (TLS core_desc_t *)mp_tls_get(off);
+}
+
+static process_desc_t *current_task(void)
+{
+    if (core_descs == NULL)
+        return NULL;
+    return core_descs->cur_task;
+}
+
+static bool caller_is_kernel(void)
+{
+    process_desc_t *cur = current_task();
+    return (cur == NULL) || ((cur->permissions & task_permissions_kernel) != 0);
+}
+
+// A task may only be manipulated by the kernel, itself, or the task that
+// created it. This keeps user-mode syscalls from touching idle/servicescript or
+// another process's descriptors.
+static bool task_caller_allowed(process_desc_t *target)
+{
+    if (target == NULL)
+        return false;
+    process_desc_t *cur = current_task();
+    if (cur == NULL)
+        return true;
+    if ((cur->permissions & task_permissions_kernel) != 0)
+        return true;
+    if ((target->permissions & task_permissions_kernel) != 0)
+        return false;
+    if (cur->id == target->id)
+        return true;
+    return (target->owner_id != 0) && (target->owner_id == cur->id);
+}
+
+// Validate that [addr, addr+len) is canonical and mapped in the task's address
+// space (or the shared kernel map for kernel addresses). There is no per-page
+// read/write query exposed by vmem; callers must keep accesses bounded to the
+// validated range.
+static bool validate_mapped_range(process_desc_t *task, uintptr_t addr, size_t len)
+{
+    if (len == 0 || addr == 0)
+        return false;
+    if (addr + len < addr)
+        return false;
+
+    if ((intptr_t)addr < 0)
+    {
+        if (addr < KERNEL_ADDR_MIN)
+            return false;
+        if ((intptr_t)(addr + len - 1) >= 0)
+            return false;
+    }
+    else
+    {
+        if (addr >= USER_ADDR_LIMIT || len > USER_ADDR_LIMIT - addr)
+            return false;
+    }
+
+    uintptr_t start = addr & ~(uintptr_t)(KiB(4) - 1);
+    uintptr_t last = (addr + len - 1) & ~(uintptr_t)(KiB(4) - 1);
+    vmem_t *vm = (task != NULL) ? task->mem : NULL;
+    for (uintptr_t p = start;; p += KiB(4))
+    {
+        intptr_t phys = 0;
+        if (vmem_virttophys(vm, (intptr_t)p, &phys) != CS_OK)
+            return false;
+        if (p >= last)
+            break;
+    }
+    return true;
+}
+
+// Validate a user-visible pointer: mapped and, when the task is a user task,
+// restricted to the lower canonical user half (never a kernel address).
+static bool validate_task_range(process_desc_t *task, uintptr_t addr, size_t len, bool write)
+{
+    (void)write;
+    if (task != NULL && (task->permissions & task_permissions_kernel) == 0 &&
+        (intptr_t)addr < 0)
+        return false;
+    return validate_mapped_range(task, addr, len);
+}
+
+static bool copy_task_string(process_desc_t *task, const char *src, char *dst, size_t dst_len)
+{
+    if (src == NULL || dst == NULL || dst_len == 0)
+        return false;
+    for (size_t i = 0; i + 1 < dst_len; i++)
+    {
+        if (!validate_task_range(task, (uintptr_t)src + i, 1, false))
+            return false;
+        dst[i] = src[i];
+        if (dst[i] == '\0')
+            return true;
+    }
+    dst[dst_len - 1] = '\0';
+    return false;
+}
+
+static int task_vmem_flags(process_desc_t *task, task_map_perms_t perms)
+{
+    int map_perms = 0;
+    if (perms & task_map_perm_writeonly)
+        map_perms |= vmem_flags_rw;
+    if (perms & task_map_perm_execute)
+        map_perms |= vmem_flags_exec;
+    if (perms & task_map_perm_cachewritethrough)
+        map_perms |= vmem_flags_cachewritethrough;
+    else if (perms & task_map_perm_cachewriteback)
+        map_perms |= vmem_flags_cachewriteback;
+    else if (perms & task_map_perm_cachewritecomplete)
+        map_perms |= vmem_flags_cachewritecomplete;
+    else if (perms & task_map_perm_uncached)
+        map_perms |= vmem_flags_uncached;
+
+    if (task->permissions & task_permissions_kernel)
+        map_perms |= vmem_flags_kernel;
+    else
+        map_perms |= vmem_flags_user;
+    return map_perms;
 }
 
 // Insert a freshly-built task into core `idx`'s run queue.
@@ -137,24 +261,38 @@ static process_desc_t *find_task_locked(cs_id id)
 
 static cs_error create_task_core(const char *name, task_permissions_t perms, cs_id *id, int target_core)
 {
+    if (name == NULL || id == NULL)
+        return CS_INVALIDARG;
+    if (perms != task_permissions_none && perms != task_permissions_kernel)
+        return CS_INVALIDARG;
+
     cs_id alloc_id = cur_id++;
+    uint8_t *kernel_stack = NULL;
 
     //Create the process address space and add it to the list
     process_desc_t *proc_info = malloc(sizeof(process_desc_t));
-
-    DEBUG_PRINT("[SysTaskMgr] Process Created: ");
-    DEBUG_PRINT(name);
-    DEBUG_PRINT("\r\n");
     if (proc_info == NULL)
-    {
-        free(proc_info);
         return CS_OUTOFMEM;
-    }
 
     memset(proc_info, 0, sizeof(process_desc_t));
-    strncpy(proc_info->name, name, 256);
+    size_t name_len = 0;
+    while (name_len + 1 < TASK_NAME_LEN && name[name_len] != '\0')
+    {
+        proc_info->name[name_len] = name[name_len];
+        name_len++;
+    }
+    proc_info->name[name_len] = '\0';
+
+    DEBUG_PRINT("[SysTaskMgr] Process Created: ");
+    DEBUG_PRINT(proc_info->name);
+    DEBUG_PRINT("\r\n");
+
     proc_info->id = alloc_id;
     proc_info->lock = 0;
+    process_desc_t *creator = current_task();
+    proc_info->owner_id = (creator != NULL) ? creator->id : 0;
+    proc_info->state = task_state_uninitialized;
+    proc_info->permissions = perms;
 
     if (vmem_create(&proc_info->mem) != 0)
     {
@@ -162,16 +300,11 @@ static cs_error create_task_core(const char *name, task_permissions_t perms, cs_
         return CS_OUTOFMEM;
     }
 
-    *id = alloc_id;
-
-    proc_info->state = task_state_uninitialized;
-    proc_info->permissions = perms;
-
     //Allocate the kernel level stack
-    proc_info->kernel_stack = malloc(KERNEL_STACK_LEN);
-    if (proc_info->kernel_stack == NULL)
-        PANIC("[SysTaskMgr] Unexpected memory allocation failure.");
-    proc_info->kernel_stack += KERNEL_STACK_LEN;
+    kernel_stack = malloc(KERNEL_STACK_LEN);
+    if (kernel_stack == NULL)
+        goto fail;
+    proc_info->kernel_stack = kernel_stack + KERNEL_STACK_LEN;
 
     proc_info->user_stack = NULL;
     proc_info->syscall_data = NULL;
@@ -179,13 +312,15 @@ static cs_error create_task_core(const char *name, task_permissions_t perms, cs_
     if (perms == task_permissions_none)
     {
         proc_info->syscall_data = malloc(syscall_getfullstate_size());
+        if (proc_info->syscall_data == NULL)
+            goto fail;
         syscall_getdefaultstate(proc_info->syscall_data, proc_info->kernel_stack, proc_info->user_stack, NULL);
     }
 
     proc_info->fpu_state = malloc(fp_platform_getstatesize() + fp_platform_getalign());
     proc_info->fpu_state_unaligned = proc_info->fpu_state;
     if (proc_info->fpu_state == NULL)
-        PANIC("[SysTaskMgr] Unexpected memory allocation failure.");
+        goto fail;
 
     //Align the FPU state properly
     if ((uintptr_t)proc_info->fpu_state % fp_platform_getalign() != 0)
@@ -195,17 +330,29 @@ static cs_error create_task_core(const char *name, task_permissions_t perms, cs_
 
     proc_info->reg_state = malloc(mp_platform_getstatesize());
     if (proc_info->reg_state == NULL)
-        PANIC("[SysTaskMgr] Unexpected memory allocation failure.");
+        goto fail;
     mp_platform_getdefaultstate(proc_info->reg_state, proc_info->kernel_stack, NULL, NULL, NULL);
 
     //Assign to a core's run queue
     if (target_core < 0)
         target_core = pick_target_core();
+    if (target_core < 0 || target_core >= MAX_CORES)
+        target_core = 0;
     rq_insert(target_core, proc_info);
 
     process_count++;
-
+    *id = alloc_id;
     return CS_OK;
+
+fail:
+    free(proc_info->reg_state);
+    free(proc_info->fpu_state_unaligned);
+    free(proc_info->syscall_data);
+    free(kernel_stack);
+    if (proc_info->mem != NULL)
+        vmem_destroy(proc_info->mem);
+    free(proc_info);
+    return CS_OUTOFMEM;
 }
 
 cs_error task_create_kernel(const char *name, task_permissions_t perms, cs_id *id)
@@ -241,86 +388,171 @@ static void NORETURN kernel_entry_handler(void *handler, void *arg)
 
 cs_error task_start_kernel(cs_id id, void *handler, void *arg)
 {
-    if (handler != NULL)
+    if (handler == NULL)
+        return CS_INVALIDARG;
+
+    int cli_state = cli();
+    process_desc_t *iter = find_task_locked(id);
+    if (iter == NULL)
     {
-        int cli_state = cli();
-        process_desc_t *iter = find_task_locked(id);
-        if (iter != NULL)
+        sti(cli_state);
+        return CS_DNE;
+    }
+
+    if (!task_caller_allowed(iter))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+
+    bool caller_kernel = caller_is_kernel();
+    if (!caller_kernel)
+    {
+        // User callers may only start their own unstarted user task, with a
+        // handler that is actually mapped in that task's user address space.
+        if (iter->permissions != task_permissions_none ||
+            iter->state != task_state_uninitialized ||
+            !validate_task_range(iter, (uintptr_t)handler, 1, false))
         {
-            //Lock is held from find_task_locked
-            DEBUG_PRINT("[SysTaskMgr] Process Started: ");
-            DEBUG_PRINT(iter->name);
-            DEBUG_PRINT("\r\n");
-
-            if (iter->permissions == task_permissions_none)
-            {
-                iter->user_stack = (uint8_t *)0x100000000;
-                iter->user_stack += USER_STACK_LEN - sizeof(struct cardinal_program_setup_params);
-
-                uintptr_t pmem = physmem_alloc(0, 0, physmem_alloc_flags_data | physmem_alloc_flags_zero, USER_STACK_LEN);
-                if (pmem == PHYSMEM_NO_ALLOC)
-                    PANIC("[SysTaskMgr] Out of memory allocating user stack.");
-                iter->user_stack_phys = pmem;
-                vmem_map(iter->mem, (intptr_t)0x100000000, (intptr_t)pmem, USER_STACK_LEN, vmem_flags_cachewriteback | vmem_flags_rw | vmem_flags_user, 0);
-
-                iter->usersetup_params = (struct cardinal_program_setup_params *)vmem_phystovirt(iter->user_stack_phys + USER_STACK_LEN - sizeof(struct cardinal_program_setup_params), sizeof(struct cardinal_program_setup_params), vmem_flags_cachewriteback | vmem_flags_rw);
-                iter->usersetup_params->ver = 1;
-                iter->usersetup_params->page_size = KiB(4);
-                iter->usersetup_params->argc = 0;
-                iter->usersetup_params->pid = iter->id;
-                iter->usersetup_params->rng_seed = 0;
-                iter->usersetup_params->entry_point = (uintptr_t)handler;
-                iter->usersetup_params->envp = NULL;
-                iter->usersetup_params->argv = NULL;
-
-                //setup userspace transition
-                syscall_getdefaultstate(iter->syscall_data, iter->kernel_stack, iter->user_stack, (void *)handler);
-                mp_platform_getdefaultstate(iter->reg_state, iter->kernel_stack, (void *)syscall_touser, iter->user_stack, NULL); //Rebuild stack state
-            }
-            else
-            {
-                mp_platform_getdefaultstate(iter->reg_state, iter->kernel_stack, (void*)kernel_entry_handler, handler, arg); //Rebuild stack state
-            }
-            iter->state = task_state_pending; //Set task to initialized
-
             local_spinlock_unlock(&iter->lock);
             sti(cli_state);
-            return CS_OK;
+            return CS_INVALIDARG;
         }
-        sti(cli_state);
     }
-    return CS_UNKN;
+    else if (iter->permissions == task_permissions_none)
+    {
+        // Kernel callers starting a user task must still supply a mapped user
+        // entry point, not a kernel address.
+        if ((intptr_t)handler < 0 ||
+            !validate_task_range(iter, (uintptr_t)handler, 1, false))
+        {
+            local_spinlock_unlock(&iter->lock);
+            sti(cli_state);
+            return CS_INVALIDARG;
+        }
+    }
+
+    DEBUG_PRINT("[SysTaskMgr] Process Started: ");
+    DEBUG_PRINT(iter->name);
+    DEBUG_PRINT("\r\n");
+
+    if (iter->permissions == task_permissions_none)
+    {
+        uintptr_t pmem = physmem_alloc(0, 0, physmem_alloc_flags_data | physmem_alloc_flags_zero, USER_STACK_LEN);
+        if (pmem == PHYSMEM_NO_ALLOC)
+        {
+            local_spinlock_unlock(&iter->lock);
+            sti(cli_state);
+            return CS_OUTOFMEM;
+        }
+
+        cs_error map_err = vmem_map(iter->mem, (intptr_t)0x100000000, (intptr_t)pmem, USER_STACK_LEN,
+                                    vmem_flags_cachewriteback | vmem_flags_rw | vmem_flags_user, 0);
+        if (map_err != CS_OK)
+        {
+            physmem_free(pmem, USER_STACK_LEN);
+            local_spinlock_unlock(&iter->lock);
+            sti(cli_state);
+            return map_err;
+        }
+
+        iter->user_stack_phys = (intptr_t)pmem;
+        iter->user_stack = (uint8_t *)0x100000000;
+        iter->user_stack += USER_STACK_LEN - sizeof(struct cardinal_program_setup_params);
+
+        iter->usersetup_params = (struct cardinal_program_setup_params *)vmem_phystovirt(
+            iter->user_stack_phys + USER_STACK_LEN - sizeof(struct cardinal_program_setup_params),
+            sizeof(struct cardinal_program_setup_params), vmem_flags_cachewriteback | vmem_flags_rw);
+        iter->usersetup_params->ver = 1;
+        iter->usersetup_params->page_size = KiB(4);
+        iter->usersetup_params->argc = 0;
+        iter->usersetup_params->pid = iter->id;
+        iter->usersetup_params->rng_seed = 0;
+        iter->usersetup_params->entry_point = (uintptr_t)handler;
+        iter->usersetup_params->envp = NULL;
+        iter->usersetup_params->argv = NULL;
+
+        //setup userspace transition
+        syscall_getdefaultstate(iter->syscall_data, iter->kernel_stack, iter->user_stack, (void *)handler);
+        mp_platform_getdefaultstate(iter->reg_state, iter->kernel_stack, (void *)syscall_touser, iter->user_stack, NULL); //Rebuild stack state
+    }
+    else
+    {
+        mp_platform_getdefaultstate(iter->reg_state, iter->kernel_stack, (void*)kernel_entry_handler, handler, arg); //Rebuild stack state
+    }
+    iter->state = task_state_pending; //Set task to initialized
+
+    local_spinlock_unlock(&iter->lock);
+    sti(cli_state);
+    return CS_OK;
 }
 
 cs_error task_end_kernel(cs_id id)
 {
     int cli_state = cli();
     process_desc_t *iter = find_task_locked(id);
-    if (iter != NULL)
+    if (iter == NULL)
     {
-        //Lock is held from find_task_locked
-        DEBUG_PRINT("[SysTaskMgr] Process Exited: ");
-        DEBUG_PRINT(iter->name);
-        DEBUG_PRINT("\r\n");
+        sti(cli_state);
+        return CS_DNE;
+    }
 
-        iter->state = task_state_exited; //Set task to exited
-
+    if (!task_caller_allowed(iter))
+    {
         local_spinlock_unlock(&iter->lock);
         sti(cli_state);
-        return CS_OK;
+        return CS_DNE;
     }
+
+    //Lock is held from find_task_locked
+    DEBUG_PRINT("[SysTaskMgr] Process Exited: ");
+    DEBUG_PRINT(iter->name);
+    DEBUG_PRINT("\r\n");
+
+    iter->state = task_state_exited; //Set task to exited
+
+    local_spinlock_unlock(&iter->lock);
     sti(cli_state);
-    return CS_UNKN;
+    return CS_OK;
 }
 
 cs_error task_create_syscall(char *name, cs_id *id)
 {
-    return task_create_kernel(name, task_permissions_none, id);
+    if (name == NULL || id == NULL)
+        return CS_INVALIDARG;
+
+    process_desc_t *cur = current_task();
+    if (cur != NULL && (cur->permissions & task_permissions_kernel) == 0)
+    {
+        if (!validate_task_range(cur, (uintptr_t)id, sizeof(cs_id), true))
+            return CS_INVALIDARG;
+
+        char kname[TASK_NAME_LEN];
+        if (!copy_task_string(cur, name, kname, sizeof(kname)))
+            return CS_INVALIDARG;
+
+        cs_id new_id = 0;
+        cs_error err = task_create_kernel(kname, task_permissions_none, &new_id);
+        if (err != CS_OK)
+            return err;
+        *id = new_id;
+        return CS_OK;
+    }
+
+    cs_id new_id = 0;
+    cs_error err = task_create_kernel(name, task_permissions_none, &new_id);
+    if (err != CS_OK)
+        return err;
+    *id = new_id;
+    return CS_OK;
 }
 
 cs_error task_start_syscall(cs_id id, void (*handler)(void *arg), void *arg)
 {
-    return task_start_kernel(id, handler, arg);
+    if (handler == NULL)
+        return CS_INVALIDARG;
+    return task_start_kernel(id, (void *)handler, arg);
 }
 
 cs_error task_end_syscall()
@@ -337,16 +569,43 @@ cs_error task_end_syscall()
 
 cs_error openspecialset_syscall(uint32_t set_id, uint32_t *call_idx)
 {
-    int cli_state = cli();
-    syscall_set_syscallset(set_id, NULL);   //TODO: Add a global table of syscall sets to enable/disable
-    *call_idx = set_id;                     //TODO: This can change based on syscall set allocation scheme
-    sti(cli_state);
+    if (call_idx == NULL)
+        return CS_INVALIDARG;
+    if (set_id >= SYSCALL_SET_COUNT)
+        return CS_INVALIDARG;
+
+    process_desc_t *cur = current_task();
+    if (cur != NULL && (cur->permissions & task_permissions_kernel) == 0)
+    {
+        if (!validate_task_range(cur, (uintptr_t)call_idx, sizeof(uint32_t), true))
+            return CS_INVALIDARG;
+    }
+
+    void **set = syscall_get_syscallset((int)set_id);
+    if (set == NULL)
+    {
+        // Until a global table of special sets exists, expose the default
+        // dispatch table for a newly-opened set instead of storing NULL (which
+        // would panic on the next syscall through that set).
+        set = syscall_get_syscallset(CS_SYSCALLSET_DEFAULT);
+        if (set == NULL)
+            return CS_DNE;
+    }
+
+    cs_error err = syscall_set_syscallset((int)set_id, set);
+    if (err != CS_OK)
+        return err;
+
+    *call_idx = set_id;
     return CS_OK;
 }
 
-static cs_id alloc_descriptor(process_desc_t *pinfo, descriptor_type_t ntype)
+static cs_id alloc_descriptor(process_desc_t *pinfo, descriptor_type_t ntype, descriptor_entry_t **entry)
 {
     cs_id id = 0;
+
+    if (entry != NULL)
+        *entry = NULL;
 
     descriptor_entry_t *d = pinfo->descriptors;
 
@@ -355,9 +614,12 @@ static cs_id alloc_descriptor(process_desc_t *pinfo, descriptor_type_t ntype)
         if (i == MAX_DESCRIPTOR_COUNT - 1 && d[i].type == descriptor_type_unused_entry)
         {
             //Allocate a new descriptor table
+            descriptor_entry_t *sub = malloc(sizeof(descriptor_entry_t) * MAX_DESCRIPTOR_COUNT);
+            if (sub == NULL)
+                return (cs_id)-1;
+            memset(sub, 0, sizeof(descriptor_entry_t) * MAX_DESCRIPTOR_COUNT);
             d[i].type = descriptor_type_descriptor_entry;
-            d[i].desc_entry = malloc(sizeof(descriptor_entry_t) * MAX_DESCRIPTOR_COUNT);
-            memset(d[i].desc_entry, 0, sizeof(descriptor_entry_t) * MAX_DESCRIPTOR_COUNT);
+            d[i].desc_entry = sub;
         }
         if (d[i].type == descriptor_type_descriptor_entry)
         {
@@ -366,6 +628,8 @@ static cs_id alloc_descriptor(process_desc_t *pinfo, descriptor_type_t ntype)
             //sub-table's ids continue at id + i. Advance id and follow d[i]
             //BEFORE resetting i -- doing i=-1 first would read d[-1] (OOB) and
             //add -1 to id.
+            if (d[i].desc_entry == NULL)
+                return (cs_id)-1;
             id += i;
             d = d[i].desc_entry;
             i = -1;  //the loop's i++ makes this 0
@@ -375,12 +639,14 @@ static cs_id alloc_descriptor(process_desc_t *pinfo, descriptor_type_t ntype)
         {
             //Valid entry found
             d[i].type = ntype;
+            d[i].desc_entry = NULL;
+            if (entry != NULL)
+                *entry = &d[i];
             return id + i;
         }
     }
 
-    PANIC("[SysTaskMgr] Descriptor allocation failed.");
-    return -1;
+    return (cs_id)-1;
 }
 
 static descriptor_entry_t *read_descriptor(process_desc_t *pinfo, cs_id id)
@@ -395,6 +661,8 @@ static descriptor_entry_t *read_descriptor(process_desc_t *pinfo, cs_id id)
             //Follow the chain pointer (always the last slot) into the sub-table.
             //Advance base_id by the i real descriptors in this table and follow
             //d[i] BEFORE resetting i -- doing i=-1 first would read d[-1] (OOB).
+            if (d[i].desc_entry == NULL)
+                return NULL;
             base_id += i;
             d = d[i].desc_entry;
             i = -1;  //the loop's i++ makes this 0
@@ -407,15 +675,17 @@ static descriptor_entry_t *read_descriptor(process_desc_t *pinfo, cs_id id)
         }
     }
 
-    PANIC("[SysTaskMgr] Descriptor read failed.");
     return NULL;
 }
 
-static void
-free_descriptors(process_desc_t *pinfo, descriptor_entry_t *desc_table, cs_id base_id)
+//Tear down descriptors directly from the process's own table. This runs outside
+//rq_lock/t->lock (from the reclaim drain in idle_task), so it must not call
+//find_task_locked/task_unmap/task_freedescriptor (which would relock or, since
+//the task has been unlinked from its run queue, fail to find it).
+static void destroy_descriptors(process_desc_t *pinfo, descriptor_entry_t *desc_table)
 {
-    if ((pinfo == NULL) | (desc_table == NULL))
-        PANIC("[SysTaskMgr] Bad arguments to free_descriptors, memory may be corrupted.");
+    if (desc_table == NULL)
+        return;
 
     for (int i = 0; i < MAX_DESCRIPTOR_COUNT; i++)
     {
@@ -423,25 +693,48 @@ free_descriptors(process_desc_t *pinfo, descriptor_entry_t *desc_table, cs_id ba
         {
         case descriptor_type_map_entry:
         {
-            task_unmap(pinfo->id, base_id + i);
-            desc_table[i].desc_entry = NULL;
+            map_entry_t *me = desc_table[i].map_entry;
+            if (me != NULL)
+            {
+                if (pinfo->mem != NULL && me->sz != 0)
+                {
+                    vmem_unmap(pinfo->mem, me->vaddr, me->sz);
+                    // Kernel-half mappings are shared by every address space;
+                    // invalidate other cores before returning the frame.
+                    if (me->vaddr < 0)
+                        vmem_shootdown(me->vaddr, me->sz, -1);
+                }
+                if (me->is_owner && me->sz != 0)
+                    physmem_free(me->paddr, me->sz);
+                free(me);
+            }
+            desc_table[i].map_entry = NULL;
             desc_table[i].type = descriptor_type_unused_entry;
         }
         break;
         case descriptor_type_resource_entry:
         {
-            task_freedescriptor(pinfo->id, base_id + i);
+            resource_entry_t *re = desc_table[i].resource_entry;
+            if (re != NULL)
+            {
+                if (re->action != NULL)
+                    re->action(re->state);
+                free(re);
+            }
+            desc_table[i].resource_entry = NULL;
+            desc_table[i].type = descriptor_type_unused_entry;
         }
         break;
         case descriptor_type_descriptor_entry:
         {
-            if (desc_table[i].desc_entry != NULL)
+            descriptor_entry_t *sub = desc_table[i].desc_entry;
+            if (sub != NULL)
             {
-                free_descriptors(pinfo, desc_table[i].desc_entry, base_id + i);
-                free(desc_table[i].desc_entry);
-                desc_table[i].desc_entry = NULL;
-                desc_table[i].type = descriptor_type_unused_entry;
+                destroy_descriptors(pinfo, sub);
+                free(sub);
             }
+            desc_table[i].desc_entry = NULL;
+            desc_table[i].type = descriptor_type_unused_entry;
         }
         break;
         default:
@@ -450,12 +743,79 @@ free_descriptors(process_desc_t *pinfo, descriptor_entry_t *desc_table, cs_id ba
     }
 }
 
-//Free a task this core retired on a previous scheduler pass. Caller holds
-//rq_locks[self]. By now the core has switched onto another task's stack, so
-//reclaiming this task's kernel stack/reg_state/struct is safe. A task is only
-//ever created, scheduled, and freed by one owning core, so no other core can be
-//mid-iret on this stack -- the use-after-free this code used to race on is now
-//structurally impossible.
+static void destroy_task(process_desc_t *t)
+{
+    if (t->mem != NULL)
+    {
+        destroy_descriptors(t, t->descriptors);
+        if (t->user_stack != NULL)
+        {
+            // drain_reclaim only destroys tasks whose address space is no longer
+            // active on any core (active_apic == -1), so a local unmap is enough:
+            // no core can hold a stale translation for this PML4.
+            vmem_unmap(t->mem, 0x100000000, USER_STACK_LEN);
+            physmem_free(t->user_stack_phys, USER_STACK_LEN);
+        }
+        vmem_destroy(t->mem);
+        t->mem = NULL;
+    }
+
+    free(t->syscall_data);
+    free(t->fpu_state_unaligned);
+    free(t->reg_state);
+    if (t->kernel_stack != NULL)
+        free(t->kernel_stack - KERNEL_STACK_LEN);
+    free(t);
+    process_count--;
+}
+
+// Global reclaim list drained by the idle task with interrupts enabled and no
+// scheduler/task locks held, so descriptor teardown can safely unmap, shoot down
+// kernel mappings, free physical frames and run resource callbacks.
+static process_desc_t *reclaim_head = NULL;
+static int reclaim_lock = 0;
+
+static void enqueue_reclaim(process_desc_t *t)
+{
+    int cli_state = cli();
+    local_spinlock_lock(&reclaim_lock);
+    t->next = reclaim_head;
+    reclaim_head = t;
+    local_spinlock_unlock(&reclaim_lock);
+    sti(cli_state);
+}
+
+static void drain_reclaim(void)
+{
+    while (true)
+    {
+        int cli_state = cli();
+        local_spinlock_lock(&reclaim_lock);
+        process_desc_t *t = reclaim_head;
+        if (t == NULL)
+        {
+            local_spinlock_unlock(&reclaim_lock);
+            sti(cli_state);
+            return;
+        }
+        // Never tear down an address space still loaded on any core.
+        if (t->mem != NULL && vmem_active_apic(t->mem) >= 0)
+        {
+            local_spinlock_unlock(&reclaim_lock);
+            sti(cli_state);
+            return;
+        }
+        reclaim_head = t->next;
+        t->next = NULL;
+        local_spinlock_unlock(&reclaim_lock);
+        sti(cli_state);
+        destroy_task(t);
+    }
+}
+
+//Unlink a task this core retired and hand it to the idle-task reclaim drain.
+//Caller holds rq_locks[self]. By now the core has switched onto another task's
+//stack, so the task is no longer executing and can be reclaimed asynchronously.
 static void free_task(int self, process_desc_t *t)
 {
     //Unlink from this core's run queue.
@@ -477,45 +837,20 @@ static void free_task(int self, process_desc_t *t)
     //have unlinked it under that lock, no NEW holder of t->lock can appear. A
     //holder that found t just before the unlink may still be mid-call; acquiring
     //t->lock here drains that last in-flight holder. After this point t is on no
-    //queue and unreachable, so it is the final owner of the lock.
+    //queue and unreachable, so it is safe to queue it for deferred teardown.
     local_spinlock_lock(&t->lock);
-
-    if (t->mem != NULL)
-    {
-        free_descriptors(t, t->descriptors, 0); //Unmap/free all descriptor regions
-        if (t->syscall_data != NULL)
-            free(t->syscall_data);
-        if (t->user_stack != NULL)
-        {
-            //No vmem_shootdown needed here: t has exited, so its address space is
-            //no longer in any core's cr3 (the retiring core did a full cr3 flush
-            //switching away, and active_apic is -1). If a "destroy a live AS" path
-            //is ever added, it MUST shoot down before this physmem_free (see
-            //task_unmap) or another core could UAF the freed frame via a stale TLB.
-            vmem_unmap(t->mem, 0x100000000, USER_STACK_LEN);
-            physmem_free(t->user_stack_phys, USER_STACK_LEN);
-        }
-        vmem_destroy(t->mem);
-        free(t->fpu_state_unaligned);
-        free(t->reg_state);
-        free(t->kernel_stack - KERNEL_STACK_LEN);
-        t->mem = NULL;
-    }
-
-    //We never unlock t->lock: the struct is freed here and, per the unlink
-    //argument above, no other core can still hold or be waiting on it. The lock
-    //simply dies with the allocation.
-    free(t);
-    process_count--;
+    local_spinlock_unlock(&t->lock);
+    t->next = NULL;
+    enqueue_reclaim(t);
 }
 
 //Reap tasks that were ended (end_task) while NOT running -- i.e. exited while
 //pending/sleeping in this core's queue. The prev_dead path only frees a task
 //that exits while it is cur_task; an exited pending task is never re-selected
-//(task_runnable is false for it) and would otherwise leak and clog the queue
-//forever. Such a task is on no core's kernel stack (it was not running), so it
-//is safe to free immediately. `keep` is this core's cur_task, handled separately
-//via prev_dead -- never freed here. Caller holds rq_locks[self].
+//(task_runnable_locked is false for it) and would otherwise leak and clog the
+//queue forever. Such a task is on no core's kernel stack (it was not running),
+//so it is safe to hand off for reclaim. `keep` is this core's cur_task, handled
+//separately via prev_dead -- never freed here. Caller holds rq_locks[self].
 static void reap_exited(int self, process_desc_t *keep)
 {
     process_desc_t *t = run_queues[self];
@@ -528,53 +863,44 @@ static void reap_exited(int self, process_desc_t *keep)
     }
 }
 
-static bool task_runnable(process_desc_t *t)
+//Caller holds t->lock and rq_locks[self].
+static bool task_runnable_locked(process_desc_t *t)
 {
-    //Caller holds rq_locks[self]. We briefly take t->lock so that state and the
-    //state-discriminated union member (monitor_tgt / sleep_end share storage)
-    //are read as a consistent pair. Writers on another core mutate both under
-    //t->lock -- task_sleep/task_monitor reach into this queue via
-    //find_task_locked -- so without the lock this is a C11 data race and, worse,
-    //a stale `state` could be paired with the other union member's bytes. Lock
-    //order rq -> task matches find_task_locked, so it cannot deadlock; the
-    //scheduler has already released cur->lock before calling select_next.
-    local_spinlock_lock(&t->lock);
-    bool runnable;
     switch (t->state)
     {
     case task_state_pending:
-        runnable = true;
-        break;
+        return true;
     case task_state_suspended_monitor_mem_32:
-        runnable = (*t->monitor_tgt != t->monitor_value);
-        break;
+        return (t->monitor_tgt != NULL) && (*t->monitor_tgt != t->monitor_value);
     case task_state_sleep:
-        runnable = (timer_timestamp_ns() >= t->sleep_end);
-        break;
+        return timer_timestamp_ns() >= t->sleep_end;
     default:
-        runnable = false;
-        break;
+        return false;
     }
-    local_spinlock_unlock(&t->lock);
-    return runnable;
 }
 
 //Pick the next runnable task from this core's run queue: first the tasks after
 //the just-run one (round-robin fairness), then a full scan from the head. Caller
-//holds rq_locks[self]. Never returns NULL in practice -- every core owns an
-//always-runnable idle task.
+//holds rq_locks[self]. Returns with the selected task's ->lock held so the
+//scheduler can recheck/commit state atomically without a window where another
+//core could sleep or end it between selection and dispatch. Never returns NULL
+//in practice -- every core owns an always-runnable idle task.
 static process_desc_t *select_next(int self, process_desc_t *after)
 {
-    process_desc_t *t = (after != NULL) ? after->next : run_queues[self];
-    while (t != NULL)
+    for (int pass = 0; pass < 2; pass++)
     {
-        if (task_runnable(t))
-            return t;
-        t = t->next;
+        if (pass == 1 && after == NULL)
+            break;
+        process_desc_t *t = (pass == 0 && after != NULL) ? after->next : run_queues[self];
+        while (t != NULL)
+        {
+            local_spinlock_lock(&t->lock);
+            if (task_runnable_locked(t))
+                return t;
+            local_spinlock_unlock(&t->lock);
+            t = t->next;
+        }
     }
-    for (t = run_queues[self]; t != NULL; t = t->next)
-        if (task_runnable(t))
-            return t;
     return NULL;
 }
 
@@ -626,10 +952,10 @@ static void task_switch_handler(int irq)
     if (ntask == NULL)
         PANIC("[SysTaskMgr] Out of Processes!\r\n");
 
-    //switch to this task
+    //switch to this task; select_next returned with ntask->lock held and the
+    //runnable check already performed under that lock.
     core_descs->cur_task = ntask;
 
-    local_spinlock_lock(&ntask->lock);
     ntask->state = task_state_running;
     vmem_setactive(ntask->mem);             //Set virtual memory
     fp_platform_setstate(ntask->fpu_state); //Set fpu state
@@ -686,10 +1012,10 @@ static void task_yield_stage2(interrupt_register_state_t *mp_state){
     if (ntask == NULL)
         PANIC("[SysTaskMgr] Out of Processes!\r\n");
 
-    //switch to this task
+    //switch to this task; select_next returned with ntask->lock held and the
+    //runnable check already performed under that lock.
     core_descs->cur_task = ntask;
 
-    local_spinlock_lock(&ntask->lock);
     ntask->state = task_state_running;
     vmem_setactive(ntask->mem);             //Set virtual memory
     fp_platform_setstate(ntask->fpu_state); //Set fpu state
@@ -785,143 +1111,304 @@ void task_yield(){
 cs_error task_virttophys(cs_id id, intptr_t vaddr, intptr_t *phys)
 {
     if (phys == NULL)
-        return CS_UNKN;
+        return CS_INVALIDARG;
 
     int cli_state = cli();
     cs_error res_cs = CS_UNKN;
     process_desc_t *iter = find_task_locked(id);
-    if (iter != NULL)
+    if (iter == NULL)
     {
-        int res = vmem_virttophys(iter->mem, vaddr, phys);
-        if (res == 0)
-            res_cs = CS_OK;
-
-        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
     }
+    if (!task_caller_allowed(iter))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+    if (iter->permissions == task_permissions_none && vaddr < 0)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_INVALIDARG;
+    }
+
+    int res = vmem_virttophys(iter->mem, vaddr, phys);
+    if (res == 0)
+        res_cs = CS_OK;
+    else
+        res_cs = CS_DNE;
+
+    local_spinlock_unlock(&iter->lock);
     sti(cli_state);
     return res_cs;
 }
 
 cs_id task_current()
 {
+    if (core_descs == NULL || core_descs->cur_task == NULL)
+        return 0;
     return core_descs->cur_task->id;
 }
 
 cs_error task_monitor_noyield(cs_id id, uint32_t *tgt, uint32_t cur_val)
 {
     if (tgt == NULL)
-        return CS_UNKN;
+        return CS_INVALIDARG;
+    if (((uintptr_t)tgt & (sizeof(uint32_t) - 1)) != 0)
+        return CS_INVALIDARG;
 
     int cli_state = cli();
-    cs_error res_cs = CS_UNKN;
     process_desc_t *iter = find_task_locked(id);
-    if (iter != NULL)
+    if (iter == NULL)
     {
-        intptr_t phys_ptr = 0;
-        vmem_virttophys(iter->mem, (intptr_t)tgt, &phys_ptr);
-        iter->monitor_tgt = (uint32_t*)vmem_phystovirt(phys_ptr, 4, vmem_flags_uncached | vmem_flags_kernel);
-        iter->monitor_value = cur_val;
-        iter->state = task_state_suspended_monitor_mem_32;
-
-        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
     }
+    if (!task_caller_allowed(iter))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+
+    if (!validate_mapped_range(iter, (uintptr_t)tgt, sizeof(uint32_t)))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_INVALIDARG;
+    }
+
+    intptr_t phys_ptr = 0;
+    if (vmem_virttophys(iter->mem, (intptr_t)tgt, &phys_ptr) != CS_OK)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_INVALIDARG;
+    }
+
+    intptr_t alias = vmem_phystovirt(phys_ptr, sizeof(uint32_t), vmem_flags_uncached | vmem_flags_kernel);
+    if (alias == 0)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_INVALIDARG;
+    }
+
+    iter->monitor_tgt = (volatile uint32_t *)alias;
+    iter->monitor_value = cur_val;
+    iter->state = task_state_suspended_monitor_mem_32;
+
+    local_spinlock_unlock(&iter->lock);
     sti(cli_state);
-    return res_cs;
+    return CS_OK;
 }
 
 cs_error task_monitor(cs_id id, uint32_t *tgt, uint32_t cur_val)
 {
-    if (tgt == NULL)
-        return CS_UNKN;
-
-    int cli_state = cli();
-    task_monitor_noyield(id, tgt, cur_val);
+    cs_error err = task_monitor_noyield(id, tgt, cur_val);
+    if (err != CS_OK)
+        return err;
     task_yield();
-    sti(cli_state);
-    return CS_UNKN;
+    return CS_OK;
+}
+
+static bool ranges_overlap(intptr_t vaddr, size_t sz, intptr_t other, size_t osz)
+{
+    if (sz == 0 || osz == 0)
+        return false;
+    if ((vaddr < 0) != (other < 0))
+        return false;
+    uint64_t a = (uint64_t)vaddr;
+    uint64_t b = (uint64_t)other;
+    uint64_t ae = a + sz;
+    uint64_t be = b + osz;
+    if (ae < a || be < b)
+        return false;
+    return (a < be) && (b < ae);
+}
+
+static bool descriptor_ranges_overlap(descriptor_entry_t *table, intptr_t vaddr, size_t sz)
+{
+    if (table == NULL)
+        return false;
+    for (int i = 0; i < MAX_DESCRIPTOR_COUNT; i++)
+    {
+        if (table[i].type == descriptor_type_map_entry && table[i].map_entry != NULL)
+        {
+            if (ranges_overlap(vaddr, sz, table[i].map_entry->vaddr, table[i].map_entry->sz))
+                return true;
+        }
+        else if (table[i].type == descriptor_type_descriptor_entry)
+        {
+            if (descriptor_ranges_overlap(table[i].desc_entry, vaddr, sz))
+                return true;
+        }
+    }
+    return false;
 }
 
 cs_error task_map(cs_id id, const char *name, intptr_t vaddr, size_t sz, task_map_flags_t flags, task_map_perms_t owner_perms, task_map_perms_t child_perms, int child_count, cs_id *shmem_id)
 {
     if (shmem_id == NULL)
-        return CS_UNKN;
-
+        return CS_INVALIDARG;
     if (name == NULL && (flags & task_map_shared) != 0)  //shared mappings require a name
-        return CS_UNKN;
-
+        return CS_INVALIDARG;
     if ((flags & task_map_oneway) != 0 && (flags & task_map_shared) == 0) //oneway mapping is only valid with shared memory
-        return CS_UNKN;
-
+        return CS_INVALIDARG;
     if ((flags & task_map_oneuse) != 0 && (flags & task_map_shared) == 0) //oneuse mapping is only valid with shared memory
-        return CS_UNKN;
-
+        return CS_INVALIDARG;
+    if (((unsigned)flags & ~(unsigned)(task_map_oneway | task_map_shared | task_map_oneuse)) != 0)
+        return CS_INVALIDARG;
     if ((flags & task_map_shared) != 0)
-        PANIC("[SysTaskMgr] Shared memory not implemented.");
+        return CS_INVALIDARG; //TODO: handle shared memory tree
+
+    if (sz == 0 || (sz & (KiB(4) - 1)) != 0)
+        return CS_INVALIDARG;
+    if ((uint64_t)sz > TASK_MAX_MAP_SIZE)
+        return CS_INVALIDARG;
+    if (((uintptr_t)vaddr & (KiB(4) - 1)) != 0)
+        return CS_INVALIDARG;
+
+    process_desc_t *caller = current_task();
+    if (caller != NULL && (caller->permissions & task_permissions_kernel) == 0)
+    {
+        if (!validate_task_range(caller, (uintptr_t)shmem_id, sizeof(cs_id), true))
+            return CS_INVALIDARG;
+    }
 
     int cli_state = cli();
     process_desc_t *iter = find_task_locked(id);
-    if (iter != NULL)
+    if (iter == NULL)
     {
-        cs_id shmem_k_id = alloc_descriptor(iter, descriptor_type_map_entry);
-        descriptor_entry_t *d = read_descriptor(iter, shmem_k_id);
-        //Map memory region
-        d->type = descriptor_type_map_entry;
-        d->map_entry = malloc(sizeof(map_entry_t));
-        d->map_entry->vaddr = vaddr;
-        d->map_entry->paddr = 0;
-        d->map_entry->sz = sz;
-        d->map_entry->owner_perms = owner_perms;
-        d->map_entry->child_perms = child_perms;
-        d->map_entry->flags = flags;
-        d->map_entry->child_count = child_count;
-
-        if ((flags & task_map_shared) != 0)
-        {
-            if ((flags & task_map_oneway) != 0)
-            {
-                //oneway
-            }
-
-            if ((flags & task_map_oneuse) != 0)
-            {
-                //oneuse - unmapping doesn't release allowed map count
-            }
-            PANIC("[SysTaskMgr] Shared memory not implemented.");
-            //TODO: handle shared memory tree
-        }
-        else
-        {
-            int map_perms = 0;
-            if (owner_perms & task_map_perm_writeonly)
-                map_perms |= vmem_flags_rw;
-            if (owner_perms & task_map_perm_execute)
-                map_perms |= vmem_flags_exec;
-            if (owner_perms & task_map_perm_cachewritethrough)
-                map_perms |= vmem_flags_cachewritethrough;
-            else if (owner_perms & task_map_perm_cachewriteback)
-                map_perms |= vmem_flags_cachewriteback;
-            else if (owner_perms & task_map_perm_cachewritecomplete)
-                map_perms |= vmem_flags_cachewritecomplete;
-            else if (owner_perms & task_map_perm_uncached)
-                map_perms |= vmem_flags_uncached;
-
-            if (iter->permissions & task_permissions_kernel)
-                map_perms |= vmem_flags_kernel;
-            else
-                map_perms |= vmem_flags_user;
-
-            //Allocate physical memory and map it into the process
-            uintptr_t pmem = physmem_alloc(0, 0, physmem_alloc_flags_data | physmem_alloc_flags_instr | physmem_alloc_flags_zero, sz);
-            if (pmem == PHYSMEM_NO_ALLOC)
-                PANIC("[SysTaskMgr] Out of memory allocating process image.");
-            d->map_entry->paddr = pmem;
-            d->map_entry->is_owner = true;
-            vmem_map(iter->mem, d->map_entry->vaddr, (intptr_t)pmem, sz, map_perms, 0);
-        }
-
-        *shmem_id = shmem_k_id;
-        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
     }
+    if (!task_caller_allowed(iter))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+
+    if (iter->permissions == task_permissions_none && vaddr < 0)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_INVALIDARG;
+    }
+
+    if (vaddr < 0)
+    {
+        if ((uintptr_t)vaddr < KERNEL_ADDR_MIN)
+        {
+            local_spinlock_unlock(&iter->lock);
+            sti(cli_state);
+            return CS_INVALIDARG;
+        }
+        if ((uintptr_t)vaddr + sz < (uintptr_t)vaddr)
+        {
+            local_spinlock_unlock(&iter->lock);
+            sti(cli_state);
+            return CS_INVALIDARG;
+        }
+        if ((intptr_t)((uintptr_t)vaddr + sz - 1) >= 0)
+        {
+            local_spinlock_unlock(&iter->lock);
+            sti(cli_state);
+            return CS_INVALIDARG;
+        }
+    }
+    else
+    {
+        if ((uintptr_t)vaddr >= USER_ADDR_LIMIT || sz > USER_ADDR_LIMIT - (uintptr_t)vaddr)
+        {
+            local_spinlock_unlock(&iter->lock);
+            sti(cli_state);
+            return CS_INVALIDARG;
+        }
+    }
+
+    if (descriptor_ranges_overlap(iter->descriptors, vaddr, sz))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_ALREADYMAPPED;
+    }
+
+    uint64_t pages = (uint64_t)sz / KiB(4);
+    uint64_t base = (uint64_t)vaddr;
+    for (uint64_t i = 0; i < pages; i++)
+    {
+        intptr_t existing = 0;
+        intptr_t page = (intptr_t)(base + i * KiB(4));
+        if (vmem_virttophys(iter->mem, page, &existing) == CS_OK)
+        {
+            local_spinlock_unlock(&iter->lock);
+            sti(cli_state);
+            return CS_ALREADYMAPPED;
+        }
+    }
+
+    map_entry_t *me = malloc(sizeof(map_entry_t));
+    if (me == NULL)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_OUTOFMEM;
+    }
+    me->vaddr = vaddr;
+    me->paddr = 0;
+    me->sz = sz;
+    me->owner_perms = owner_perms;
+    me->child_perms = child_perms;
+    me->effective_perms = owner_perms;
+    me->flags = flags;
+    me->is_owner = true;
+    me->child_count = child_count;
+
+    uintptr_t pmem = physmem_alloc(0, 0, physmem_alloc_flags_data | physmem_alloc_flags_instr | physmem_alloc_flags_zero, sz);
+    if (pmem == PHYSMEM_NO_ALLOC)
+    {
+        free(me);
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_OUTOFMEM;
+    }
+
+    int active_apic = vmem_active_apic(iter->mem);
+    int map_perms = task_vmem_flags(iter, owner_perms);
+    cs_error map_err = vmem_map(iter->mem, vaddr, (intptr_t)pmem, sz, (vmem_flags_t)map_perms, 0);
+    if (map_err != CS_OK)
+    {
+        // Roll back any partial mapping left behind by a failed vmem_map.
+        vmem_unmap(iter->mem, vaddr, sz);
+        free(me);
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        vmem_shootdown(vaddr, sz, active_apic);
+        physmem_free(pmem, sz);
+        return map_err;
+    }
+
+    me->paddr = pmem;
+    descriptor_entry_t *d = NULL;
+    cs_id shmem_k_id = alloc_descriptor(iter, descriptor_type_map_entry, &d);
+    if (shmem_k_id == (cs_id)-1 || d == NULL)
+    {
+        vmem_unmap(iter->mem, vaddr, sz);
+        free(me);
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        vmem_shootdown(vaddr, sz, active_apic);
+        physmem_free(pmem, sz);
+        return CS_OUTOFMEM;
+    }
+    d->map_entry = me;
+
+    *shmem_id = shmem_k_id;
+    local_spinlock_unlock(&iter->lock);
     sti(cli_state);
     return CS_OK;
 }
@@ -929,55 +1416,100 @@ cs_error task_map(cs_id id, const char *name, intptr_t vaddr, size_t sz, task_ma
 cs_error task_updatemap(cs_id id, cs_id shmem_id, task_map_perms_t perms)
 {
     bool do_shootdown = false;
+    bool rollback_failed = false;
+    bool free_phys_on_fail = false;
+    uintptr_t fail_paddr = 0;
     intptr_t fl_vaddr = 0;
     size_t fl_sz = 0;
     int fl_apic = -1;
 
     int cli_state = cli();
     process_desc_t *iter = find_task_locked(id);
-    if (iter != NULL)
+    if (iter == NULL)
     {
-        descriptor_entry_t *d = read_descriptor(iter, shmem_id);
-        if (d->type == descriptor_type_map_entry)
+        sti(cli_state);
+        return CS_DNE;
+    }
+    if (!task_caller_allowed(iter))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+
+    descriptor_entry_t *d = read_descriptor(iter, shmem_id);
+    if (d == NULL)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+    if (d->type != descriptor_type_map_entry || d->map_entry == NULL)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_TYPEMISMATCH;
+    }
+
+    map_entry_t *me = d->map_entry;
+    task_map_perms_t max_perms = me->is_owner ? me->owner_perms : me->child_perms;
+    task_map_perms_t old_perms = me->effective_perms;
+    task_map_perms_t new_perms = (task_map_perms_t)(perms & max_perms & old_perms);
+
+    if (new_perms == old_perms)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_OK;
+    }
+
+    fl_vaddr = me->vaddr;
+    fl_sz = me->sz;
+    fl_apic = vmem_active_apic(iter->mem);
+
+    int old_flags = task_vmem_flags(iter, old_perms);
+    int new_flags = task_vmem_flags(iter, new_perms);
+    cs_error unmap_err = vmem_unmap(iter->mem, fl_vaddr, fl_sz);
+    if (unmap_err != CS_OK)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return unmap_err;
+    }
+
+    cs_error map_err = vmem_map(iter->mem, fl_vaddr, (intptr_t)me->paddr, fl_sz, (vmem_flags_t)new_flags, 0);
+    if (map_err != CS_OK)
+    {
+        cs_error rollback_err = vmem_map(iter->mem, fl_vaddr, (intptr_t)me->paddr, fl_sz, (vmem_flags_t)old_flags, 0);
+        if (rollback_err != CS_OK)
         {
-            //Remap memory region
-            if (d->map_entry->is_owner)
-                perms &= d->map_entry->owner_perms;
-            else
-                perms &= d->map_entry->child_perms;
-
-            int map_perms = 0;
-            if (perms & task_map_perm_writeonly)
-                map_perms |= vmem_flags_rw;
-            if (perms & task_map_perm_execute)
-                map_perms |= vmem_flags_exec;
-            if (perms & task_map_perm_cachewritethrough)
-                map_perms |= vmem_flags_cachewritethrough;
-            else if (perms & task_map_perm_cachewriteback)
-                map_perms |= vmem_flags_cachewriteback;
-            else if (perms & task_map_perm_cachewritecomplete)
-                map_perms |= vmem_flags_cachewritecomplete;
-            else if (perms & task_map_perm_uncached)
-                map_perms |= vmem_flags_uncached;
-
-            if (iter->permissions & task_permissions_kernel)
-                map_perms |= vmem_flags_kernel;
-            else
-                map_perms |= vmem_flags_user;
-
-            //Remap with the (possibly reduced) permissions. The local core is
-            //flushed by vmem_unmap; a foreign core that still caches the old, more
-            //permissive entry is handled by the cross-core shootdown below, after
-            //iter->lock is dropped. Capture the range + active core under the lock.
-            fl_vaddr = d->map_entry->vaddr;
-            fl_sz = d->map_entry->sz;
-            vmem_unmap(iter->mem, fl_vaddr, fl_sz);
-            vmem_map(iter->mem, fl_vaddr, (intptr_t)d->map_entry->paddr, fl_sz, map_perms, 0);
-            fl_apic = vmem_active_apic(iter->mem);
-            do_shootdown = true;
+            // Cannot restore the mapping; drop the descriptor and release the
+            // frame after invalidating any stale TLB entry below.
+            rollback_failed = true;
+            if (me->is_owner)
+            {
+                free_phys_on_fail = true;
+                fail_paddr = me->paddr;
+            }
+            free(me);
+            d->map_entry = NULL;
+            d->type = descriptor_type_unused_entry;
         }
         local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        if (rollback_failed)
+        {
+            vmem_shootdown(fl_vaddr, fl_sz, fl_apic);
+            if (free_phys_on_fail)
+                physmem_free(fail_paddr, fl_sz);
+            return CS_FAILURE;
+        }
+        return map_err;
     }
+
+    me->effective_perms = new_perms;
+    do_shootdown = true;
+    local_spinlock_unlock(&iter->lock);
     sti(cli_state);
 
     //Interrupts on, no lock held (see vmem_shootdown). Ensures the reduced
@@ -999,34 +1531,61 @@ cs_error task_unmap(cs_id id, cs_id shmem_id)
 
     int cli_state = cli();
     process_desc_t *iter = find_task_locked(id);
-    if (iter != NULL)
+    if (iter == NULL)
     {
-        descriptor_entry_t *d = read_descriptor(iter, shmem_id);
-        if (d->type == descriptor_type_map_entry)
-        {
-            //Unmap (this also flushes the local core's TLB) and capture what the
-            //cross-core shootdown and the physical free -- both deferred until
-            //after we drop iter->lock -- will need. The shootdown must complete
-            //before the frame is returned for reuse, and vmem_active_apic must be
-            //read while the address space is still pinned by iter->lock.
-            fl_vaddr = d->map_entry->vaddr;
-            fl_sz = d->map_entry->sz;
-            vmem_unmap(iter->mem, fl_vaddr, fl_sz);
-            fl_apic = vmem_active_apic(iter->mem);
-            do_shootdown = true;
-
-            if (d->map_entry->is_owner)
-            {
-                free_phys = true;
-                fl_paddr = d->map_entry->paddr;
-            }
-
-            free(d->map_entry);
-            d->map_entry = NULL;
-            d->type = descriptor_type_unused_entry;
-        }
-        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
     }
+    if (!task_caller_allowed(iter))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+
+    descriptor_entry_t *d = read_descriptor(iter, shmem_id);
+    if (d == NULL)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+    if (d->type != descriptor_type_map_entry || d->map_entry == NULL)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_TYPEMISMATCH;
+    }
+
+    //Unmap (this also flushes the local core's TLB) and capture what the
+    //cross-core shootdown and the physical free -- both deferred until
+    //after we drop iter->lock -- will need. The shootdown must complete
+    //before the frame is returned for reuse, and vmem_active_apic must be
+    //read while the address space is still pinned by iter->lock.
+    map_entry_t *me = d->map_entry;
+    fl_vaddr = me->vaddr;
+    fl_sz = me->sz;
+    fl_apic = vmem_active_apic(iter->mem);
+    cs_error unmap_err = vmem_unmap(iter->mem, fl_vaddr, fl_sz);
+    if (unmap_err != CS_OK)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return unmap_err;
+    }
+    do_shootdown = true;
+
+    if (me->is_owner)
+    {
+        free_phys = true;
+        fl_paddr = me->paddr;
+    }
+
+    free(me);
+    d->map_entry = NULL;
+    d->type = descriptor_type_unused_entry;
+
+    local_spinlock_unlock(&iter->lock);
     sti(cli_state);
 
     //vmem_shootdown busy-waits for the target core to ack from interrupt context,
@@ -1044,24 +1603,46 @@ cs_error task_unmap(cs_id id, cs_id shmem_id)
 cs_error task_allocdescriptor(cs_id id, DescriptorResourceFreeAction action, void *state NULLABLE, cs_id *descriptor NULLABLE)
 {
     if (action == NULL)
-        return CS_UNKN;
+        return CS_INVALIDARG;
 
     int cli_state = cli();
     process_desc_t *iter = find_task_locked(id);
-    if (iter != NULL)
+    if (iter == NULL)
     {
-        cs_id shmem_k_id = alloc_descriptor(iter, descriptor_type_resource_entry);
-        descriptor_entry_t *d = read_descriptor(iter, shmem_k_id);
-        //Map memory region
-        d->type = descriptor_type_resource_entry;
-        d->resource_entry = malloc(sizeof(resource_entry_t));
-        d->resource_entry->action = action;
-        d->resource_entry->state = state;
-
-        if (descriptor != NULL)
-            *descriptor = shmem_k_id;
-        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
     }
+    if (!task_caller_allowed(iter))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+
+    resource_entry_t *re = malloc(sizeof(resource_entry_t));
+    if (re == NULL)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_OUTOFMEM;
+    }
+    re->action = action;
+    re->state = state;
+
+    descriptor_entry_t *d = NULL;
+    cs_id shmem_k_id = alloc_descriptor(iter, descriptor_type_resource_entry, &d);
+    if (shmem_k_id == (cs_id)-1 || d == NULL)
+    {
+        free(re);
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_OUTOFMEM;
+    }
+    d->resource_entry = re;
+
+    if (descriptor != NULL)
+        *descriptor = shmem_k_id;
+    local_spinlock_unlock(&iter->lock);
     sti(cli_state);
     return CS_OK;
 }
@@ -1070,21 +1651,41 @@ cs_error task_freedescriptor(cs_id id, cs_id descriptor)
 {
     int cli_state = cli();
     process_desc_t *iter = find_task_locked(id);
-    if (iter != NULL)
+    if (iter == NULL)
     {
-        descriptor_entry_t *d = read_descriptor(iter, descriptor);
-        if (d->type == descriptor_type_resource_entry)
-        {
-            //Free the associated resource
-            d->resource_entry->action(d->resource_entry->state);
-
-            free(d->resource_entry);
-            d->resource_entry = NULL;
-            d->type = descriptor_type_unused_entry;
-        }
-        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
     }
+    if (!task_caller_allowed(iter))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+
+    descriptor_entry_t *d = read_descriptor(iter, descriptor);
+    if (d == NULL)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
+    }
+    if (d->type != descriptor_type_resource_entry || d->resource_entry == NULL)
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_TYPEMISMATCH;
+    }
+
+    resource_entry_t *re = d->resource_entry;
+    d->resource_entry = NULL;
+    d->type = descriptor_type_unused_entry;
+    local_spinlock_unlock(&iter->lock);
     sti(cli_state);
+
+    if (re->action != NULL)
+        re->action(re->state);
+    free(re);
     return CS_OK;
 }
 
@@ -1097,14 +1698,20 @@ cs_error task_sleep(cs_id id, uint64_t ns)
         //No such task: nothing to put to sleep, and yielding here would be
         //wrong (it would deschedule whatever unrelated task is running now).
         sti(cli_state);
-        return CS_UNKN;
+        return CS_DNE;
+    }
+    if (!task_caller_allowed(iter))
+    {
+        local_spinlock_unlock(&iter->lock);
+        sti(cli_state);
+        return CS_DNE;
     }
 
     iter->sleep_end = timer_timestamp_ns() + ns;
     iter->state = task_state_sleep;
     //Whether we just put *this core's* running task to sleep. Captured under
     //cli() before we drop the lock so it can't change under us.
-    bool is_self = (iter == core_descs->cur_task);
+    bool is_self = (iter == current_task());
     local_spinlock_unlock(&iter->lock);
     sti(cli_state);
 
@@ -1130,24 +1737,41 @@ void semaphore_init(semaphore_t *sema)
 
 void semaphore_signal(semaphore_t *sema)
 {
+    int cli_state = cli();
     local_spinlock_lock(&sema->spinlock);
     sema->count++;
     local_spinlock_unlock(&sema->spinlock);
+    sti(cli_state);
 }
 
 void semaphore_wait(semaphore_t *sema)
 {
-    local_spinlock_lock(&sema->spinlock);
-    while (sema->count == 0){
-        int state = cli();
-        task_monitor_noyield(task_current(), (uint32_t*)&sema->count, 0);
-        local_spinlock_unlock(&sema->spinlock);
-        task_yield();
-        sti(state);
+    while (true)
+    {
+        int cli_state = cli();
         local_spinlock_lock(&sema->spinlock);
+        if (sema->count > 0)
+        {
+            --sema->count;
+            local_spinlock_unlock(&sema->spinlock);
+            sti(cli_state);
+            return;
+        }
+        local_spinlock_unlock(&sema->spinlock);
+        sti(cli_state);
+
+        // Publish the monitor without holding sema->spinlock (avoiding lock
+        // inversion with rq_locks/t->lock inside task_monitor_noyield). The
+        // monitor compares count != 0, so a signal landing before the state is
+        // published still makes the task immediately runnable -- no lost wakeup.
+        cs_error err = task_monitor_noyield(task_current(), (uint32_t *)&sema->count, 0);
+        if (err != CS_OK)
+        {
+            task_yield();
+            continue;
+        }
+        task_yield();
     }
-    --sema->count;
-    local_spinlock_unlock(&sema->spinlock);
 }
 
 int servicescript_execute();
@@ -1178,9 +1802,14 @@ static void NORETURN idle_task(void *arg)
 {
     arg = NULL;
     //Always-runnable fallback so a core with no other work never starves the
-    //scheduler (which would otherwise PANIC in the scheduler).
+    //scheduler (which would otherwise PANIC in the scheduler). Also drains the
+    //deferred task reclaim list in normal task context (interrupts enabled, no
+    //scheduler/task locks) where teardown and TLB shootdown are safe.
     while (true)
+    {
+        drain_reclaim();
         halt();
+    }
 }
 
 //Per-core scheduler bring-up, run on the BSP and every AP: register this core's
@@ -1190,7 +1819,10 @@ static void NORETURN idle_task(void *arg)
 static void task_core_setup()
 {
     //Allocate and setup interrupt stack
-    uint8_t *interrupt_stack = (uint8_t *)malloc(KERNEL_STACK_LEN) + KERNEL_STACK_LEN;
+    uint8_t *stack_base = malloc(KERNEL_STACK_LEN);
+    if (stack_base == NULL)
+        PANIC("[SysTaskMgr] Out of memory allocating interrupt stack.");
+    uint8_t *interrupt_stack = stack_base + KERNEL_STACK_LEN;
 
     core_descs->interrupt_stack = interrupt_stack;
     core_descs->cur_task = NULL;
@@ -1249,11 +1881,24 @@ void task_startnew_user(void *elf, size_t elf_len)
     cs_id elf_id = 0;
     cs_error elf_err = task_create_kernel("elf_test", task_permissions_none, &elf_id);
     if (elf_err != CS_OK)
-        PANIC("[SysTaskMgr] Failed to create elf_test task.");
+    {
+        DEBUG_PRINT("[SysTaskMgr] Failed to create elf_test task.\r\n");
+        return;
+    }
 
     void (*entry_pt)(void *) = NULL;
-    user_elf_load(elf_id, elf, elf_len, &entry_pt);
+    if (user_elf_load(elf_id, elf, elf_len, &entry_pt) != 0 || entry_pt == NULL)
+    {
+        DEBUG_PRINT("[SysTaskMgr] Failed to load user ELF.\r\n");
+        task_end_kernel(elf_id);
+        return;
+    }
     elf_err = task_start_kernel(elf_id, entry_pt, NULL);
+    if (elf_err != CS_OK)
+    {
+        DEBUG_PRINT("[SysTaskMgr] Failed to start user ELF task.\r\n");
+        task_end_kernel(elf_id);
+    }
 }
 
 void systaskmgr_register_tests(void);

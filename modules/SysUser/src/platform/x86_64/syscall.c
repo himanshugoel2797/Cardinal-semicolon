@@ -4,6 +4,7 @@
  * This software is released under the MIT License.
  * https://opensource.org/licenses/MIT
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,12 @@ typedef struct
     uint64_t r13;
     uint64_t r14;
     uint64_t r15;
+    uint64_t rdi;
+    uint64_t rsi;
+    uint64_t rdx;
+    uint64_t r8;
+    uint64_t r9;
+    uint64_t r10;
 } register_state_t;
 
 typedef struct
@@ -32,6 +39,17 @@ typedef struct
     void **syscall_set_table[SYSCALL_SET_COUNT];
 } syscall_state_t;
 TLS syscall_state_t *syscall_state = NULL;
+
+// The syscall handler below addresses these fields with fixed GS-relative
+// offsets. Keep the struct layout and the asm offsets in sync.
+_Static_assert(offsetof(syscall_state_t, registers) == 0x8,
+               "syscall state registers offset mismatch");
+_Static_assert(offsetof(register_state_t, rdi) == 0x48,
+               "syscall register rdi offset mismatch");
+_Static_assert(offsetof(register_state_t, r10) == 0x70,
+               "syscall register r10 offset mismatch");
+_Static_assert(offsetof(syscall_state_t, syscall_set_table) == 0x80,
+               "syscall state table offset mismatch");
 
 // Copy a register_state_t field by field. A plain struct assignment through a
 // __seg_gs (address space 256) pointer makes clang emit an llvm.memcpy in that
@@ -48,45 +66,37 @@ TLS syscall_state_t *syscall_state = NULL;
         (dst).r13 = (src).r13;               \
         (dst).r14 = (src).r14;               \
         (dst).r15 = (src).r15;               \
+        (dst).rdi = (src).rdi;               \
+        (dst).rsi = (src).rsi;               \
+        (dst).rdx = (src).rdx;               \
+        (dst).r8 = (src).r8;                 \
+        (dst).r9 = (src).r9;                 \
+        (dst).r10 = (src).r10;               \
     } while (0)
 
 static void *syscall_funcs[SYSCALL_COUNT];
 
-// Error handlers for syscall_handler. They are reached only through the `call`
-// instructions in syscall_handler's assembly, so the compiler cannot see the
-// references: mark them `used` so they are still emitted. They are kept out of
-// the naked function because clang only permits asm statements inside a naked
-// function (GCC was lenient and allowed the C bodies inline).
-static NORETURN __attribute__((used)) void syscall_oor_syscall(void) {
-    PANIC("[SysUser] Out of range syscall!");
-    __builtin_unreachable();
-}
-static NORETURN __attribute__((used)) void syscall_oor_syscallset(void) {
-    PANIC("[SysUser] Out of range syscall set!");
-    __builtin_unreachable();
-}
-static NORETURN __attribute__((used)) void syscall_null_syscallset(void) {
-    PANIC("[SysUser] Null syscall set!");
-    __builtin_unreachable();
-}
-static NORETURN __attribute__((used)) void syscall_null_syscall(void) {
-    PANIC("[SysUser] Null syscall!");
-    __builtin_unreachable();
-}
-
 PRIVATE NAKED NORETURN void syscall_handler(void)
 {
-    //Save the register state to tls space
+    // Save the register state to TLS space, switch to the kernel stack, and
+    // dispatch through the per-core syscall tables. Invalid or unregistered
+    // calls return CS_UNKN to user mode rather than panicking the kernel.
     __asm__ volatile(
 
                                   "swapgs\r\n"
                                   "cmp $" S_(SYSCALL_SET_COUNT) ", %r13\r\n"
-                                  "jge outofrange_syscallset_handler\r\n"
+                                  "jae syscall_outofrange_handler\r\n"
                                   "cmp $" S_(SYSCALL_COUNT) ", %r12\r\n"
-                                  "jge outofrange_syscall_handler\r\n"
+                                  "jae syscall_outofrange_handler\r\n"
 
+                                  // Load the TLS-relative syscall_state pointer
+                                  // with a 64-bit absolute relocation; modules can
+                                  // be loaded anywhere in the kernel address space.
                                   "movq %rsp, %rax\r\n"
-                                  "movq (syscall_state), %rsp\r\n"
+                                  "movabsq $syscall_state, %rsp\r\n"
+                                  "movq (%rsp), %rsp\r\n"
+                                  "testq %rsp, %rsp\r\n"
+                                  "jz syscall_nullstate_handler\r\n"
                                   "movq %rcx, %gs:0x8(%rsp)\r\n"  //RIP
                                   "movq %r11, %gs:0x10(%rsp)\r\n" //RFLAGS
                                   "movq %rax, %gs:0x18(%rsp)\r\n" //RSP
@@ -96,44 +106,76 @@ PRIVATE NAKED NORETURN void syscall_handler(void)
                                   "movq %r13, %gs:0x38(%rsp)\r\n" //R13
                                   "movq %r14, %gs:0x40(%rsp)\r\n" //R14
                                   "movq %r15, %gs:0x48(%rsp)\r\n" //R15
+                                  "movq %rdi, %gs:0x50(%rsp)\r\n" //RDI
+                                  "movq %rsi, %gs:0x58(%rsp)\r\n" //RSI
+                                  "movq %rdx, %gs:0x60(%rsp)\r\n" //RDX
+                                  "movq %r8, %gs:0x68(%rsp)\r\n"  //R8
+                                  "movq %r9, %gs:0x70(%rsp)\r\n"  //R9
+                                  "movq %r10, %gs:0x78(%rsp)\r\n" //R10
+                                  //Read the dispatch table while rsp still points at
+                                  //the TLS state, then switch to the kernel stack.
+                                  "movq %gs:0x80(%rsp), %rax\r\n"
                                   "movq %gs:(%rsp), %rsp\r\n"     //Load the kernel stack pointer
 
-                                  //Call the syscall function
-                                  "movq %gs:0x50(%rsp), %rax\r\n"
+                                  //Call the syscall function. The user ABI passes
+                                  //argument 4 in r10; SysV C functions expect rcx.
                                   "movq (%rax, %r13, 8), %rax\r\n" //syscall_set_table[%r13]
-                                  "cmp $0, %rax\r\n"
-                                  "jz null_syscallset_handler\r\n"
+                                  "testq %rax, %rax\r\n"
+                                  "jz syscall_nullset_handler\r\n"
                                   "movq (%rax, %r12, 8), %rax\r\n" //Call syscall_set_table[%r13][%r12]
-                                  "cmp $0, %rax\r\n"
-                                  "jz null_syscall_handler\r\n"
+                                  "testq %rax, %rax\r\n"
+                                  "jz syscall_nullhandler_handler\r\n"
+                                  "movq %r10, %rcx\r\n"
+                                  //Interrupts were masked by FMASK until we were
+                                  //safely on the kernel stack; enable them for the
+                                  //handler so blocking/preemptible syscalls work.
+                                  "sti\r\n"
                                   "callq *%rax\r\n"
 
-                                  //Restore the stored state
-                                  "movq (syscall_state), %rsp\r\n"
+                                  //Restore the stored state. rsp is temporarily the
+                                  //TLS offset here, so interrupts must stay off.
+                                  "syscall_restore_state:\r\n"
+                                  "cli\r\n"
+                                  "movabsq $syscall_state, %rsp\r\n"
+                                  "movq (%rsp), %rsp\r\n"
                                   "movq %gs:0x48(%rsp), %r15\r\n" //R15
                                   "movq %gs:0x40(%rsp), %r14\r\n" //R14
                                   "movq %gs:0x38(%rsp), %r13\r\n" //R13
                                   "movq %gs:0x30(%rsp), %r12\r\n" //R12
                                   "movq %gs:0x28(%rsp), %rbx\r\n" //RBX
                                   "movq %gs:0x20(%rsp), %rbp\r\n" //RBP
+                                  "movq %gs:0x78(%rsp), %r10\r\n" //R10
+                                  "movq %gs:0x70(%rsp), %r9\r\n"  //R9
+                                  "movq %gs:0x68(%rsp), %r8\r\n"  //R8
+                                  "movq %gs:0x60(%rsp), %rdx\r\n" //RDX
+                                  "movq %gs:0x58(%rsp), %rsi\r\n" //RSI
+                                  "movq %gs:0x50(%rsp), %rdi\r\n" //RDI
                                   "movq %gs:0x10(%rsp), %r11\r\n" //RFLAGS
                                   "movq %gs:0x8(%rsp), %rcx\r\n"  //RIP
                                   "movq %gs:0x18(%rsp), %rsp\r\n" //RSP
-
-                                  "exit_syscall_handler:\r\n"
                                   "swapgs\r\n"
                                   "sysretq\r\n"
 
-                                  //Error paths: jump targets above land here and
-                                  //call the (noreturn) panic helpers.
-                                  "outofrange_syscall_handler:\r\n"
-                                  "callq syscall_oor_syscall\r\n"
-                                  "outofrange_syscallset_handler:\r\n"
-                                  "callq syscall_oor_syscallset\r\n"
-                                  "null_syscallset_handler:\r\n"
-                                  "callq syscall_null_syscallset\r\n"
-                                  "null_syscall_handler:\r\n"
-                                  "callq syscall_null_syscall\r\n");
+                                  // Invalid/unregistered syscall or set: return
+                                  // CS_UNKN (-1) to the caller.
+                                  "syscall_outofrange_handler:\r\n"
+                                  "movq $-1, %rax\r\n"
+                                  "swapgs\r\n"
+                                  "sysretq\r\n"
+
+                                  // syscall_state was not initialized on this core;
+                                  // restore the user stack saved in rax and fail.
+                                  "syscall_nullstate_handler:\r\n"
+                                  "movq %rax, %rsp\r\n"
+                                  "movq $-1, %rax\r\n"
+                                  "swapgs\r\n"
+                                  "sysretq\r\n"
+
+                                  // NULL set table or NULL handler entry.
+                                  "syscall_nullset_handler:\r\n"
+                                  "syscall_nullhandler_handler:\r\n"
+                                  "movq $-1, %rax\r\n"
+                                  "jmp syscall_restore_state\r\n");
 }
 
 //Processes are started and functions called via syscall exit
@@ -142,13 +184,20 @@ PRIVATE NAKED NORETURN void user_transition(void UNUSED(*stack_base))
     __asm__ volatile(
         //Restore the stored state
         "cli\r\n"
-        "movq (syscall_state), %rsp\r\n"
+        "movabsq $syscall_state, %rsp\r\n"
+        "movq (%rsp), %rsp\r\n"
         "movq %gs:0x48(%rsp), %r15\r\n" //R15
         "movq %gs:0x40(%rsp), %r14\r\n" //R14
         "movq %gs:0x38(%rsp), %r13\r\n" //R13
         "movq %gs:0x30(%rsp), %r12\r\n" //R12
         "movq %gs:0x28(%rsp), %rbx\r\n" //RBX
         "movq %gs:0x20(%rsp), %rbp\r\n" //RBP
+        "movq %gs:0x78(%rsp), %r10\r\n" //R10
+        "movq %gs:0x70(%rsp), %r9\r\n"  //R9
+        "movq %gs:0x68(%rsp), %r8\r\n"  //R8
+        "movq %gs:0x60(%rsp), %rdx\r\n" //RDX
+        "movq %gs:0x58(%rsp), %rsi\r\n" //RSI
+        "movq %gs:0x50(%rsp), %rdi\r\n" //RDI
         "movq %gs:0x10(%rsp), %r11\r\n" //RFLAGS
         "movq %gs:0x8(%rsp), %rcx\r\n"  //RIP
         "movq %gs:0x18(%rsp), %rsp\r\n" //RSP
@@ -208,7 +257,7 @@ void syscall_getdefaultstate(void *state, void *kernel_stack, void *user_stack, 
     syscall_state_t *st = (syscall_state_t *)state;
     st->kernel_stack = kernel_stack;
     st->registers.rsp = (uint64_t)user_stack;
-    st->registers.rflags = 0x3200;
+    st->registers.rflags = 0x0202;
     st->registers.rip = (uint64_t)rip;
     st->registers.rbp = (uint64_t)user_stack;
     st->registers.rbx = 0;
@@ -216,6 +265,12 @@ void syscall_getdefaultstate(void *state, void *kernel_stack, void *user_stack, 
     st->registers.r13 = 0;
     st->registers.r14 = 0;
     st->registers.r15 = 0;
+    st->registers.rdi = 0;
+    st->registers.rsi = 0;
+    st->registers.rdx = 0;
+    st->registers.r8 = 0;
+    st->registers.r9 = 0;
+    st->registers.r10 = 0;
     st->syscall_set_table[0] = syscall_funcs;
     for (int i = 1; i < SYSCALL_SET_COUNT; i++)
         st->syscall_set_table[i] = NULL;
@@ -234,18 +289,25 @@ void syscall_touser(void *arg)
 PRIVATE int syscall_plat_init()
 {
     if (syscall_state == NULL)
-        syscall_state = (TLS syscall_state_t *)mp_tls_get(mp_tls_alloc(sizeof(syscall_state_t)));
+    {
+        int off = mp_tls_alloc(sizeof(syscall_state_t));
+        syscall_state = (TLS syscall_state_t *)mp_tls_get(off);
+        if (syscall_state == NULL)
+            return -1;
+    }
 
+    // Per-core dispatch table: each core's TLS block is zeroed by
+    // mp_tls_setup(), so installing set 0 here is safe/idempotent on BSP and APs.
     syscall_state->syscall_set_table[0] = syscall_funcs;
 
     uint64_t star_val = (0x08ull << 32) | (0x18ull << 48);
     uint64_t lstar = (uint64_t)syscall_handler;
     // IA32_FMASK (0xC0000084) only defines bits 31:0 (the RFLAGS clear-mask on
-    // SYSCALL); bits 63:32 are reserved and writing 1s to them #GPs on a CPU
-    // that enforces reserved bits (e.g. KVM). 0xFFFFFFFF clears every RFLAGS
-    // bit on entry — same intent as the previous (uint64_t)-1, without the
-    // reserved bits.
-    uint64_t sfmask = 0xFFFFFFFF;
+    // SYSCALL); bits 63:32 are reserved. Clear TF/IF/DF/IOPL/NT/AC on entry:
+    // IF must stay clear until the handler switches to the kernel stack, then
+    // syscall_handler executes sti before invoking the C handler. R11 already
+    // holds the user's original RFLAGS for sysretq.
+    uint64_t sfmask = 0x00047700;
 
     wrmsr(EFER_MSR, rdmsr(EFER_MSR) | 1); // Enable the syscall instruction
     wrmsr(0xC0000081, star_val);

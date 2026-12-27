@@ -9,6 +9,26 @@ SET(PLATFORM_ASM_FLAGS "")
 
 SET(PLATFORM_CELF_DIR "${CMAKE_CURRENT_BINARY_DIR}/ISO/isodir/boot/")
 
+# Variant ISOs need their own embedded EFI config (BOOTX64.EFI), not just a
+# swapped BIOS grub.cfg. Generate each variant's EFI config from its BIOS config
+# by replacing the BIOS-only video modules with the EFI video modules used by
+# grub_efi.cfg, preserving serial/gfxterm setup.
+SET(PC_GRUB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc")
+SET(PC_EFI_CFG_DIR "${CMAKE_CURRENT_BINARY_DIR}/ISO")
+FILE(MAKE_DIRECTORY "${PC_EFI_CFG_DIR}")
+FOREACH(_variant test net dhcp drivers harness)
+    SET(_variant_cfg "${PC_GRUB_DIR}/grub_${_variant}.cfg")
+    FILE(READ "${_variant_cfg}" _variant_text)
+    STRING(REPLACE "insmod vbe\n" "" _variant_text "${_variant_text}")
+    STRING(REPLACE "insmod vga\n" "" _variant_text "${_variant_text}")
+    STRING(REPLACE "insmod video_bochs\n" "" _variant_text "${_variant_text}")
+    STRING(REPLACE "insmod video_cirrus\n"
+        "insmod efi_gop\ninsmod efi_uga\ninsmod font\n"
+        _variant_text "${_variant_text}")
+    FILE(WRITE "${PC_EFI_CFG_DIR}/grub_efi_${_variant}.cfg" "${_variant_text}")
+    SET_PROPERTY(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_variant_cfg}")
+ENDFOREACH()
+
 add_custom_target(image
 COMMAND mkdir -p "ISO/isodir/boot"
 COMMAND rm -rf "ISO/isodir/boot/initrd"
@@ -28,7 +48,7 @@ COMMAND rm -rf "ISO/isodir/boot/loadscript.txt"
 COMMAND rm -rf "ISO/isodir/boot/apscript.txt"
 COMMAND rm -rf "ISO/isodir/boot/servicescript.txt"
 COMMAND rm -rf "ISO/isodir/boot/devices.txt"
-COMMAND rm -rf "ISO/isodir/boot/*.celf"
+COMMAND sh -c "rm -f ISO/isodir/boot/*.celf"
 
 COMMAND cp "kernel/kernel.bin" "ISO/isodir/boot/kernel.bin"
 COMMAND mkdir -p "ISO/isodir/boot/grub"
@@ -44,8 +64,10 @@ DEPENDS kernel.bin)
 # scripts/run-tests-qemu.sh to run the in-OS SysTest suite headless.
 add_custom_target(test-image
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_test.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${PC_EFI_CFG_DIR}/grub_efi_test.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-test.iso" "ISO/isodir"
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_efi.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 DEPENDS image)
 
 # Network-test ISO: boots with cardinal.ip=10.0.2.15 (QEMU slirp) and
@@ -53,15 +75,19 @@ DEPENDS image)
 # scripts/run-net-qemu.sh.
 add_custom_target(net-image
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_net.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${PC_EFI_CFG_DIR}/grub_efi_net.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-net.iso" "ISO/isodir"
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_efi.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 DEPENDS image)
 
 # DHCP network-test ISO: boots with cardinal.dhcp (no static IP) + CoreNetDebug.
 add_custom_target(dhcp-image
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_dhcp.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${PC_EFI_CFG_DIR}/grub_efi_dhcp.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-dhcp.iso" "ISO/isodir"
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_efi.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 DEPENDS image)
 
 # Driver-port test ISO: boots with static QEMU slirp IP + CoreNetDebug. Driven
@@ -69,16 +95,20 @@ DEPENDS image)
 # console/HDAudio devices attached.
 add_custom_target(drivers-image
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_drivers.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${PC_EFI_CFG_DIR}/grub_efi_drivers.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-drivers.iso" "ISO/isodir"
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_efi.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 DEPENDS image)
 
 # Local-only ISO for the death-test harness: boots with "cardinal.test
 # cardinal.harness". Driven by scripts/systest-harness.py; NOT used in web CI.
 add_custom_target(harness-image
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_harness.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${PC_EFI_CFG_DIR}/grub_efi_harness.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-harness.iso" "ISO/isodir"
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_efi.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 DEPENDS image)
 
 add_custom_target(disk.img

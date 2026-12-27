@@ -58,6 +58,7 @@ typedef struct
     uint8_t dev_code;      // pin configuration-default device code
     bool is_input;
     bool present;
+    bool presence_detect;
     bool muted;
     uint8_t volume;        // 0..100
     uint8_t amp_node;      // node carrying the endpoint's amp

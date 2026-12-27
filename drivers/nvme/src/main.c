@@ -37,9 +37,6 @@ typedef struct
     void *storage_handle;
 } nvme_namespace_t;
 
-// Incremented per controller module instance so names are unique.
-static uint32_t next_ctrl_index = 0;
-
 // Scratch buffer for the block-0 smoke read (kept out of the shared DMA
 // bounce buffer so memcpy never aliases).
 static uint8_t smoke_buf[NVME_MAX_TRANSFER];
@@ -132,8 +129,10 @@ int module_init(void *ecam_addr)
         vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
 
     // Enable memory-space decode AND bus-mastering before any BAR/MMIO access.
+    // The driver polls CQ phase bits, so keep PCI interrupts disabled too.
     device->command.mem_space = 1;
     device->command.busmaster = 1;
+    device->command.int_disable = 1;
 
     // Wake the controller to D0 before touching its BARs.
     power_on_d0(device);
@@ -176,11 +175,17 @@ int module_init(void *ecam_addr)
 
     DEBUG_PRINT("[NVMe] controller ready\r\n");
 
-    uint32_t ctrl_idx = next_ctrl_index++;
+    // Derive a stable, globally unique controller index from the ECAM address:
+    // bits 12..27 encode the PCI bus/device/function (added to a constant ECAM
+    // base), so every controller gets a distinct index even though each device
+    // module instance has its own copy of static data.
+    uint32_t ctrl_idx = (uint32_t)(((uintptr_t)ecam_addr >> 12) & 0xFFFFu);
 
     if (nn == 0)
     {
         DEBUG_PRINT("[NVMe] controller reports no namespaces\r\n");
+        nvme_ctrl_free(ctrl);
+        free(ctrl);
         return 0;
     }
 
@@ -193,6 +198,8 @@ int module_init(void *ecam_addr)
     if (namespaces == NULL)
     {
         DEBUG_PRINT("[NVMe] out of memory allocating namespace table\r\n");
+        nvme_ctrl_free(ctrl);
+        free(ctrl);
         return 0;
     }
     memset(namespaces, 0, sizeof(nvme_namespace_t) * ns_limit);
@@ -261,7 +268,12 @@ int module_init(void *ecam_addr)
     }
 
     if (registered == 0)
+    {
         DEBUG_PRINT("[NVMe] no usable namespaces registered\r\n");
+        free(namespaces);
+        nvme_ctrl_free(ctrl);
+        free(ctrl);
+    }
 
     return 0;
 }

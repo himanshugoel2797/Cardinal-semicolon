@@ -71,18 +71,50 @@ static int blk_write(void *bdev, uint64_t lba, const void *buf) {
 
 static uint32_t fs_bs(void *bdev) {
     const storage_blockdev_t *info = storage_blockdev_info(bdev);
-    return info ? info->block_size : 512;
+    if (info == NULL || info->block_size < sizeof(cardfs_super_t) ||
+        info->block_size < CARDFS_ENTRY_SIZE)
+        return 0;
+    return info->block_size;
+}
+
+static int cardfs_validate_super(void *bdev, const cardfs_super_t *sb) {
+    const storage_blockdev_t *info = storage_blockdev_info(bdev);
+    if (info == NULL)
+        return -1;
+    uint32_t bs = info->block_size;
+    uint64_t blocks = info->block_count;
+    if (bs < sizeof(cardfs_super_t) || bs < CARDFS_ENTRY_SIZE || blocks < 2)
+        return -1;
+    if (sb->block_size != bs)
+        return -1;
+    if (sb->table_blocks == 0 || sb->table_blocks > blocks)
+        return -1;
+    if (sb->table_lba == 0 || sb->table_lba > blocks ||
+        (uint64_t)sb->table_blocks > blocks - sb->table_lba)
+        return -1;
+    uint64_t table_end = sb->table_lba + (uint64_t)sb->table_blocks;
+    if (sb->data_start_lba < table_end || sb->data_start_lba > blocks)
+        return -1;
+    if (sb->next_free_lba < sb->data_start_lba || sb->next_free_lba > blocks)
+        return -1;
+    uint64_t max_objs = (uint64_t)sb->table_blocks * (bs / CARDFS_ENTRY_SIZE);
+    if (sb->obj_count > max_objs)
+        return -1;
+    return 0;
 }
 
 static int read_super(void *bdev, cardfs_super_t *sb) {
     uint32_t bs = fs_bs(bdev);
+    if (bs < sizeof(*sb))
+        return -1;
     uint8_t *blk = (uint8_t *)malloc(bs);
     if (blk == NULL)
         return -1;
     int r = blk_read(bdev, 0, blk);
     if (r == 0) {
         memcpy(sb, blk, sizeof(*sb));
-        if (memcmp(sb->magic, CARDFS_MAGIC, 8) != 0)
+        if (memcmp(sb->magic, CARDFS_MAGIC, 8) != 0 ||
+            cardfs_validate_super(bdev, sb) != 0)
             r = -1;
     }
     free(blk);
@@ -92,14 +124,22 @@ static int read_super(void *bdev, cardfs_super_t *sb) {
 #if CARDFS_SELFTEST
 static int cardfs_format(void *bdev) {
     uint32_t bs = fs_bs(bdev);
+    const storage_blockdev_t *info = storage_blockdev_info(bdev);
+    if (info == NULL || bs == 0 ||
+        info->block_count < 1u + CARDFS_TABLE_BLOCKS)
+        return -1;
     uint8_t *blk = (uint8_t *)malloc(bs);
     if (blk == NULL)
         return -1;
 
     // Zero the object table.
     memset(blk, 0, bs);
-    for (uint32_t i = 0; i < CARDFS_TABLE_BLOCKS; i++)
-        blk_write(bdev, 1 + i, blk);
+    for (uint32_t i = 0; i < CARDFS_TABLE_BLOCKS; i++) {
+        if (blk_write(bdev, 1 + i, blk) != 0) {
+            free(blk);
+            return -1;
+        }
+    }
 
     // Superblock.
     memset(blk, 0, bs);
@@ -112,10 +152,10 @@ static int cardfs_format(void *bdev) {
     sb->next_free_lba = sb->data_start_lba;
     sb->next_obj_id = 1;
     sb->obj_count = 0;
-    blk_write(bdev, 0, blk);
+    int r = blk_write(bdev, 0, blk);
 
     free(blk);
-    return 0;
+    return r;
 }
 
 // Store `data` (len bytes) under `key`. Bump-allocates data blocks.
@@ -123,10 +163,18 @@ static int cardfs_put(void *bdev, const char *key, const void *data, uint32_t le
     cardfs_super_t sb;
     if (read_super(bdev, &sb) != 0)
         return -1;
-    uint32_t bs = sb.block_size;
-    uint32_t need = (len + bs - 1) / bs;
-    if (need == 0)
-        need = 1;
+    const storage_blockdev_t *info = storage_blockdev_info(bdev);
+    if (info == NULL)
+        return -1;
+    uint32_t bs = info->block_size;
+    uint64_t blocks = info->block_count;
+    uint64_t need64 = ((uint64_t)len + bs - 1) / bs;
+    if (need64 == 0)
+        need64 = 1;
+    if (need64 > blocks || sb.next_free_lba > blocks ||
+        need64 > blocks - sb.next_free_lba)
+        return -1;
+    uint32_t need = (uint32_t)need64;
 
     uint64_t data_lba = sb.next_free_lba;
     uint8_t *blk = (uint8_t *)malloc(bs);
@@ -135,17 +183,28 @@ static int cardfs_put(void *bdev, const char *key, const void *data, uint32_t le
     const uint8_t *src = (const uint8_t *)data;
     for (uint32_t i = 0; i < need; i++) {
         memset(blk, 0, bs);
-        uint32_t chunk = (len - i * bs) > bs ? bs : (len - i * bs);
-        if ((int)(len - i * bs) > 0)
-            memcpy(blk, src + i * bs, chunk);
-        blk_write(bdev, data_lba + i, blk);
+        uint64_t off = (uint64_t)i * bs;
+        uint32_t chunk = 0;
+        if (off < len) {
+            uint64_t remain = (uint64_t)len - off;
+            chunk = remain > bs ? bs : (uint32_t)remain;
+            if (chunk > 0)
+                memcpy(blk, src + off, chunk);
+        }
+        if (blk_write(bdev, data_lba + i, blk) != 0) {
+            free(blk);
+            return -1;
+        }
     }
 
     // Find a free table slot.
     int per_blk = bs / CARDFS_ENTRY_SIZE;
     int placed = 0;
     for (uint32_t tb = 0; tb < sb.table_blocks && !placed; tb++) {
-        blk_read(bdev, sb.table_lba + tb, blk);
+        if (blk_read(bdev, sb.table_lba + tb, blk) != 0) {
+            free(blk);
+            return -1;
+        }
         for (int e = 0; e < per_blk; e++) {
             cardfs_obj_t *obj = (cardfs_obj_t *)(blk + e * CARDFS_ENTRY_SIZE);
             if (!obj->valid) {
@@ -155,7 +214,10 @@ static int cardfs_put(void *bdev, const char *key, const void *data, uint32_t le
                 obj->data_lba = data_lba;
                 obj->size = len;
                 obj->valid = 1;
-                blk_write(bdev, sb.table_lba + tb, blk);
+                if (blk_write(bdev, sb.table_lba + tb, blk) != 0) {
+                    free(blk);
+                    return -1;
+                }
                 placed = 1;
                 break;
             }
@@ -172,9 +234,9 @@ static int cardfs_put(void *bdev, const char *key, const void *data, uint32_t le
         return -1;
     memset(sblk, 0, bs);
     memcpy(sblk, &sb, sizeof(sb));
-    blk_write(bdev, 0, sblk);
+    int wr = blk_write(bdev, 0, sblk);
     free(sblk);
-    return 0;
+    return wr;
 }
 
 // Look up `key`; copies up to `maxlen` bytes into buf, writes the true size.
@@ -182,7 +244,11 @@ static int cardfs_get(void *bdev, const char *key, void *buf, uint32_t maxlen, u
     cardfs_super_t sb;
     if (read_super(bdev, &sb) != 0)
         return -1;
-    uint32_t bs = sb.block_size;
+    const storage_blockdev_t *info = storage_blockdev_info(bdev);
+    if (info == NULL)
+        return -1;
+    uint32_t bs = info->block_size;
+    uint64_t blocks = info->block_count;
     uint8_t *blk = (uint8_t *)malloc(bs);
     if (blk == NULL)
         return -1;
@@ -191,7 +257,10 @@ static int cardfs_get(void *bdev, const char *key, void *buf, uint32_t maxlen, u
     cardfs_obj_t found;
     int hit = 0;
     for (uint32_t tb = 0; tb < sb.table_blocks && !hit; tb++) {
-        blk_read(bdev, sb.table_lba + tb, blk);
+        if (blk_read(bdev, sb.table_lba + tb, blk) != 0) {
+            free(blk);
+            return -1;
+        }
         for (int e = 0; e < per_blk; e++) {
             cardfs_obj_t *obj = (cardfs_obj_t *)(blk + e * CARDFS_ENTRY_SIZE);
             if (obj->valid && strncmp(obj->key, key, CARDFS_KEY_LEN) == 0) {
@@ -206,14 +275,26 @@ static int cardfs_get(void *bdev, const char *key, void *buf, uint32_t maxlen, u
         return -1;
     }
 
-    if (out_size)
-        *out_size = (uint32_t)found.size;
+    if (found.size > 0xFFFFFFFFull || found.data_lba < sb.data_start_lba ||
+        found.data_lba > blocks) {
+        free(blk);
+        return -1;
+    }
+    uint64_t need64 = (found.size + bs - 1) / bs;
+    if (need64 > blocks - found.data_lba) {
+        free(blk);
+        return -1;
+    }
+
     uint32_t copied = 0;
-    uint32_t need = ((uint32_t)found.size + bs - 1) / bs;
-    for (uint32_t i = 0; i < need; i++) {
-        blk_read(bdev, found.data_lba + i, blk);
-        uint32_t remain = (uint32_t)found.size - i * bs;
-        uint32_t chunk = remain > bs ? bs : remain;
+    for (uint64_t i = 0; i < need64 && copied < maxlen; i++) {
+        if (blk_read(bdev, found.data_lba + i, blk) != 0) {
+            free(blk);
+            return -1;
+        }
+        uint64_t off = i * bs;
+        uint64_t remain = found.size - off;
+        uint32_t chunk = remain > bs ? bs : (uint32_t)remain;
         if (copied + chunk > maxlen)
             chunk = (copied < maxlen) ? (maxlen - copied) : 0;
         if (chunk > 0)
@@ -221,6 +302,8 @@ static int cardfs_get(void *bdev, const char *key, void *buf, uint32_t maxlen, u
         copied += chunk;
     }
     free(blk);
+    if (out_size)
+        *out_size = (uint32_t)found.size;
     return 0;
 }
 
@@ -232,8 +315,11 @@ static void cardfs_selftest(void *bdev) {
         return;
     }
 
-    cardfs_put(bdev, "greeting", "hello cardinal", 14);
-    cardfs_put(bdev, "answer", "forty-two", 9);
+    if (cardfs_put(bdev, "greeting", "hello cardinal", 14) != 0 ||
+        cardfs_put(bdev, "answer", "forty-two", 9) != 0) {
+        DEBUG_PRINT("[cardfs] put failed\r\n");
+        return;
+    }
 
     char out[64];
     uint32_t sz = 0;

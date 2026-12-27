@@ -24,6 +24,7 @@ typedef struct
     uintptr_t tx_buffer_phys[4];
 
     uint8_t free_tx_buf_idx;
+    uint32_t rx_offset;
     void *net_handle;
     int lock;
 } rtl8139_state_t;

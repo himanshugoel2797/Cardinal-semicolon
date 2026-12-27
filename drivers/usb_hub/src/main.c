@@ -32,6 +32,7 @@
 #define PS_CONNECTION (1 << 0)
 #define PS_ENABLE (1 << 1)
 #define PS_LOW_SPEED (1 << 9)
+#define PS_HIGH_SPEED (1 << 10)
 
 #define HUB_MAX_PORTS 15
 
@@ -82,7 +83,6 @@ static void hub_task(void *arg) {
 
             bool connected = (status & PS_CONNECTION) != 0;
             if (connected && !h->port_enum[port]) {
-                h->port_enum[port] = true;
                 DEBUG_PRINT("[usb_hub] downstream device connected; resetting\r\n");
                 hub_clear_feature(h, port, C_PORT_CONNECTION);
                 hub_set_feature(h, port, PORT_RESET);
@@ -94,8 +94,13 @@ static void hub_task(void *arg) {
                     continue;
                 if (!(status & PS_ENABLE))
                     continue;
-                usb_speed_t spd = (status & PS_LOW_SPEED) ? usb_speed_low : usb_speed_full;
-                usb_dev_enumerate_downstream(h->dev, port, spd);
+                usb_speed_t spd = (status & PS_LOW_SPEED) ? usb_speed_low
+                                  : (status & PS_HIGH_SPEED) ? usb_speed_high
+                                                             : usb_speed_full;
+                if (usb_dev_enumerate_downstream(h->dev, port, spd) == 0)
+                    h->port_enum[port] = true;  // only mark after success; retry failures
+                else
+                    DEBUG_PRINT("[usb_hub] downstream enumeration failed; will retry\r\n");
             } else if (!connected && h->port_enum[port]) {
                 h->port_enum[port] = false;
                 DEBUG_PRINT("[usb_hub] downstream device disconnected\r\n");
@@ -145,7 +150,11 @@ static int hub_probe(usb_enum_device_t *dev) {
 
     // Tell the controller this device is a hub (xHCI needs this to route to
     // downstream devices; no-op on UHCI).
-    usb_dev_mark_hub(dev, nports);
+    if (usb_dev_mark_hub(dev, nports) != 0) {
+        DEBUG_PRINT("[usb_hub] mark_hub failed; not claiming\r\n");
+        h->in_use = false;
+        return -1;
+    }
 
     // Power on every port, then let them settle.
     for (int port = 1; port <= nports; port++)
@@ -157,7 +166,12 @@ static int hub_probe(usb_enum_device_t *dev) {
         h->in_use = false;
         return -1;
     }
-    task_start_kernel(h->task, hub_task, h);
+    if (task_start_kernel(h->task, hub_task, h) != CS_OK) {
+        task_end_kernel(h->task);
+        h->task = 0;
+        h->in_use = false;
+        return -1;
+    }
     return 0;
 }
 

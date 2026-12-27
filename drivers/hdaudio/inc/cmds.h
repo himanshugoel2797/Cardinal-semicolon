@@ -71,6 +71,7 @@ typedef enum
 #define HDA_AMP_IN_PAYLOAD(gain, mute) \
     (0x7000u | ((mute) ? 0x80u : 0u) | ((uint32_t)(gain) & 0x7Fu))
 
+#define HDA_PIN_CAP_PRESENT_DETECT (1u << 2)
 #define HDA_PIN_CAP_OUTPUT  (1u << 4)
 #define HDA_PIN_CAP_INPUT   (1u << 5)
 #define HDA_PIN_SENSE_PRESENT (1u << 31)

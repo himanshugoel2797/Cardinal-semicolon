@@ -74,7 +74,10 @@ int module_init()
 {
     local_spinlock_lock(&display_list_lock);
     if (list_init(&display_list) != 0)
+    {
+        local_spinlock_unlock(&display_list_lock);
         return -1;
+    }
 
     local_spinlock_unlock(&display_list_lock);
 

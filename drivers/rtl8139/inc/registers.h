@@ -9,6 +9,7 @@
 #define MAC_REG(x) (x)
 #define MAR_REG(x) (x + 0x08)
 #define RBSTART_REG (0x30)
+#define CAPR_REG (0x38)
 #define TX_STS_REG(x) (0x10 + (x * 4))
 #define TX_ADDR_REG(x) (0x20 + (x * 4))
 #define TX_CFG_REG (0x40)

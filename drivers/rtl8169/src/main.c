@@ -143,6 +143,14 @@ int module_init(void *ecam_addr)
         DEBUG_PRINT("\r\n");
     }
 
+    if (rtl8169_register(n_state) != 0)
+    {
+        DEBUG_PRINT("[RTL8169] network registration failed; NIC unavailable.\r\n");
+        free(n_state);
+        return 0;
+    }
+    rtl8169_bind_irq(n_state, int_val);
+
     cs_id rtl_task = 0;
     task_create_kernel("rtl8169_int_poll", task_permissions_kernel, &rtl_task);
     task_start_kernel(rtl_task, (void (*)(void *))rtl8169_intr_handler, n_state);

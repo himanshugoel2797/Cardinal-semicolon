@@ -28,10 +28,16 @@ void *bootstrap_malloc(size_t s)
     {
 
         if (s % 16 != 0) // Require all allocations to be 16-byte aligned
-            s = ((s >> 4) + 1) << 4;
+        {
+            size_t rem = 16 - (s % 16);
+            if (s > (size_t)-1 - rem)
+                return NULL;
+            s += rem;
+        }
 
         local_spinlock_lock(&bootstrap_alloc_lock);
-        if (bootstrap_alloc_pos + s < BOOTSTRAP_ALLOC_AREA_SIZE)
+        if (bootstrap_alloc_pos <= BOOTSTRAP_ALLOC_AREA_SIZE &&
+            s <= BOOTSTRAP_ALLOC_AREA_SIZE - bootstrap_alloc_pos)
         {
             mem = &bootstrap_alloc_area[bootstrap_alloc_pos];
             bootstrap_alloc_pos += s;
@@ -51,10 +57,15 @@ void bootstrap_free(void *mem, size_t s)
         return;
 
     if (s % 16 != 0) // Require all allocations to be 16-byte aligned
-        s = ((s >> 4) + 1) << 4;
+    {
+        size_t rem = 16 - (s % 16);
+        if (s > (size_t)-1 - rem)
+            return;
+        s += rem;
+    }
 
     local_spinlock_lock(&bootstrap_alloc_lock);
-    if (bootstrap_alloc_pos > s &&
+    if (bootstrap_alloc_pos >= s &&
         &bootstrap_alloc_area[bootstrap_alloc_pos - s] == (uint8_t *)mem)
         bootstrap_alloc_pos -= s;
 
@@ -70,7 +81,7 @@ void *WEAK malloc(size_t size)
     if (malloc_hndl != NULL)
         return malloc_hndl(size);
 
-    if (size == 0)
+    if (size == 0 || size > (size_t)-1 - 16)
         return NULL;
 
     uint8_t *res = bootstrap_malloc(size + 16);
@@ -95,8 +106,10 @@ void WEAK free(void *ptr)
 
     size_t sz = 0;
     memcpy(&sz, (uint8_t *)ptr - 16, sizeof(size_t));
+    if (sz > (size_t)-1 - 16)
+        return;
 
-    bootstrap_free(ptr, sz + 16);
+    bootstrap_free((uint8_t *)ptr - 16, sz + 16);
 }
 
 void *WEAK realloc(void *ptr, size_t size)

@@ -66,6 +66,15 @@ int dhcp_build(uint8_t msg_type, const uint8_t mac[6], uint32_t xid,
 int dhcp_parse(const uint8_t *pl, int len, uint32_t xid, const uint8_t mac[6],
                dhcp_parse_result_t *out);
 
+// Pure reply-expectation check used by the DHCP client RX path. `want_mask` is
+// a bitmask of acceptable DHCP message types (bit N set for message type N).
+// `expect_server_id` and `expect_yiaddr` are 0 when unconstrained. An ACK must
+// carry exactly `expect_yiaddr` when `yiaddr_required` is set, or either 0 or
+// `expect_yiaddr` otherwise (renewal). Returns true when the reply is acceptable.
+bool dhcp_reply_matches(const dhcp_parse_result_t *r, uint8_t want_mask,
+                        uint32_t expect_server_id, uint32_t expect_yiaddr,
+                        bool yiaddr_required);
+
 // True when the kernel command line requests DHCP ("cardinal.dhcp").
 bool dhcp_enabled(void);
 

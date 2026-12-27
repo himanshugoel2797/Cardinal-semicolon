@@ -7,6 +7,7 @@
 #include "stddef.h"
 #include "stdint.h"
 #include "stdlib.h"
+#include "string.h"
 
 #include "devices.h"
 
@@ -25,8 +26,15 @@ void igfx_display_init(igfx_dev_state_t *driver)
         // only support one external port for now
         driver->display_count = 1;
         driver->displays = malloc(sizeof(igfx_display_info_t));
+        if (driver->displays == NULL)
+        {
+            driver->display_count = 0;
+            return;
+        }
+        memset(driver->displays, 0, sizeof(igfx_display_info_t));
         driver->displays[0].hotplug = true;
         driver->displays[0].connected = false;
+        driver->displays[0].custom_mode_idx = -1;
 
         igfx_write32(driver,
                      driver->display_mmio_base + IGFX_CHV_PORT_HOTPLUG_DETECT,
@@ -261,10 +269,22 @@ void igfx_display_checkhotplugs(igfx_dev_state_t *driver)
         { // display was newly connected
             // read the EDID
             uint8_t edid_raw[0x80];
-            igfx_gmbus_read(driver, i, 0x50, 0x80, edid_raw);
+            memset(edid_raw, 0, sizeof(edid_raw));
+            if (!igfx_gmbus_read(driver, i, 0x50, 0x80, edid_raw))
+            {
+                print_str("Failed to read EDID!\r\n");
+                continue;
+            }
             if (!coredisplay_parse_edid(edid_raw, &driver->displays[i].edid))
             {
                 print_str("Failed to parse EDID!\r\n");
+                continue;
+            }
+            if (driver->displays[i].edid.detailed_mode_count == 0 ||
+                driver->displays[i].edid.detailed_modes[0].hactive == 0 ||
+                driver->displays[i].edid.detailed_modes[0].vactive == 0)
+            {
+                print_str("EDID has no usable detailed timing!\r\n");
                 continue;
             }
             // choose the preferred timings

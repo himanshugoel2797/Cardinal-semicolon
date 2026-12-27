@@ -1,6 +1,8 @@
 #include "hmac.h"
 
-int hmac_init(hmac_ctx *ctx, uint8_t *key) {
+int hmac_init(hmac_ctx *ctx, const uint8_t *key, size_t key_len) {
+    if (ctx == NULL || key == NULL || key_len != (256 / 8))
+        return -1;
 
     uint8_t h_key_full[256 / 8];
     uint8_t i_key_pad[256 / 8];
@@ -8,7 +10,7 @@ int hmac_init(hmac_ctx *ctx, uint8_t *key) {
     {
         SHA256_CTX sha_ctxt;
         sha256_init(&sha_ctxt);
-        sha256_update(&sha_ctxt, key, 256 / 8);
+        sha256_update(&sha_ctxt, key, key_len);
         sha256_final(&sha_ctxt, h_key_full);
     }
 
@@ -23,12 +25,16 @@ int hmac_init(hmac_ctx *ctx, uint8_t *key) {
     return 0;
 }
 
-int hmac_update(hmac_ctx *ctx, uint8_t *message, size_t message_len) {
+int hmac_update(hmac_ctx *ctx, const uint8_t *message, size_t message_len) {
+    if (ctx == NULL || (message == NULL && message_len != 0))
+        return -1;
     sha256_update(&ctx->hash_ctx, message, message_len);
     return 0;
 }
 
 int hmac_final(hmac_ctx *ctx, uint8_t *result) {
+    if (ctx == NULL || result == NULL)
+        return -1;
 
     uint8_t hash_0[256 / 8];
 

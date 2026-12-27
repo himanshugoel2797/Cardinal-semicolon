@@ -60,30 +60,57 @@ PRIVATE void apic_timer_sethandler(timer_handlers_t *state, void (*handler)(int)
     apic_state->handler = handler;
 }
 
+PRIVATE void apic_timer_gethandler(timer_handlers_t *state, void (**handler)(int)) {
+    state = NULL;
+    if(handler != NULL)
+        *handler = (apic_state != NULL) ? apic_state->handler : NULL;
+}
 
-static bool apic_init_done = false;
+PRIVATE bool apic_timer_getenable(timer_handlers_t *state) {
+    state = NULL;
+    return (apic_state != NULL) && apic_state->enabled;
+}
+
+PRIVATE timer_features_t apic_timer_getmode(timer_handlers_t *state) {
+    state = NULL;
+    if(apic_state != NULL && apic_state->oneshot)
+        return timer_features_oneshot;
+    return timer_features_periodic;
+}
+
+
+static bool apic_bsp_inited = false;
 static bool apic_local_registered = false;
 PRIVATE int apic_timer_init() {
 
     //The local APIC timer is per-core hardware: each core gets its own state,
     //but it is exposed as a single (non-exclusive) global timer registration.
-    if(apic_state == NULL)
-        apic_state = (TLS tls_apic_timer_state_t*)mp_tls_get(mp_tls_alloc(sizeof(tls_apic_timer_state_t)));
+    if(apic_state == NULL) {
+        int off = mp_tls_alloc(sizeof(tls_apic_timer_state_t));
+        apic_state = (TLS tls_apic_timer_state_t*)mp_tls_get(off);
+        if(apic_state == NULL)
+            return -1;
+    }
 
     if(!apic_local_registered) {
-        apic_local_registered = true;
-
         timer_handlers_t main_counter = { .name = "apic_local"};
         timer_features_t main_features = timer_features_persistent | timer_features_oneshot | timer_features_periodic | timer_features_local;
 
-        main_counter.rate = 20000;   //0.05ms
+        // Must match the hardware tick programmed by local_apic_timer_init
+        // (250Hz scheduler tick), not the old 20kHz nominal value.
+        main_counter.rate = 250;   //4ms
         main_counter.read = NULL;
         main_counter.write = NULL;
-        main_counter.set_mode = apic_timer_setmode;       //TODO
-        main_counter.set_enable = apic_timer_setenable;     //TODO
-        main_counter.set_handler = apic_timer_sethandler;    //TODO
+        main_counter.set_mode = apic_timer_setmode;
+        main_counter.set_enable = apic_timer_setenable;
+        main_counter.set_handler = apic_timer_sethandler;
+        main_counter.get_handler = apic_timer_gethandler;
+        main_counter.get_enable = apic_timer_getenable;
+        main_counter.get_mode = apic_timer_getmode;
 
-        timer_register(main_features, &main_counter);
+        if(timer_register(main_features, &main_counter) < 0)
+            return -1;
+        apic_local_registered = true;
     }
 
 
@@ -92,17 +119,23 @@ PRIVATE int apic_timer_init() {
     apic_state->oneshot = false;
     apic_state->handler = NULL;
 
-    local_apic_timer_init(false, apic_handler, apic_init_done);
-
-    apic_init_done = true;
+    bool is_ap = apic_bsp_inited;
+    if(local_apic_timer_init(false, apic_handler, is_ap) < 0)
+        return -1;
+    if(!is_ap)
+        apic_bsp_inited = true;
     return 0;
 }
 
 PRIVATE int apic_timer_tsc_init() {
-    local_apic_timer_init(true, apic_handler, apic_init_done);
+    bool is_ap = apic_bsp_inited;
+    if(local_apic_timer_init(true, apic_handler, is_ap) < 0)
+        return -1;
+    if(!is_ap)
+        apic_bsp_inited = true;
 
     {
-        timer_handlers_t main_counter;
+        timer_handlers_t main_counter = {0};
         timer_features_t main_features = timer_features_read | timer_features_64bit | timer_features_persistent | timer_features_oneshot | timer_features_periodic | timer_features_fixed_intr | timer_features_local;
 
         main_features |= timer_features_counter | timer_features_write;
@@ -117,7 +150,8 @@ PRIVATE int apic_timer_tsc_init() {
         main_counter.set_enable = NULL;
         main_counter.set_handler = NULL;
 
-        timer_register(main_features, &main_counter);
+        if(timer_register(main_features, &main_counter) < 0)
+            return -1;
     }
     return 0;
 }

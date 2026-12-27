@@ -191,7 +191,7 @@ static void test_iteration(test_ctx_t *ctx) {
     while (obj_next(&cur) == CS_OK) {
         char key[256];
         memset(key, 0, sizeof(key));
-        if (obj_readlocal_key(cur, key) == CS_OK) {
+        if (obj_readlocal_key(cur, key, sizeof(key)) == CS_OK) {
             count++;
             if (strcmp(key, "a") == 0) seen_a = true;
             if (strcmp(key, "b") == 0) seen_b = true;
@@ -232,6 +232,7 @@ static void test_removedirectory(test_ctx_t *ctx) {
     TEST_CHECK_EQ_U(ctx, obj_getdirectory(TEST_PATH, &dir), CS_OK);
 
     TEST_CHECK_EQ_U(ctx, obj_removedirectory(TEST_ROOT, TEST_DIR), CS_OK);
+    TEST_CHECK_EQ_U(ctx, obj_release_directory(dir), CS_OK);
 
     // The directory is gone; walking the path now fails.
     TEST_CHECK_EQ_U(ctx, obj_getdirectory(TEST_PATH, &dir), CS_DNE);
@@ -251,21 +252,20 @@ static dir_t find_entry(const char *path, const char *name) {
     while (obj_next(&cur) == CS_OK) {
         char key[256];
         memset(key, 0, sizeof(key));
-        if (obj_readlocal_key(cur, key) == CS_OK && strcmp(key, name) == 0)
+        if (obj_readlocal_key(cur, key, sizeof(key)) == CS_OK && strcmp(key, name) == 0)
             return cur;
     }
     return NULL;
 }
 
-// Lock contract around removal: obj_removekey/obj_removedirectory check whether
-// the *target entry* is locked and, if so, silently skip the removal while still
-// returning CS_OK. This pins that contract: a removal on a locked entry is a
-// no-op (entry still present), and removal only takes effect once unlocked.
+// Lock contract around removal: obj_removekey/obj_removedirectory refuse to
+// remove an entry that is locked (and report a failure instead of pretending
+// the removal succeeded). Once unlocked, removal takes effect normally.
 static void test_remove_locked_suppressed(test_ctx_t *ctx) {
     if (!make_scratch(ctx))
         return;
 
-    // --- Scalar key: lock suppresses obj_removekey ---
+    // --- Scalar key: lock refuses obj_removekey ---
     TEST_CHECK_EQ_U(ctx, obj_addkey_uint(TEST_PATH, "k", 42), CS_OK);
 
     dir_t key = find_entry(TEST_PATH, "k");
@@ -273,13 +273,13 @@ static void test_remove_locked_suppressed(test_ctx_t *ctx) {
     if (key != NULL)
         TEST_CHECK_EQ_U(ctx, obj_lock(key), CS_OK);
 
-    // Production returns CS_OK but performs NO removal while the entry is locked.
-    TEST_CHECK_EQ_U(ctx, obj_removekey(TEST_PATH, "k"), CS_OK);
+    // Removal while locked must fail explicitly and perform NO removal.
+    TEST_CHECK_EQ_U(ctx, obj_removekey(TEST_PATH, "k"), CS_FAILURE);
 
-    // The key must still be present: the lock suppressed the removal.
+    // The key must still be present: the lock prevented the removal.
     uint64_t v = 0;
     TEST_CHECK_MSG(ctx, obj_readkey_uint(TEST_PATH, "k", &v) == CS_OK,
-                   "removekey on a locked key must be a no-op");
+                   "removekey on a locked key must not remove it");
     TEST_CHECK_EQ_U(ctx, v, 42);
 
     // Unlock, then removal must actually take effect.
@@ -288,8 +288,10 @@ static void test_remove_locked_suppressed(test_ctx_t *ctx) {
     TEST_CHECK_EQ_U(ctx, obj_removekey(TEST_PATH, "k"), CS_OK);
     TEST_CHECK_MSG(ctx, obj_readkey_uint(TEST_PATH, "k", &v) == CS_DNE,
                    "removekey after unlock must remove the key");
+    if (key != NULL)
+        TEST_CHECK_EQ_U(ctx, obj_release_directory(key), CS_OK);
 
-    // --- Subdirectory: lock suppresses obj_removedirectory ---
+    // --- Subdirectory: lock refuses obj_removedirectory ---
     // (obj_removedirectory is obj_removekey, so the same lock check applies.)
     TEST_CHECK_EQ_U(ctx, obj_createdirectory(TEST_PATH, "sub"), CS_OK);
 
@@ -298,11 +300,11 @@ static void test_remove_locked_suppressed(test_ctx_t *ctx) {
     if (sub != NULL)
         TEST_CHECK_EQ_U(ctx, obj_lock(sub), CS_OK);
 
-    TEST_CHECK_EQ_U(ctx, obj_removedirectory(TEST_PATH, "sub"), CS_OK);
+    TEST_CHECK_EQ_U(ctx, obj_removedirectory(TEST_PATH, "sub"), CS_FAILURE);
 
     // Re-creating must report CS_EXISTS, proving the locked dir was not removed.
     TEST_CHECK_MSG(ctx, obj_createdirectory(TEST_PATH, "sub") == CS_EXISTS,
-                   "removedirectory on a locked dir must be a no-op");
+                   "removedirectory on a locked dir must not remove it");
 
     // Unlock, then removal must actually take effect (re-create now succeeds).
     if (sub != NULL)
@@ -310,6 +312,8 @@ static void test_remove_locked_suppressed(test_ctx_t *ctx) {
     TEST_CHECK_EQ_U(ctx, obj_removedirectory(TEST_PATH, "sub"), CS_OK);
     TEST_CHECK_MSG(ctx, obj_createdirectory(TEST_PATH, "sub") == CS_OK,
                    "removedirectory after unlock must remove the dir");
+    if (sub != NULL)
+        TEST_CHECK_EQ_U(ctx, obj_release_directory(sub), CS_OK);
 
     drop_scratch(ctx);
 }

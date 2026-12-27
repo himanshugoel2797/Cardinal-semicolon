@@ -33,6 +33,7 @@
 #define HID_REQ_SET_PROTOCOL 0x0B
 
 #define HID_EVQ_SIZE 64
+#define HID_RPT_MAX 64
 
 typedef struct {
     usb_enum_device_t *dev;
@@ -79,7 +80,10 @@ static void hid_push_event(hid_dev_t *h, uint32_t index, bool down) {
 
 static bool hid_has_pending(void *state) {
     hid_dev_t *h = (hid_dev_t *)state;
-    return h->ev_head != h->ev_tail;
+    local_spinlock_lock(&h->ev_lock);
+    bool pending = h->ev_head != h->ev_tail;
+    local_spinlock_unlock(&h->ev_lock);
+    return pending;
 }
 
 static void hid_read_event(void *state, input_device_event_t *out) {
@@ -171,12 +175,12 @@ static void hid_poll_task(void *arg) {
     hid_dev_t *h = (hid_dev_t *)arg;
     DEBUG_PRINT("[usb_hid] polling started\r\n");
     while (!h->stop) {
-        uint8_t rpt[8];
+        uint8_t rpt[HID_RPT_MAX];
         memset(rpt, 0, sizeof(rpt));
         int n = h->max_packet;
         if (n > (int)sizeof(rpt))
-            n = sizeof(rpt);
-        int r = usb_dev_interrupt_in(h->dev, h->endpoint, n, rpt, n);
+            n = (int)sizeof(rpt);
+        int r = usb_dev_interrupt_in(h->dev, h->endpoint, h->max_packet, rpt, n);
         if (r > 0) {
             if (h->proto == HID_PROTO_KEYBOARD)
                 hid_decode_keyboard(h, rpt, r);
@@ -258,7 +262,14 @@ static int hid_probe(usb_enum_device_t *dev) {
         h->in_use = false;
         return -1;
     }
-    task_start_kernel(h->task, hid_poll_task, h);
+    if (task_start_kernel(h->task, hid_poll_task, h) != CS_OK) {
+        task_end_kernel(h->task);
+        h->task = 0;
+        if (h->proto == HID_PROTO_KEYBOARD)
+            input_device_unregister(&h->input_desc);
+        h->in_use = false;
+        return -1;
+    }
     return 0;
 }
 

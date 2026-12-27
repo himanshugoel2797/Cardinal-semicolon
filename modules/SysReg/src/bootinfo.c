@@ -10,6 +10,14 @@
 #include <string.h>
 #include <types.h>
 
+static uint64_t mask_from_size(uint8_t sz) {
+    if (sz == 0)
+        return 0;
+    if (sz >= 64)
+        return ~0ULL;
+    return (1ULL << sz) - 1ULL;
+}
+
 PRIVATE int add_bootinfo() {
     CardinalBootInfo *bInfo = GetBootInfo();
 
@@ -95,7 +103,7 @@ PRIVATE int add_bootinfo() {
             return -14;
 
         if (registry_addkey_uint("HW/BOOTINFO/FRAMEBUFFER", "RED_MASK",
-                                 ((1 << bInfo->FramebufferRedMaskSize) - 1)))
+                                 mask_from_size(bInfo->FramebufferRedMaskSize)))
             return -15;
 
         if (registry_addkey_uint("HW/BOOTINFO/FRAMEBUFFER", "RED_OFFSET",
@@ -103,7 +111,7 @@ PRIVATE int add_bootinfo() {
             return -16;
 
         if (registry_addkey_uint("HW/BOOTINFO/FRAMEBUFFER", "GREEN_MASK",
-                                 ((1 << bInfo->FramebufferGreenMaskSize) - 1)))
+                                 mask_from_size(bInfo->FramebufferGreenMaskSize)))
             return -17;
 
         if (registry_addkey_uint("HW/BOOTINFO/FRAMEBUFFER", "GREEN_OFFSET",
@@ -111,7 +119,7 @@ PRIVATE int add_bootinfo() {
             return -18;
 
         if (registry_addkey_uint("HW/BOOTINFO/FRAMEBUFFER", "BLUE_MASK",
-                                 ((1 << bInfo->FramebufferBlueMaskSize) - 1)))
+                                 mask_from_size(bInfo->FramebufferBlueMaskSize)))
             return -19;
 
         if (registry_addkey_uint("HW/BOOTINFO/FRAMEBUFFER", "BLUE_OFFSET",

@@ -12,6 +12,7 @@
 #include "initrd.h"
 #include "SysVirtualMemory/vmem.h"
 #include "SysPhysicalMemory/phys_mem.h"
+#include "SysTimer/timer.h"
 
 #include "if_iwmreg.h"
 #include "constants.h"
@@ -22,87 +23,117 @@
 
 #include <types.h>
 
-static void fw_addsection(fw_info_t *fw_inf, fw_section_type_t type, void *data, size_t data_len) {
+static int fw_addsection(fw_info_t *fw_inf, fw_section_type_t type, const void *data, size_t data_len) {
+    if ((int)type < 0 || type >= fw_section_count)
+        return -1;
+    if (data_len < sizeof(uint32_t))
+        return -1;
+
     uint32_t sec_ent = fw_inf->section_entries[type].section_ent;
+    if (sec_ent >= MAX_SECTION_COUNT)
+        return -1;
+
     data_len -= sizeof(uint32_t);
+    void *copy = malloc(data_len > 0 ? data_len : 1);
+    if (copy == NULL)
+        return -1;
+    if (data_len > 0)
+        memcpy(copy, (const uint8_t*)data + sizeof(uint32_t), data_len);
 
-    fw_inf->section_entries[type].sections[sec_ent].data = malloc(data_len);
-    memcpy(fw_inf->section_entries[type].sections[sec_ent].data, (uint8_t*)data + sizeof(uint32_t), data_len);
-
-    fw_inf->section_entries[type].sections[sec_ent].len = data_len;
-    fw_inf->section_entries[type].sections[sec_ent].offset = *(uint32_t*)data;
+    fw_inf->section_entries[type].sections[sec_ent].data = copy;
+    fw_inf->section_entries[type].sections[sec_ent].len = (uint32_t)data_len;
+    fw_inf->section_entries[type].sections[sec_ent].offset = *(const uint32_t*)data;
     fw_inf->section_entries[type].section_ent++;
+    return 0;
 }
 
 static int fw_parse(void *data, size_t data_len, fw_info_t *fw_inf) {
 
     memset(fw_inf, 0, sizeof(fw_info_t));
 
-    struct ucode_hdr *hdr = (struct ucode_hdr*)data;
-    uint8_t *data_u8 = (uint8_t*)hdr->data;
+    if (data == NULL || data_len < sizeof(struct ucode_hdr))
+        return -1;
 
+    struct ucode_hdr *hdr = (struct ucode_hdr*)data;
     if(hdr->magic != UCODE_MAGIC)
         return -1;
 
+    uint8_t *data_u8 = (uint8_t*)hdr->data;
     data_len -= sizeof(struct ucode_hdr);
 
     while(data_len > 0) {
-        data_len -= sizeof(struct ucode_tlv);
+        if(data_len < sizeof(struct ucode_tlv))
+            return -1;
+
         struct ucode_tlv *tlv = (struct ucode_tlv*)data_u8;
+        uint32_t payload_len = tlv->length;
+        size_t padded_len = payload_len;
+        if(padded_len % sizeof(uint32_t))
+            padded_len += sizeof(uint32_t) - (padded_len % sizeof(uint32_t));
 
-        size_t tlv_len = tlv->length;
-        if(tlv_len % sizeof(uint32_t))
-            tlv_len += sizeof(uint32_t) - (tlv_len % sizeof(uint32_t));
+        size_t remaining = data_len - sizeof(struct ucode_tlv);
+        if(padded_len > remaining)
+            return -1;
 
-        data_len -= tlv_len;
-
-        data_u8 += sizeof(struct ucode_tlv);
-        data_u8 += tlv_len;
-
+        const uint8_t *payload = (const uint8_t *)tlv->data;
+        data_len = remaining - padded_len;
+        data_u8 += sizeof(struct ucode_tlv) + padded_len;
 
         switch(tlv->type) {
         case UCODE_TLV_PROBE_MAX_LEN: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("PROBE_MAX_LEN\r\n");
 #endif
-            fw_inf->probe_max_len = *(uint32_t*)tlv->data;
+            if(payload_len < sizeof(uint32_t))
+                return -1;
+            fw_inf->probe_max_len = *(const uint32_t*)payload;
         }
         break;
         case UCODE_TLV_PAGING: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("PAGING\r\n");
 #endif
-            fw_inf->paging_sz = *(uint32_t*)tlv->data;
+            if(payload_len < sizeof(uint32_t))
+                return -1;
+            fw_inf->paging_sz = *(const uint32_t*)payload;
         }
         break;
         case UCODE_TLV_PHY_SKU: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("PHY SKU\r\n");
 #endif
-            fw_inf->phy_sku = *(uint32_t*)tlv->data;
+            if(payload_len < sizeof(uint32_t))
+                return -1;
+            fw_inf->phy_sku = *(const uint32_t*)payload;
         }
         break;
         case UCODE_TLV_NUM_OF_CPU: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("NUM OF CPU\r\n");
 #endif
-            fw_inf->num_of_cpu = *(uint32_t*)tlv->data;
+            if(payload_len < sizeof(uint32_t))
+                return -1;
+            fw_inf->num_of_cpu = *(const uint32_t*)payload;
         }
         break;
         case UCODE_TLV_N_SCAN_CHANNELS: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("N SCAN CHANNELS\r\n");
 #endif
-            fw_inf->n_scan_channels = *(uint32_t*)tlv->data;
+            if(payload_len < sizeof(uint32_t))
+                return -1;
+            fw_inf->n_scan_channels = *(const uint32_t*)payload;
         }
         break;
         case UCODE_TLV_FW_VERSION: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("FW VERSION\r\n");
 #endif
-            fw_inf->fw_version[0] = ((uint32_t*)tlv->data)[0];
-            fw_inf->fw_version[1] = ((uint32_t*)tlv->data)[1];
-            fw_inf->fw_version[2] = ((uint32_t*)tlv->data)[2];
+            if(payload_len < 3 * sizeof(uint32_t))
+                return -1;
+            fw_inf->fw_version[0] = ((const uint32_t*)payload)[0];
+            fw_inf->fw_version[1] = ((const uint32_t*)payload)[1];
+            fw_inf->fw_version[2] = ((const uint32_t*)payload)[2];
         }
         break;
         case UCODE_TLV_PAN: {
@@ -116,43 +147,51 @@ static int fw_parse(void *data, size_t data_len, fw_info_t *fw_inf) {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("FLAGS\r\n");
 #endif
-            fw_inf->flags = *(uint32_t*)tlv->data;
+            if(payload_len < sizeof(uint32_t))
+                return -1;
+            fw_inf->flags = *(const uint32_t*)payload;
         }
         break;
         case UCODE_TLV_SEC_RT: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("SEC RT\r\n");
 #endif
-            fw_addsection(fw_inf, fw_section_regular, tlv->data, tlv_len);
+            if(fw_addsection(fw_inf, fw_section_regular, payload, payload_len) != 0)
+                return -1;
         }
         break;
         case UCODE_TLV_SEC_INIT: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("SEC INIT\r\n");
 #endif
-            fw_addsection(fw_inf, fw_section_init, tlv->data, tlv_len);
+            if(fw_addsection(fw_inf, fw_section_init, payload, payload_len) != 0)
+                return -1;
         }
         break;
         case UCODE_TLV_SEC_WOWLAN: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("SEC WOWLAN\r\n");
 #endif
-            fw_addsection(fw_inf, fw_section_wowlan, tlv->data, tlv_len);
+            if(fw_addsection(fw_inf, fw_section_wowlan, payload, payload_len) != 0)
+                return -1;
         }
         break;
         case UCODE_TLV_SEC_RT_USNIFFER: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("SEC RT USNIFFER\r\n");
 #endif
-            fw_addsection(fw_inf, fw_section_usniffer, tlv->data, tlv_len);
+            if(fw_addsection(fw_inf, fw_section_usniffer, payload, payload_len) != 0)
+                return -1;
         }
         break;
         case UCODE_TLV_ENABLED_CAPABILITIES: {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("ENABLED CAPABILITIES\r\n");
 #endif
-            uint32_t idx = ((uint32_t*)tlv->data)[0];
-            uint32_t flags = ((uint32_t*)tlv->data)[1];
+            if(payload_len < 2 * sizeof(uint32_t))
+                return -1;
+            uint32_t idx = ((const uint32_t*)payload)[0];
+            uint32_t flags = ((const uint32_t*)payload)[1];
 
             if(idx < ENABLED_CAPS_LEN)
                 fw_inf->enabled_caps[idx] |= flags;
@@ -162,8 +201,10 @@ static int fw_parse(void *data, size_t data_len, fw_info_t *fw_inf) {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("API CHANGES SET\r\n");
 #endif
-            uint32_t idx = ((uint32_t*)tlv->data)[0];
-            uint32_t flags = ((uint32_t*)tlv->data)[1];
+            if(payload_len < 2 * sizeof(uint32_t))
+                return -1;
+            uint32_t idx = ((const uint32_t*)payload)[0];
+            uint32_t flags = ((const uint32_t*)payload)[1];
 
             if(idx < ENABLED_API_LEN)
                 fw_inf->enabled_api[idx] |= flags;
@@ -173,7 +214,11 @@ static int fw_parse(void *data, size_t data_len, fw_info_t *fw_inf) {
 #ifdef DEBUG_MSG
             DEBUG_PRINT("DEF CALIB\r\n");
 #endif
-            struct tlv_def_calib *calib_data = (struct tlv_def_calib*)tlv->data;
+            if(payload_len < sizeof(struct tlv_def_calib))
+                return -1;
+            const struct tlv_def_calib *calib_data = (const struct tlv_def_calib*)payload;
+            if(calib_data->type >= fw_section_count)
+                return -1;
             fw_inf->section_entries[calib_data->type].flow_trigger = calib_data->flow_trigger;
             fw_inf->section_entries[calib_data->type].event_trigger = calib_data->event_trigger;
         }
@@ -216,21 +261,15 @@ void iwifi_push_dma(iwifi_dev_state_t *dev, uintptr_t paddr, uint32_t dest, uint
     iwifi_unlock(dev);
 
     //TODO: An FH_TX interrupt should be raised here
+    timer_timeout_t fh_to;
+    timer_timeout_start(&fh_to, SEC(1));
     while(!dev->fh_tx_int) {
         if(iwifi_read32(dev, IWM_CSR_INT) & IWM_CSR_INT_BIT_FH_TX)
-            DEBUG_PRINT("FH_TX should be ready\r\n");
-
-        char tmp[10];
-        DEBUG_PRINT("IWM_CSR_INT:");
-        DEBUG_PRINT(itoa(iwifi_read32(dev, IWM_CSR_INT), tmp, 16));
-
-        DEBUG_PRINT(" IWM_CSR_INT_MASK:");
-        DEBUG_PRINT(itoa(iwifi_read32(dev, IWM_CSR_INT_MASK), tmp, 16));
-
-        DEBUG_PRINT(" IWM_CSR_FH_INT_STATUS:");
-        DEBUG_PRINT(itoa(iwifi_read32(dev, IWM_CSR_FH_INT_STATUS), tmp, 16));
-
-        DEBUG_PRINT(" FH_TX Waiting\r\n");
+            break;
+        if(timer_timeout_expired(&fh_to)) {
+            DEBUG_PRINT("FH_TX timeout\r\n");
+            return;
+        }
     }
     DEBUG_PRINT("FW_TX SENT\r\n");
 }
@@ -265,6 +304,7 @@ void iwifi_fw_dma(iwifi_dev_state_t *dev, fw_section_t *sect) {
             iwifi_periph_clrbits32(dev, IWM_LMPM_CHICK, IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE);
         iwifi_unlock(dev);
     }
+    physmem_free(buf_p, IWM_FH_MEM_TB_MAX_LENGTH);
 }
 
 void iwifi_load_fw(iwifi_dev_state_t *dev, int cpu, fw_section_type_t type, uint32_t *section_cursor) {
@@ -298,7 +338,7 @@ void iwifi_setup_fw(iwifi_dev_state_t *dev, fw_section_type_t type) {
         iwifi_periph_write32(dev, IWM_LMPM_SECURE_UCODE_LOAD_CPU2_HDR_ADDR, IWM_LMPM_SECURE_CPU2_HDR_MEM_SPACE);
         iwifi_unlock(dev);
 
-        iwifi_load_fw(dev, 0, type, &section_cursor);
+        iwifi_load_fw(dev, 1, type, &section_cursor);
     }
 }
 
@@ -309,13 +349,16 @@ int iwifi_prepare_card_hw(iwifi_dev_state_t *dev) {
     //SET(MBOX_SET_REG, REG_OS_ALIVE)
     iwifi_setbits32(dev, IWM_CSR_HW_IF_CONFIG_REG, IWM_CSR_HW_IF_CONFIG_REG_BIT_NIC_READY);
 
+    timer_timeout_t to;
+    timer_timeout_start(&to, SEC(1));
     while(true) {
         if((iwifi_read32(dev, IWM_CSR_HW_IF_CONFIG_REG) & IWM_CSR_HW_IF_CONFIG_REG_BIT_NIC_READY) == IWM_CSR_HW_IF_CONFIG_REG_BIT_NIC_READY)
             return 0;
-
-        DEBUG_PRINT("WAITING on iwifi_prepare_card_hw\n");
+        if(timer_timeout_expired(&to)) {
+            DEBUG_PRINT("NIC ready timeout\r\n");
+            return -1;
+        }
     }
-    return 1;
 }
 
 int iwifi_fw_init(iwifi_dev_state_t *dev) {
@@ -334,7 +377,8 @@ int iwifi_fw_init(iwifi_dev_state_t *dev) {
         return -3;
 
     //iwm_start_fw
-    iwifi_prepare_card_hw(dev);
+    if(iwifi_prepare_card_hw(dev) != 0)
+        return -4;
 
     //Start the firmware
     iwifi_disable_interrupts(dev);
@@ -392,13 +436,9 @@ int iwifi_fw_init(iwifi_dev_state_t *dev) {
         //Setup keep warm page
         iwifi_write32(dev, IWM_FH_KW_MEM_ADDR_REG, (uint32_t)dev->kw_mem.paddr >> 4);
 
-        for(int i = 0; i < TX_RING_COUNT; i++) {
-            if(i < ACTIVE_TX_RING_COUNT) {
-                uintptr_t addr = dev->tx_mem.paddr + i * TX_RING_COUNT * sizeof(struct iwm_tfd);
-                iwifi_write32(dev, IWM_FH_MEM_CBBC_QUEUE(i), addr >> 8);
-            } else {
-                iwifi_write32(dev, IWM_FH_MEM_CBBC_QUEUE(i), 0);
-            }
+        for(int i = 0; i < IWM_MVM_MAX_QUEUES; i++) {
+            uintptr_t addr = dev->tx_mem.paddr + (uintptr_t)i * TX_RING_COUNT * sizeof(struct iwm_tfd);
+            iwifi_write32(dev, IWM_FH_MEM_CBBC_QUEUE(i), (uint32_t)(addr >> 8));
         }
 
         iwifi_tx_sched_dma_state(dev, true);

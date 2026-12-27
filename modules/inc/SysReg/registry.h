@@ -54,7 +54,7 @@ cs_error registry_getdirectory(const char *path, dir_t *dir);
 
 cs_error registry_next(dir_t *dir);
 
-cs_error registry_readlocal_key(dir_t dir, char *keyname);
+cs_error registry_readlocal_key(dir_t dir, char *keyname, size_t keyname_len);
 
 cs_error registry_readlocal_uint(dir_t dir, uint64_t *val);
 
@@ -62,10 +62,15 @@ cs_error registry_readlocal_ptr(dir_t dir, void **val);
 
 cs_error registry_readlocal_int(dir_t dir, int64_t *val);
 
-cs_error registry_readlocal_str(dir_t dir, char **val);
+cs_error registry_readlocal_str(dir_t dir, char *val, size_t *val_len);
 
 cs_error registry_readlocal_bool(dir_t dir, bool *val);
 
 cs_error registry_readlocal_dir(dir_t dir, dir_t *val);
+
+// Release a directory/key handle obtained from registry_getdirectory(),
+// registry_next() or registry_readlocal_dir().  Handles keep the underlying
+// kvs node alive across concurrent removals until released.
+cs_error registry_release_directory(dir_t dir);
 
 #endif

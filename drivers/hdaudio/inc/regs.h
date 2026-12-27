@@ -180,6 +180,7 @@ typedef struct PACKED
 
 #define HDA_SD_CTL_SRST     (1u << 0)
 #define HDA_SD_CTL_RUN      (1u << 1)
+#define HDA_SD_STS_BCIS     (1u << 2)
 #define HDA_SD_STS_CLEAR    0x1C
 
 #endif

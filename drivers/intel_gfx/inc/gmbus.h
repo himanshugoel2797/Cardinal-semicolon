@@ -17,6 +17,7 @@
 
 void igfx_gmbus_init(igfx_dev_state_t *driver_state);
 
-void igfx_gmbus_read(igfx_dev_state_t *driver, uint32_t disp_idx, uint8_t offset, uint16_t sz, uint8_t *buf);
+#include <stdbool.h>
+bool igfx_gmbus_read(igfx_dev_state_t *driver, uint32_t disp_idx, uint8_t offset, uint16_t sz, uint8_t *buf);
 
 #endif

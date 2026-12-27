@@ -321,6 +321,16 @@ static void virtio_input_flush_pointer(virtio_input_driver_state_t *d)
             virtio_input_push_button(d, VIRTIO_INPUT_BTN_LEFT_INDEX, p->down);
     }
 
+    // Relative motion deltas are per-report accumulations, not an absolute
+    // position; reset them after flushing so they do not grow forever. Tablets
+    // (has_abs) keep their absolute position. Wheel is always a delta.
+    if (!d->has_abs)
+    {
+        p->x = 0;
+        p->y = 0;
+    }
+    p->wheel = 0;
+
     p->dirty_x = false;
     p->dirty_y = false;
     p->dirty_wheel = false;
@@ -394,6 +404,8 @@ static void virtio_input_handle_event(virtio_input_driver_state_t *d, const virt
                 virtio_input_push_key(d, key, value != 0);
             }
         }
+        // Right/middle buttons and REL_HWHEEL are not handled: CoreInput's
+        // input.h defines no corresponding pointer event indices.
         break;
 
     case VIRTIO_INPUT_EV_SYN:
@@ -580,28 +592,43 @@ static void virtio_input_poll(virtio_input_driver_state_t *d)
     }
 }
 
+static void virtio_input_ack_and_signal(int slot)
+{
+    virtio_input_driver_state_t *d = &devices[slot];
+    if (d->common_state != NULL && d->common_state->isr_cfg != NULL)
+        (void)*d->common_state->isr_cfg;
+    virtio_poll_signal(&d->poll);
+}
+
 static void virtio_input_intrpt_handler0(int idx)
 {
     (void)idx;
-    virtio_poll_signal(&devices[0].poll);
+    virtio_input_ack_and_signal(0);
 }
 
 static void virtio_input_intrpt_handler1(int idx)
 {
     (void)idx;
-    virtio_poll_signal(&devices[1].poll);
+    virtio_input_ack_and_signal(1);
 }
 
 static void virtio_input_intrpt_handler2(int idx)
 {
     (void)idx;
-    virtio_poll_signal(&devices[2].poll);
+    virtio_input_ack_and_signal(2);
 }
 
 static void virtio_input_intrpt_handler3(int idx)
 {
     (void)idx;
-    virtio_poll_signal(&devices[3].poll);
+    virtio_input_ack_and_signal(3);
+}
+
+static void virtio_input_poll_cb(void *ctx)
+{
+    virtio_input_driver_state_t *d = (virtio_input_driver_state_t *)ctx;
+    if (d != NULL)
+        virtio_input_poll(d);
 }
 
 static void virtio_input_task_handler(void *arg)
@@ -610,17 +637,9 @@ static void virtio_input_task_handler(void *arg)
     if (d == NULL)
         return;
 
-    while (true)
-    {
-        local_spinlock_lock(&d->poll.queue_avl);
-        d->poll.signalled = false;
-        virtio_input_poll(d);
-        local_spinlock_unlock(&d->poll.queue_avl);
-
-        // Poll every iteration as a fallback if an MSI is missed, and yield so
-        // the task never starves the rest of the system.
-        task_yield();
-    }
+    // poll_always provides a missed-MSI fallback; the shared loop sleeps when
+    // the poll pass was not triggered by a real interrupt.
+    virtio_run_poll_loop(&d->poll, virtio_input_poll_cb, d);
 }
 
 static void virtio_input_log_hex(const char *label, uint32_t value)
@@ -660,7 +679,6 @@ int module_init(void *ecam_addr)
     memset(d, 0, sizeof(*d));
     d->in_use = true;
     d->slot = slot;
-    d->qlen = VIRTIO_INPUT_QUEUE_LEN;
 
     DEBUG_PRINT("[VirtioInput] initializing...\r\n");
 
@@ -780,6 +798,17 @@ int module_init(void *ecam_addr)
         goto fail;
     }
 
+    // Use the queue length the device actually accepted (clamped/rounded by
+    // virtio_setupqueue) for the ring layout and descriptor count.
+    d->common_state->common_cfg->queue_select = VIRTIO_INPUT_Q_EVENT;
+    uint16_t event_qlen = d->common_state->common_cfg->queue_size;
+    if (event_qlen == 0)
+    {
+        DEBUG_PRINT("[VirtioInput] invalid eventq size\r\n");
+        goto fail;
+    }
+    d->qlen = event_qlen;
+
     void *statusq = virtio_setupqueue(d->common_state, VIRTIO_INPUT_Q_STATUS, VIRTIO_INPUT_QUEUE_LEN);
     if (statusq == NULL)
     {
@@ -789,7 +818,10 @@ int module_init(void *ecam_addr)
 
     virtio_driver_ok(d->common_state);
 
-    size_t evbuf_sz = (size_t)VIRTIO_INPUT_NEV * VIRTIO_INPUT_EVENT_SIZE;
+    d->nev = VIRTIO_INPUT_NEV;
+    if (d->nev > (int)d->qlen)
+        d->nev = (int)d->qlen;
+    size_t evbuf_sz = (size_t)d->nev * VIRTIO_INPUT_EVENT_SIZE;
     uintptr_t evbuf_phys = physmem_alloc(0, 0, physmem_alloc_flags_data, evbuf_sz);
     if (evbuf_phys == PHYSMEM_NO_ALLOC)
     {
@@ -803,9 +835,10 @@ int module_init(void *ecam_addr)
 
     uint8_t *qbase = (uint8_t *)eventq;
     d->descs = (volatile virtq_desc_t *)qbase;
-    d->avail = (volatile virtq_avail_t *)(qbase + 16u * VIRTIO_INPUT_QUEUE_LEN);
-    d->used = (volatile virtq_used_t *)(qbase + 16u * VIRTIO_INPUT_QUEUE_LEN +
-                                        6u + 2u * VIRTIO_INPUT_QUEUE_LEN);
+    d->avail = (volatile virtq_avail_t *)(qbase +
+                                          virtio_queue_avail_offset(d->qlen));
+    d->used = (volatile virtq_used_t *)(qbase +
+                                        virtio_queue_used_offset(d->qlen));
     d->last_used = 0;
 
     if (d->has_keyboard)
@@ -871,10 +904,12 @@ int module_init(void *ecam_addr)
         goto fail;
     }
 
+    d->poll.poll_always = true;
     d->poll.inited = true;
     if (task_start_kernel(task_id, virtio_input_task_handler, d) != CS_OK)
     {
         DEBUG_PRINT("[VirtioInput] task_start_kernel failed\r\n");
+        task_end_kernel(task_id);
         goto fail;
     }
 
@@ -892,7 +927,19 @@ fail:
         input_device_unregister(&d->ptr_desc);
         d->ptr_registered = false;
     }
+    if (d->evbuf_phys != 0)
+    {
+        physmem_free(d->evbuf_phys, (size_t)d->nev * VIRTIO_INPUT_EVENT_SIZE);
+        d->evbuf_phys = 0;
+        d->evbuf = NULL;
+    }
+    if (d->common_state != NULL)
+    {
+        virtio_shutdown(d->common_state);
+        d->common_state = NULL;
+    }
     d->poll.inited = false;
+    d->poll.poll_always = false;
     d->in_use = false;
     return 0;
 }

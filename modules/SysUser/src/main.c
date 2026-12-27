@@ -19,6 +19,5 @@ int module_init()
 
 int user_mp_init()
 {
-    syscall_plat_init();
-    return 0;
+    return syscall_plat_init();
 }

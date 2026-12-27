@@ -67,7 +67,7 @@ static int blk_request(uint32_t type, uint64_t lba, uint32_t count)
         return -1;
     if (count == 0 || count > VIRTIO_BLK_MAX_SECTORS)
         return -1;
-    if (lba + count < lba || lba + count > device.capacity)
+    if (lba > device.capacity || (uint64_t)count > device.capacity - lba)
         return -1;
 
     uint8_t *dma = (uint8_t *)device.dma_virt;
@@ -118,8 +118,13 @@ static int blk_request(uint32_t type, uint64_t lba, uint32_t count)
     {
         if (timer_timeout_expired(&to))
         {
+            // A timed-out request still owns its descriptors and the shared
+            // DMA buffer, and the device may complete it asynchronously later.
+            // Reusing the single queue/buffer without a full device reset could
+            // let a stale completion clobber a later request, so fail the device
+            // permanently (recovery requires re-running bring-up).
             device.failed = true;
-            DEBUG_PRINT("[VirtioBlk] request timed out\r\n");
+            DEBUG_PRINT("[VirtioBlk] request timed out; device marked failed\r\n");
             return -1;
         }
         __asm__ volatile("pause");
@@ -141,7 +146,7 @@ static int vblk_read(void *state, uint64_t lba, uint32_t count, void *buf)
         return -1;
     if (count == 0)
         return 0;
-    if (lba + count < lba || lba + count > dev->capacity)
+    if (lba > dev->capacity || (uint64_t)count > dev->capacity - lba)
         return -1;
 
     uint8_t *out = (uint8_t *)buf;
@@ -174,7 +179,7 @@ static int vblk_write(void *state, uint64_t lba, uint32_t count, const void *buf
         return -1;
     if (count == 0)
         return 0;
-    if (lba + count < lba || lba + count > dev->capacity)
+    if (lba > dev->capacity || (uint64_t)count > dev->capacity - lba)
         return -1;
 
     const uint8_t *in = (const uint8_t *)buf;
@@ -234,23 +239,58 @@ int module_init(void *ecam_addr)
     if (!virtio_features_ok(device.vstate))
     {
         DEBUG_PRINT("[VirtioBlk] device rejected FEATURES_OK\r\n");
-        return 0;
+        goto fail;
     }
 
-    // Set up the single request queue.
-    device.q_len = VIRTIO_BLK_QUEUE_LEN;
-    void *queue = virtio_setupqueue(device.vstate, 0, VIRTIO_BLK_QUEUE_LEN);
+    if (device.vstate->common_cfg == NULL)
+    {
+        DEBUG_PRINT("[VirtioBlk] missing common config\r\n");
+        goto fail;
+    }
+
+    // Query the device's maximum queue size and clamp/round to a power of two
+    // before asking the common layer to set up the queue, so our ring layout
+    // always matches the queue length actually negotiated.
+    device.vstate->common_cfg->queue_select = 0;
+    uint16_t max_qlen = device.vstate->common_cfg->queue_size;
+    if (max_qlen == 0)
+    {
+        DEBUG_PRINT("[VirtioBlk] no request queue\r\n");
+        goto fail;
+    }
+    uint16_t qlen = VIRTIO_BLK_QUEUE_LEN;
+    if (qlen > max_qlen)
+        qlen = max_qlen;
+    while (qlen & (uint16_t)(qlen - 1u))
+        qlen &= (uint16_t)(qlen - 1u);
+    // Each request uses a 3-descriptor chain (header/data/status).
+    if (qlen < 4)
+    {
+        DEBUG_PRINT("[VirtioBlk] request queue too small\r\n");
+        goto fail;
+    }
+
+    void *queue = virtio_setupqueue(device.vstate, 0, (int)qlen);
     if (queue == NULL)
     {
         DEBUG_PRINT("[VirtioBlk] no request queue\r\n");
-        return 0;
+        goto fail;
     }
 
+    device.vstate->common_cfg->queue_select = 0;
+    uint16_t actual_qlen = device.vstate->common_cfg->queue_size;
+    if (actual_qlen < 4 || actual_qlen > max_qlen ||
+        (actual_qlen & (uint16_t)(actual_qlen - 1u)))
+    {
+        DEBUG_PRINT("[VirtioBlk] invalid negotiated queue size\r\n");
+        goto fail;
+    }
+    device.q_len = actual_qlen;
+
     uint8_t *qbase = (uint8_t *)queue;
-    size_t qlen = VIRTIO_BLK_QUEUE_LEN;
     device.descs = (virtq_desc_t *)qbase;
-    device.avail = (virtq_avail_t *)(qbase + 16 * qlen);
-    device.used = (virtq_used_t *)(qbase + 16 * qlen + 6 + 2 * qlen);
+    device.avail = (virtq_avail_t *)(qbase + virtio_queue_avail_offset(actual_qlen));
+    device.used = (virtq_used_t *)(qbase + virtio_queue_used_offset(actual_qlen));
     device.last_used_idx = 0;
 
     // Capacity is a u64 sector count at device-config offset 0.
@@ -258,7 +298,7 @@ int module_init(void *ecam_addr)
     if (devcfg == NULL)
     {
         DEBUG_PRINT("[VirtioBlk] missing device config\r\n");
-        return 0;
+        goto fail;
     }
     uint32_t cap_lo = (uint32_t)devcfg[0] | ((uint32_t)devcfg[1] << 8) |
                       ((uint32_t)devcfg[2] << 16) | ((uint32_t)devcfg[3] << 24);
@@ -269,7 +309,7 @@ int module_init(void *ecam_addr)
     if (device.capacity == 0)
     {
         DEBUG_PRINT("[VirtioBlk] no usable capacity; not registering\r\n");
-        return 0;
+        goto fail;
     }
 
     char capbuf[24];
@@ -287,7 +327,7 @@ int module_init(void *ecam_addr)
     if (dma_phys == PHYSMEM_NO_ALLOC)
     {
         DEBUG_PRINT("[VirtioBlk] out of memory allocating DMA buffer\r\n");
-        return 0;
+        goto fail;
     }
     device.dma_phys = dma_phys;
     device.dma_virt = (void *)vmem_phystovirt((intptr_t)dma_phys, VIRTIO_BLK_DMA_SIZE,
@@ -295,7 +335,7 @@ int module_init(void *ecam_addr)
     if (device.dma_virt == NULL)
     {
         DEBUG_PRINT("[VirtioBlk] failed to map DMA buffer\r\n");
-        return 0;
+        goto fail;
     }
     memset(device.dma_virt, 0, VIRTIO_BLK_DMA_SIZE);
 
@@ -313,9 +353,24 @@ int module_init(void *ecam_addr)
     if (storage_register_blockdev(&bd, &device.storage_handle) != 0)
     {
         DEBUG_PRINT("[VirtioBlk] failed to register with CoreStorage\r\n");
-        return 0;
+        goto fail;
     }
 
     DEBUG_PRINT("[VirtioBlk] registered vblk0 with CoreStorage\r\n");
+    return 0;
+
+fail:
+    if (device.dma_phys != 0)
+    {
+        physmem_free(device.dma_phys,
+                     ALIGN_UP((size_t)VIRTIO_BLK_DMA_SIZE, KiB(4)));
+        device.dma_phys = 0;
+    }
+    device.dma_virt = NULL;
+    if (device.vstate != NULL)
+    {
+        virtio_shutdown(device.vstate);
+        device.vstate = NULL;
+    }
     return 0;
 }

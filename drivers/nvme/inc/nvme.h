@@ -18,6 +18,8 @@
 // ============================================================================
 #define NVME_REG_CAP 0x00u
 #define NVME_REG_VS 0x08u
+#define NVME_REG_INTMS 0x0Cu
+#define NVME_REG_INTMC 0x10u
 #define NVME_REG_CC 0x14u
 #define NVME_REG_CSTS 0x1Cu
 #define NVME_REG_AQA 0x24u
@@ -59,6 +61,7 @@
 // Identify data structure field offsets.
 #define NVME_ID_CTRL_NN_OFFSET 516u // Number of Namespaces (u32)
 #define NVME_ID_NS_NSZE_OFFSET 0u   // Namespace Size in logical blocks (u64)
+#define NVME_ID_NS_NLBAF_OFFSET 25u // Number of LBA Formats (0-based, u8)
 #define NVME_ID_NS_FLBAS_OFFSET 26u // Formatted LBA Size (u8)
 #define NVME_ID_NS_LBAF_OFFSET 128u // LBA Format list (u32 each)
 
@@ -139,6 +142,7 @@ typedef struct
     uint8_t *dma_virt; // shared bounce buffer, 2 pages, page-aligned
     uint64_t dma_phys;
     size_t dma_size;
+    int failed; // set on command timeout; controller refuses further commands
     int lock;
 } nvme_ctrl_t;
 
@@ -147,7 +151,11 @@ typedef struct
 // ============================================================================
 // Reset, program admin queues, enable, IDENTIFY controller, create the I/O
 // queue pair. Returns 0 on success and writes the controller's NN to *nn_out.
+// On failure all queues/buffers are released and the controller is disabled.
 int nvme_ctrl_init(nvme_ctrl_t *c, volatile uint8_t *mmio, uint32_t *nn_out);
+
+// Disable the controller and release all queues and DMA buffers owned by `c`.
+void nvme_ctrl_free(nvme_ctrl_t *c);
 
 // IDENTIFY NAMESPACE for `nsid`; returns NSZE and the selected block size.
 int nvme_ctrl_identify_ns(nvme_ctrl_t *c, uint32_t nsid, uint64_t *nsze_out,

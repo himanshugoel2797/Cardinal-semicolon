@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <cardinal/local_spinlock.h>
 
 #define SERIAL_A ((uint16_t)0x3f8)
 #define SERIAL_A_STATUS (SERIAL_A + 5)
@@ -35,66 +36,113 @@ static int line = 0;
 static int line_limit = 0;
 static char *hex_str = "0123456789ABCDEF";
 static char *dec_str = "0123456789";
+static int g_debug_lock = 0;
 
 int kernel_updatetraphandlers();
 
 static inline bool serial_outputisready()
 {
-    char s = 0;
-    s = inb(SERIAL_A_STATUS);
-
-    return s & 0x20;
+    uint8_t s = inb(SERIAL_A_STATUS);
+    return (s & 0x20) != 0;
 }
 
 static inline bool serial_inputisready()
 {
-    char s = 0;
-    s = inb(SERIAL_A_STATUS);
-
-    return s & 0x1;
+    uint8_t s = inb(SERIAL_A_STATUS);
+    if (s == 0xFF)
+        return false; // UART absent
+    return (s & 0x1) != 0;
 }
 
 static inline void serial_output(char c)
 {
-    while (serial_outputisready() == 0)
-        ;
+    uint32_t spins = 0;
+    while (serial_outputisready() == 0) {
+        if (++spins >= 1000000u)
+            return; // stuck/absent transmitter: drop rather than hang
+        __asm__ volatile("pause");
+    }
     outb(SERIAL_A, c);
+}
+
+static inline int serial_try_input(void)
+{
+    if (!serial_inputisready())
+        return -1;
+    return inb(SERIAL_A);
 }
 
 static inline char serial_input()
 {
-    char c = 0;
-    while (serial_inputisready() == 0)
-        ;
-    c = inb(SERIAL_A);
-    return c;
+    for (;;) {
+        int c = serial_try_input();
+        if (c >= 0)
+            return (char)c;
+        __asm__ volatile("pause");
+    }
 }
 
-static void render_char(char c)
+static void render_char_locked(char c)
 {
+    if (fbuf == NULL || char_pos_limit <= 0 || line_limit <= 0)
+        return;
     int x = 0;
     int y = 0;
-    char *bitmap = font8x8_basic[(int)c];
+    unsigned char uc = (unsigned char)c;
+    if (uc >= 128)
+        uc = '?';
+    char *bitmap = font8x8_basic[uc];
     //memset(fbuf, 0xff, stride * 500);
     for (; x < 8; x++)
     {
         for (y = 0; y < 8; y++)
         {
-            bool set = bitmap[y] & 1 << x;
+            bool set = (uint8_t)bitmap[y] & (1 << x);
             fbuf[(y + line * 10) * stride / sizeof(uint32_t) + x + 8 * char_pos] = set ? 0xffffffff : 0x0;
         }
     }
     char_pos = (char_pos + 1) % char_pos_limit;
 }
 
+static void render_char(char c)
+{
+    int state = cli();
+    local_spinlock_lock(&g_debug_lock);
+    render_char_locked(c);
+    local_spinlock_unlock(&g_debug_lock);
+    sti(state);
+}
+
 int sysdebug_install_lfb()
 {
-
     CardinalBootInfo *b_info = GetBootInfo();
-    fbuf = (uint32_t *)(b_info->FramebufferAddress + 0xffff808000000000);
-    stride = b_info->FramebufferPitch;
-    char_pos_limit = b_info->FramebufferWidth / 8;
-    line_limit = b_info->FramebufferHeight / 10;
+    fbuf = NULL;
+    stride = 0;
+    char_pos_limit = 0;
+    line_limit = 0;
+    char_pos = 0;
+    line = 0;
+
+    if (b_info == NULL)
+        return 0;
+    uint64_t fb_addr = b_info->FramebufferAddress;
+    uint32_t width = b_info->FramebufferWidth;
+    uint32_t height = b_info->FramebufferHeight;
+    uint32_t pitch = b_info->FramebufferPitch;
+    if (fb_addr == 0 || fb_addr == ~0ULL || width < 8 || height < 10 ||
+        pitch == 0 || (pitch % sizeof(uint32_t)) != 0 ||
+        (uint64_t)pitch < (uint64_t)width * 4ull)
+        return 0; // no usable framebuffer: leave fbuf disabled
+
+    int cpl = (int)(width / 8);
+    int ll = (int)(height / 10);
+    if (cpl <= 0 || ll <= 0)
+        return 0;
+
+    fbuf = (uint32_t *)(fb_addr + 0xffff808000000000ULL);
+    stride = (int)pitch;
+    char_pos_limit = cpl;
+    line_limit = ll;
 
     /*uint32_t *fbuf_ptr = fbuf;
     char *img_data = header_data;
@@ -116,12 +164,18 @@ int sysdebug_install_lfb()
 void print_stream(void (*output_stream)(char) NONNULL,
                   const char *str NONNULL)
 {
+    if (output_stream == NULL || str == NULL)
+        return;
+    int state = cli();
+    local_spinlock_lock(&g_debug_lock);
     while (*str != 0)
     {
         if (fbuf != NULL)
-            render_char(*str);
+            render_char_locked(*str);
         output_stream(*(str++));
     }
+    local_spinlock_unlock(&g_debug_lock);
+    sti(state);
 }
 
 // Hook invoked at the top of debug_handle_trap (the PANIC path) before the
@@ -138,17 +192,32 @@ int WEAK debug_handle_trap()
         g_trap_hook(); // death-test path: may report + reset (never returns) when armed
     const char *p = priv_s;
     print_str(p);
+
+    // In test mode a panic that is not an armed death test must fail the run
+    // rather than hang forever in the interactive debug shell.
+    CardinalBootInfo *bi = GetBootInfo();
+    if (bi != NULL && strstr(bi->Cmdline, "cardinal.test") != NULL) {
+        void (*exit_fn)(int) = (void (*)(int))elf_resolvefunction("test_platform_exit");
+        if (exit_fn != NULL) {
+            print_str("\r\n[debug] panic in test mode; exiting failure\r\n");
+            exit_fn(1);
+        }
+    }
+
     debug_shell(serial_input, serial_output);
     return 0;
 }
 int WEAK print_str(const char *s)
 {
+    if (s == NULL)
+        return -1;
     int state = cli();
+    local_spinlock_lock(&g_debug_lock);
     //print_stream(serial_output, SET_RED_BG SET_WHITE_FG);
     log(s);
     if (fbuf != NULL)
         for (const char *r = s; *r != 0; r++)
-            render_char(*r);
+            render_char_locked(*r);
     // Once CSMUX is active, the debug log rides CSMUX_CH_LOG over whatever the one
     // link is -- COM1 or a USB-serial adapter -- so a board whose only serial is a
     // USB-to-serial dongle still gets the log, alongside control (ch1) and GDB
@@ -163,7 +232,7 @@ int WEAK print_str(const char *s)
         csmux_raw_write(s, (uint32_t)strlen(s));
     //print_stream(serial_output, SET_BLACK_BG SET_WHITE_FG);
 
-    if (fbuf != NULL)
+    if (fbuf != NULL && line_limit > 0)
     {
 
         while (*s != 0)
@@ -185,13 +254,20 @@ int WEAK print_str(const char *s)
         //    ;
     }
 
+    local_spinlock_unlock(&g_debug_lock);
     sti(state);
     return 0;
 }
 
 void WEAK set_trap_str(const char *s)
 {
-    strncpy(priv_s, s, 2048);
+    if (s == NULL) {
+        priv_s[0] = '\0';
+        return;
+    }
+    size_t n = strnlen(s, sizeof(priv_s) - 1);
+    memcpy(priv_s, s, n);
+    priv_s[n] = '\0';
 }
 
 int debug_shell(char (*input_stream)(), void (*output_stream)(char))
@@ -210,6 +286,7 @@ int debug_shell(char (*input_stream)(), void (*output_stream)(char))
     int cmd_buf_pos = 0;
     bool clear_buf = false;
     bool cmd_fnd = false;
+    bool esc_pending = false;
     memset(cmd_buf, 0, cmd_buf_len);
 
     print_stream(output_stream,
@@ -218,41 +295,58 @@ int debug_shell(char (*input_stream)(), void (*output_stream)(char))
 
     while (true)
     {
-        char nchar = input_stream();
-
-        if (nchar == '\e') // Consume esc characters
-            continue;
-
-        if (nchar == '\b')
-            cmd_buf[--cmd_buf_pos] = 0;
-        else if (nchar != '\r')
-            cmd_buf[cmd_buf_pos++] = nchar;
-
-        if (nchar == '\b')
-        {
-            output_stream('\b');
-            output_stream(' ');
-            output_stream('\b');
+        char nchar;
+        if (input_stream == serial_input) {
+            // Non-blocking poll with a bounded idle timeout so an unattended
+            // panic (or absent UART) does not hang the machine forever.
+            uint64_t idle = 0;
+            for (;;) {
+                int c = serial_try_input();
+                if (c >= 0) {
+                    nchar = (char)c;
+                    break;
+                }
+                if (++idle >= 200000000ull) {
+                    print_stream(output_stream, "\r\n[debug shell timeout]\r\n");
+                    return -1;
+                }
+                __asm__ volatile("pause");
+            }
+        } else {
+            nchar = input_stream();
         }
-        else if (nchar == '\r')
-        {
+
+        if (nchar == '\n')
+            nchar = '\r';
+
+        if (esc_pending) {
+            esc_pending = false;
+            if (nchar == 'x' || nchar == 'q' || nchar == '\e')
+                return 0;
+            continue; // swallow the rest of the escape sequence
+        }
+        if (nchar == '\e') {
+            esc_pending = true;
+            continue;
+        }
+
+        if (nchar == '\b') {
+            if (cmd_buf_pos > 0) {
+                cmd_buf[--cmd_buf_pos] = '\0';
+                output_stream('\b');
+                output_stream(' ');
+                output_stream('\b');
+            }
+            continue;
+        }
+
+        if (nchar == '\r') {
+            cmd_buf[cmd_buf_pos] = '\0';
             output_stream('\r');
             output_stream('\n');
-        }
-        else
-            output_stream(nchar);
-
-        // help - list commands
-        // call - call method by name
-        // clear - clear terminal
-        // TODO: add a function to install new commands
-
-        if (nchar == '\r')
-        {
-
             output_stream('\t');
 
-            if (strncmp(cmd_buf, "call", 4) == 0)
+            if (strncmp(cmd_buf, "call", 4) == 0 && cmd_buf[4] == ' ')
             {
                 cmd_fnd = true;
                 char *func_name = cmd_buf + 5;
@@ -263,6 +357,7 @@ int debug_shell(char (*input_stream)(), void (*output_stream)(char))
                 else
                 {
                     int retVal = f();
+                    (void)retVal;
                 }
             }
 
@@ -272,9 +367,13 @@ int debug_shell(char (*input_stream)(), void (*output_stream)(char))
                     "Unknown Command. Enter 'help' for a list of commands.\r\n");
 
             clear_buf = true;
+        } else if (cmd_buf_pos < cmd_buf_len - 1) {
+            cmd_buf[cmd_buf_pos++] = nchar;
+            cmd_buf[cmd_buf_pos] = '\0';
+            output_stream(nchar);
         }
 
-        if ((cmd_buf_pos == cmd_buf_len - 1) | clear_buf)
+        if (clear_buf)
         {
             memset(cmd_buf, 0, cmd_buf_len);
             clear_buf = false;
@@ -302,9 +401,7 @@ int init_serial_debug()
     if (base == BASE_HEX)                             \
         for (int i = (bitcnt - 4); i >= 0; i -= 4)     \
         {                                              \
-            while (serial_outputisready() == 0)        \
-                ;                                      \
-            outb(SERIAL_A, hex_str[(num >> i) & 0xF]); \
+            serial_output(hex_str[(num >> i) & 0xF]);  \
         }
 
 int WEAK print_int8(int8_t num, uint8_t base)

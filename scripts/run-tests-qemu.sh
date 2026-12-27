@@ -10,9 +10,10 @@
 #   cmake --build build --target test-image # produce build/ISO/os-test.iso
 #   ./scripts/run-tests-qemu.sh             # run the tests
 #
-# Pass/fail is decided primarily by the serial sentinel the runner prints
-# ("[SysTest] ALL TESTS PASSED" / "[SysTest] TESTS FAILED"); the isa-debug-exit
-# code (33 pass / 35 fail) is used as a corroborating signal. Exit 0 == passed.
+# Pass requires BOTH the serial sentinel ("[SysTest] ALL TESTS PASSED" without
+# "[SysTest] TESTS FAILED") AND QEMU exit code 33 from isa-debug-exit. A timeout
+# (124) or any other QEMU exit code is a failure even if the sentinel appeared.
+# Exit 0 == passed.
 #
 # Env overrides:
 #   ISO=path        test ISO        (default build/ISO/os-test.iso)
@@ -70,15 +71,34 @@ cat "$LOG"
 echo "----------------------"
 echo "[run-tests] qemu exit code: $qemu_code (33=pass via isa-debug-exit, 35=fail, 124=timeout)"
 
-if grep -q "\[SysTest\] ALL TESTS PASSED" "$LOG" && ! grep -q "\[SysTest\] TESTS FAILED" "$LOG"; then
+log_pass=0
+log_fail=0
+grep -q "\[SysTest\] ALL TESTS PASSED" "$LOG" && log_pass=1
+grep -q "\[SysTest\] TESTS FAILED" "$LOG" && log_fail=1
+
+if [ "$qemu_code" -eq 33 ] && [ "$log_pass" -eq 1 ] && [ "$log_fail" -eq 0 ]; then
   echo "[run-tests] RESULT: PASS"
   exit 0
 fi
 
-if grep -q "\[SysTest\] TESTS FAILED" "$LOG"; then
-  echo "[run-tests] RESULT: FAIL (one or more tests failed)" >&2
+if [ "$qemu_code" -eq 124 ]; then
+  echo "[run-tests] RESULT: FAIL (timed out after ${TIMEOUT}s; expected qemu exit 33)" >&2
   exit 1
 fi
 
-echo "[run-tests] RESULT: FAIL (no SysTest completion sentinel found -- boot hang/panic?)" >&2
+if [ "$log_fail" -eq 1 ]; then
+  echo "[run-tests] RESULT: FAIL (one or more tests failed; qemu exit code $qemu_code)" >&2
+  exit 1
+fi
+
+if [ "$qemu_code" -ne 33 ]; then
+  if [ "$log_pass" -eq 1 ]; then
+    echo "[run-tests] RESULT: FAIL (pass sentinel appeared but qemu exit code was $qemu_code, expected 33)" >&2
+  else
+    echo "[run-tests] RESULT: FAIL (qemu exit code $qemu_code, expected 33; no SysTest completion sentinel -- boot hang/panic?)" >&2
+  fi
+  exit 1
+fi
+
+echo "[run-tests] RESULT: FAIL (qemu exit code 33 but no SysTest pass sentinel found)" >&2
 exit 1

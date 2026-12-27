@@ -24,11 +24,13 @@ static inline int pci_setup_msi(pci_config_t *device, interrupt_flags_t flags)
         return -1;
 
     int int_val = 0;
-    interrupt_allocate(1, flags, &int_val);
+    if (interrupt_allocate(1, flags, &int_val) != CS_OK || int_val <= 0)
+        return -1;
 
     uintptr_t msi_addr = (uintptr_t)interrupt_msi_register_addr(0);
     uint32_t msi_msg = interrupt_msi_register_data(int_val);
-    pci_setmsiinfo(device, msi_val, &msi_addr, &msi_msg, 1);
+    if (pci_setmsiinfo(device, msi_val, &msi_addr, &msi_msg, 1) < 0)
+        return -1;
 
     return int_val;
 }
@@ -44,19 +46,26 @@ static inline int pci_setup_msi(pci_config_t *device, interrupt_flags_t flags)
 // allocated vector (>= 0), or -1 if the device has no MSI capability.
 static inline int pci_setup_msi_handler(pci_config_t *device, interrupt_flags_t flags, InterruptHandler handler)
 {
+    if (handler == NULL)
+        return -1;
+
     int int_cnt = 0;
     int msi_val = pci_getmsiinfo(device, &int_cnt);
     if (msi_val < 0)
         return -1;
 
     int int_val = 0;
-    if (interrupt_allocate(1, flags, &int_val) < 0)
+    if (interrupt_allocate(1, flags, &int_val) != CS_OK || int_val <= 0)
         return -1;                                   //don't fall back to vector 0 (reserved)
     interrupt_register_handler(int_val, handler);   //register BEFORE enabling the cap
 
     uintptr_t msi_addr = (uintptr_t)interrupt_msi_register_addr(0);
     uint32_t msi_msg = interrupt_msi_register_data(int_val);
-    pci_setmsiinfo(device, msi_val, &msi_addr, &msi_msg, 1);   //enables MSI(-X)
+    if (pci_setmsiinfo(device, msi_val, &msi_addr, &msi_msg, 1) < 0)
+    {
+        interrupt_unregister_handler(int_val, handler);
+        return -1;
+    }
 
     return int_val;
 }

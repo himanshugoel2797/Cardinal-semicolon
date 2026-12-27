@@ -19,6 +19,12 @@
 #define IPC_MAX_CAPS_PER_TASK 64
 #define IPC_MAX_TASKS 1024
 
+typedef struct ipc_call_frame {
+    uint32_t endpoint_idx;
+    uint64_t generation;
+    struct ipc_call_frame *prev;
+} ipc_call_frame_t;
+
 typedef struct {
     bool live;
     uint64_t generation;
@@ -26,6 +32,10 @@ typedef struct {
     const ipc_dispatch_entry_t *dispatch;
     uint32_t count;
     void *ctx;
+    // Number of ipc_call() invocations currently executing this endpoint's
+    // handler. A dead endpoint with inflight > 0 keeps dispatch/ctx alive and
+    // is not reused until the last call drains.
+    uint32_t inflight;
 } ipc_endpoint_t;
 
 typedef struct {
@@ -38,6 +48,10 @@ typedef struct {
 
 typedef struct {
     ipc_cap_entry_t caps[IPC_MAX_CAPS_PER_TASK];
+    // Active ipc_call() frames for this task, linked through stack-local frame
+    // nodes. Used to detect a handler releasing its own endpoint (which cannot
+    // wait for itself to drain).
+    ipc_call_frame_t *call_stack;
 } ipc_task_caps_t;
 
 static ipc_endpoint_t endpoints[IPC_MAX_ENDPOINTS];
@@ -50,18 +64,61 @@ static bool task_id_valid(cs_id tid)
     return tid != 0 && tid < IPC_MAX_TASKS;
 }
 
-// Caller must hold ipc_lock.
-static ipc_task_caps_t *get_task_caps_locked(cs_id tid, bool create)
+// All ipc_lock critical sections run with interrupts disabled so a timer tick
+// on the same core can never try to reacquire ipc_lock and self-deadlock.
+static int ipc_lock_acquire(void)
+{
+    int irq_state = cli();
+    local_spinlock_lock(&ipc_lock);
+    return irq_state;
+}
+
+static void ipc_lock_release(int irq_state)
+{
+    local_spinlock_unlock(&ipc_lock);
+    sti(irq_state);
+}
+
+// Caller must hold ipc_lock. Task capability tables are prepared by
+// ensure_task_caps() outside the lock; no allocation happens under ipc_lock.
+static ipc_task_caps_t *get_task_caps_locked(cs_id tid)
+{
+    if (!task_id_valid(tid))
+        return NULL;
+    return task_caps[tid];
+}
+
+// Return the task's capability table, allocating and installing it if needed.
+// Allocation and the losing-race free both happen outside ipc_lock.
+static ipc_task_caps_t *ensure_task_caps(cs_id tid)
 {
     if (!task_id_valid(tid))
         return NULL;
 
-    if (task_caps[tid] == NULL && create) {
-        task_caps[tid] = (ipc_task_caps_t *)malloc(sizeof(ipc_task_caps_t));
-        if (task_caps[tid] != NULL)
-            memset(task_caps[tid], 0, sizeof(ipc_task_caps_t));
+    int irq_state = ipc_lock_acquire();
+    ipc_task_caps_t *tbl = task_caps[tid];
+    ipc_lock_release(irq_state);
+    if (tbl != NULL)
+        return tbl;
+
+    ipc_task_caps_t *fresh = (ipc_task_caps_t *)malloc(sizeof(ipc_task_caps_t));
+    if (fresh == NULL)
+        return NULL;
+    memset(fresh, 0, sizeof(ipc_task_caps_t));
+
+    irq_state = ipc_lock_acquire();
+    if (task_caps[tid] == NULL) {
+        task_caps[tid] = fresh;
+        tbl = fresh;
+        fresh = NULL;
+    } else {
+        tbl = task_caps[tid];
     }
-    return task_caps[tid];
+    ipc_lock_release(irq_state);
+
+    if (fresh != NULL)
+        free(fresh);
+    return tbl;
 }
 
 // Caller must hold ipc_lock.
@@ -99,9 +156,22 @@ static ipc_cap_t alloc_handle_locked(void)
     return h;
 }
 
+// Caller must hold ipc_lock. Clear the endpoint's server-visible fields once no
+// call can be running against it.
+static void clear_dead_endpoint_locked(ipc_endpoint_t *ep)
+{
+    ep->name[0] = '\0';
+    ep->dispatch = NULL;
+    ep->count = 0;
+    ep->ctx = NULL;
+}
+
 cs_error ipc_endpoint_create(const char *name, const ipc_dispatch_entry_t *dispatch, uint32_t count, void *ctx, ipc_cap_t *out_cap)
 {
-    if (name == NULL || dispatch == NULL || out_cap == NULL)
+    if (out_cap == NULL)
+        return CS_INVALIDARG;
+    *out_cap = IPC_CAP_INVALID;
+    if (name == NULL || dispatch == NULL)
         return CS_INVALIDARG;
     if (count == 0 || count > IPC_MAX_OPS)
         return CS_INVALIDARG;
@@ -123,36 +193,36 @@ cs_error ipc_endpoint_create(const char *name, const ipc_dispatch_entry_t *dispa
     if (!task_id_valid(tid))
         return CS_OUTOFMEM;
 
-    local_spinlock_lock(&ipc_lock);
+    ipc_task_caps_t *tbl = ensure_task_caps(tid);
+    if (tbl == NULL)
+        return CS_OUTOFMEM;
+
+    int irq_state = ipc_lock_acquire();
 
     for (uint32_t i = 0; i < IPC_MAX_ENDPOINTS; i++) {
         if (endpoints[i].live && strcmp(endpoints[i].name, name) == 0) {
-            local_spinlock_unlock(&ipc_lock);
+            ipc_lock_release(irq_state);
             return CS_EXISTS;
         }
     }
 
     uint32_t ep_idx = IPC_MAX_ENDPOINTS;
     for (uint32_t i = 0; i < IPC_MAX_ENDPOINTS; i++) {
-        if (!endpoints[i].live) {
+        // A dead endpoint that still has in-flight handlers keeps its slot
+        // pinned until the last handler returns and its ctx can be dropped.
+        if (!endpoints[i].live && endpoints[i].inflight == 0) {
             ep_idx = i;
             break;
         }
     }
     if (ep_idx == IPC_MAX_ENDPOINTS) {
-        local_spinlock_unlock(&ipc_lock);
-        return CS_OUTOFMEM;
-    }
-
-    ipc_task_caps_t *tbl = get_task_caps_locked(tid, true);
-    if (tbl == NULL) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
         return CS_OUTOFMEM;
     }
 
     ipc_cap_entry_t *cap_entry = find_free_cap_entry_locked(tbl);
     if (cap_entry == NULL) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
         return CS_OUTOFMEM;
     }
 
@@ -164,6 +234,7 @@ cs_error ipc_endpoint_create(const char *name, const ipc_dispatch_entry_t *dispa
     ep->dispatch = dispatch;
     ep->count = count;
     ep->ctx = ctx;
+    ep->inflight = 0;
 
     ipc_cap_t handle = alloc_handle_locked();
     cap_entry->in_use = true;
@@ -173,13 +244,16 @@ cs_error ipc_endpoint_create(const char *name, const ipc_dispatch_entry_t *dispa
     cap_entry->is_owner = true;
 
     *out_cap = handle;
-    local_spinlock_unlock(&ipc_lock);
+    ipc_lock_release(irq_state);
     return CS_OK;
 }
 
 cs_error ipc_endpoint_lookup(const char *name, ipc_cap_t *out_cap)
 {
-    if (name == NULL || out_cap == NULL)
+    if (out_cap == NULL)
+        return CS_INVALIDARG;
+    *out_cap = IPC_CAP_INVALID;
+    if (name == NULL)
         return CS_INVALIDARG;
 
     cs_id tid = task_current();
@@ -189,7 +263,11 @@ cs_error ipc_endpoint_lookup(const char *name, ipc_cap_t *out_cap)
     if (strlen(name) >= IPC_MAX_NAME)
         return CS_DNE;
 
-    local_spinlock_lock(&ipc_lock);
+    ipc_task_caps_t *tbl = ensure_task_caps(tid);
+    if (tbl == NULL)
+        return CS_OUTOFMEM;
+
+    int irq_state = ipc_lock_acquire();
 
     uint32_t ep_idx = IPC_MAX_ENDPOINTS;
     for (uint32_t i = 0; i < IPC_MAX_ENDPOINTS; i++) {
@@ -199,19 +277,13 @@ cs_error ipc_endpoint_lookup(const char *name, ipc_cap_t *out_cap)
         }
     }
     if (ep_idx == IPC_MAX_ENDPOINTS) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
         return CS_DNE;
-    }
-
-    ipc_task_caps_t *tbl = get_task_caps_locked(tid, true);
-    if (tbl == NULL) {
-        local_spinlock_unlock(&ipc_lock);
-        return CS_OUTOFMEM;
     }
 
     ipc_cap_entry_t *cap_entry = find_free_cap_entry_locked(tbl);
     if (cap_entry == NULL) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
         return CS_OUTOFMEM;
     }
 
@@ -224,7 +296,7 @@ cs_error ipc_endpoint_lookup(const char *name, ipc_cap_t *out_cap)
     cap_entry->is_owner = false;
 
     *out_cap = handle;
-    local_spinlock_unlock(&ipc_lock);
+    ipc_lock_release(irq_state);
     return CS_OK;
 }
 
@@ -237,26 +309,28 @@ cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len,
     if (!task_id_valid(tid))
         return CS_DNE;
 
+    ipc_call_frame_t frame;
     ipc_handler_fn handler = NULL;
     void *ctx = NULL;
+    uint32_t ep_idx = 0;
 
-    local_spinlock_lock(&ipc_lock);
+    int irq_state = ipc_lock_acquire();
 
-    ipc_task_caps_t *tbl = get_task_caps_locked(tid, false);
+    ipc_task_caps_t *tbl = get_task_caps_locked(tid);
     ipc_cap_entry_t *cap_entry = find_cap_entry_locked(tbl, cap);
     if (cap_entry == NULL) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
         return CS_DNE;
     }
 
     if (cap_entry->endpoint_idx >= IPC_MAX_ENDPOINTS) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
         return CS_DNE;
     }
 
     ipc_endpoint_t *ep = &endpoints[cap_entry->endpoint_idx];
     if (!ep->live || ep->generation != cap_entry->generation) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
         return CS_DNE;
     }
 
@@ -268,26 +342,63 @@ cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len,
         }
     }
     if (entry == NULL) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
         return CS_DNE;
     }
 
     if (entry->req_size != req_len || entry->rep_size != rep_len) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
+        return CS_INVALIDARG;
+    }
+
+    if ((req == NULL && req_len > 0) || (rep == NULL && rep_len > 0)) {
+        ipc_lock_release(irq_state);
         return CS_INVALIDARG;
     }
 
     handler = entry->handler;
     ctx = ep->ctx;
+    ep_idx = cap_entry->endpoint_idx;
 
-    local_spinlock_unlock(&ipc_lock);
+    // Pin the endpoint across the handler invocation. Owner release marks the
+    // endpoint dead but cannot drop dispatch/ctx or reuse the slot while
+    // inflight is nonzero.
+    ep->inflight++;
+    frame.endpoint_idx = ep_idx;
+    frame.generation = ep->generation;
+    frame.prev = tbl->call_stack;
+    tbl->call_stack = &frame;
 
-    if (req == NULL && req_len > 0)
-        return CS_INVALIDARG;
-    if (rep == NULL && rep_len > 0)
-        return CS_INVALIDARG;
+    ipc_lock_release(irq_state);
 
-    return handler(ctx, req, req_len, rep, rep_len);
+    cs_error result = handler(ctx, req, req_len, rep, rep_len);
+
+    irq_state = ipc_lock_acquire();
+    tbl = get_task_caps_locked(tid);
+    if (tbl != NULL) {
+        if (tbl->call_stack == &frame) {
+            tbl->call_stack = frame.prev;
+        } else {
+            // Defensive unlink if the frame is not at the top for any reason.
+            ipc_call_frame_t **pp = &tbl->call_stack;
+            while (*pp != NULL) {
+                if (*pp == &frame) {
+                    *pp = frame.prev;
+                    break;
+                }
+                pp = &(*pp)->prev;
+            }
+        }
+    }
+
+    ep = &endpoints[ep_idx];
+    if (ep->inflight > 0)
+        ep->inflight--;
+    if (ep->inflight == 0 && !ep->live)
+        clear_dead_endpoint_locked(ep);
+
+    ipc_lock_release(irq_state);
+    return result;
 }
 
 cs_error ipc_cap_release(ipc_cap_t cap)
@@ -299,12 +410,12 @@ cs_error ipc_cap_release(ipc_cap_t cap)
     if (!task_id_valid(tid))
         return CS_DNE;
 
-    local_spinlock_lock(&ipc_lock);
+    int irq_state = ipc_lock_acquire();
 
-    ipc_task_caps_t *tbl = get_task_caps_locked(tid, false);
+    ipc_task_caps_t *tbl = get_task_caps_locked(tid);
     ipc_cap_entry_t *cap_entry = find_cap_entry_locked(tbl, cap);
     if (cap_entry == NULL) {
-        local_spinlock_unlock(&ipc_lock);
+        ipc_lock_release(irq_state);
         return CS_DNE;
     }
 
@@ -318,31 +429,79 @@ cs_error ipc_cap_release(ipc_cap_t cap)
     cap_entry->generation = 0;
     cap_entry->is_owner = false;
 
-    if (is_owner && ep_idx < IPC_MAX_ENDPOINTS) {
-        ipc_endpoint_t *ep = &endpoints[ep_idx];
-        if (ep->live && ep->generation == gen) {
-            ep->live = false;
-            ep->generation++;
-            ep->name[0] = '\0';
-            ep->dispatch = NULL;
-            ep->count = 0;
-            ep->ctx = NULL;
+    if (!is_owner || ep_idx >= IPC_MAX_ENDPOINTS) {
+        ipc_lock_release(irq_state);
+        return CS_OK;
+    }
+
+    ipc_endpoint_t *ep = &endpoints[ep_idx];
+    if (!ep->live || ep->generation != gen) {
+        ipc_lock_release(irq_state);
+        return CS_OK;
+    }
+
+    // Mark the endpoint non-live and bump its generation immediately so no new
+    // lookup/call can start, while preserving dispatch/ctx for any handler
+    // already in flight.
+    ep->live = false;
+    ep->generation++;
+    ep->name[0] = '\0';
+    uint64_t dead_gen = ep->generation;
+
+    if (ep->inflight == 0) {
+        clear_dead_endpoint_locked(ep);
+        ipc_lock_release(irq_state);
+        return CS_OK;
+    }
+
+    // If the current task is itself running a handler on this endpoint (for
+    // example the handler released its own server cap), waiting would deadlock.
+    // Defer cleanup to the ipc_call() epilogue when inflight reaches zero.
+    bool self_release = false;
+    if (tbl != NULL) {
+        for (ipc_call_frame_t *f = tbl->call_stack; f != NULL; f = f->prev) {
+            if (f->endpoint_idx == ep_idx && f->generation == gen) {
+                self_release = true;
+                break;
+            }
+        }
+    }
+    if (self_release) {
+        ipc_lock_release(irq_state);
+        return CS_OK;
+    }
+
+    // Wait for handlers already in flight to finish before returning, so the
+    // server can safely free ctx once ipc_cap_release() returns. The lock is
+    // dropped across task_yield().
+    for (;;) {
+        ipc_lock_release(irq_state);
+        task_yield();
+        irq_state = ipc_lock_acquire();
+        ipc_endpoint_t *cur = &endpoints[ep_idx];
+        if (cur->generation != dead_gen) {
+            // The dead slot was drained and reused; its cleanup already ran.
+            break;
+        }
+        if (cur->inflight == 0) {
+            clear_dead_endpoint_locked(cur);
+            break;
         }
     }
 
-    local_spinlock_unlock(&ipc_lock);
+    ipc_lock_release(irq_state);
     return CS_OK;
 }
 
 uint32_t ipc_live_endpoint_count(void)
 {
     uint32_t count = 0;
-    local_spinlock_lock(&ipc_lock);
+    int irq_state = ipc_lock_acquire();
     for (uint32_t i = 0; i < IPC_MAX_ENDPOINTS; i++) {
         if (endpoints[i].live)
             count++;
     }
-    local_spinlock_unlock(&ipc_lock);
+    ipc_lock_release(irq_state);
     return count;
 }
 
@@ -353,15 +512,15 @@ uint32_t ipc_current_task_cap_count(void)
         return 0;
 
     uint32_t count = 0;
-    local_spinlock_lock(&ipc_lock);
-    ipc_task_caps_t *tbl = get_task_caps_locked(tid, false);
+    int irq_state = ipc_lock_acquire();
+    ipc_task_caps_t *tbl = get_task_caps_locked(tid);
     if (tbl != NULL) {
         for (uint32_t i = 0; i < IPC_MAX_CAPS_PER_TASK; i++) {
             if (tbl->caps[i].in_use)
                 count++;
         }
     }
-    local_spinlock_unlock(&ipc_lock);
+    ipc_lock_release(irq_state);
     return count;
 }
 

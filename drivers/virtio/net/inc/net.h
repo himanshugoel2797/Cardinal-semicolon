@@ -57,10 +57,23 @@ typedef struct {
     int avail_idx[VIRTIO_NET_QUEUE_CNT];
     int used_idx[VIRTIO_NET_QUEUE_CNT];
     bool checksum_offload;
+    bool status_feature;
+    bool ready;
+
+    uint16_t rx_qlen;
+    uint16_t tx_qlen;
+    virtq_desc_t *rx_desc;
+    virtq_avail_t *rx_avail;
+    virtq_avail_t *tx_avail;
+
+    int tx_lock;
 
     uintptr_t rx_buf_phys;
+    size_t rx_buf_size;
+    uint8_t *rx_buf_virt;
 
     uintptr_t tx_buf_phys;
+    size_t tx_buf_size;
     uint8_t *tx_buf_virt;
 } virtio_net_driver_state_t;
 

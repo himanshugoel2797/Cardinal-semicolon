@@ -16,13 +16,23 @@
 #include "SysVirtualMemory/vmem.h"
 #include "SysPhysicalMemory/phys_mem.h"
 
+// Node header size is a multiple of 16 so data[] stays 16-byte aligned (the
+// chunk base from vmem_phystovirt is page-aligned, and splits advance by a
+// 16-byte-aligned payload size).
 typedef struct mem_node
 {
     struct mem_node *next;
-    uint32_t len;
-    bool isFree;
+    uint64_t len;
+    uintptr_t phys_base;
+    size_t chunk_size;
+    struct mem_node *chunk;
+    uint8_t isFree;
+    uint8_t pad[7];
     uint8_t data[0];
 } mem_node_t;
+
+_Static_assert(sizeof(mem_node_t) % 16 == 0,
+               "mem_node_t header must keep data 16-byte aligned");
 
 static mem_node_t *root = NULL;
 static _Atomic uint32_t node_cnt = 0;
@@ -40,8 +50,9 @@ static void *malloc_unlocked(size_t sz)
         return NULL;
 
     //Align size with 16 bytes, so all allocations are 16-byte aligned
-    if (sz % 8)
-        sz += 8 - (sz % 8);
+    if (sz > (~(size_t)0) - 15)
+        return NULL;
+    sz = (sz + 15) & ~(size_t)15;
 
     //Search list for best fitting free region
     mem_node_t *cur_best_fit = NULL;
@@ -64,11 +75,13 @@ static void *malloc_unlocked(size_t sz)
     //If none found, allocate a new set of pages
     if (cur_best_fit == NULL)
     {
-
-        //allocate new page set
+        //allocate new page set, checking for size arithmetic overflow
+        if (sz > (~(size_t)0) - sizeof(mem_node_t))
+            return NULL;
         size_t alloc_sz = sz + sizeof(mem_node_t);
-        if (alloc_sz % KiB(4))
-            alloc_sz += KiB(4) - (alloc_sz % KiB(4));
+        if (alloc_sz > (~(size_t)0) - ((size_t)KiB(4) - 1))
+            return NULL;
+        alloc_sz = (alloc_sz + ((size_t)KiB(4) - 1)) & ~((size_t)KiB(4) - 1);
 
         uintptr_t phys = physmem_alloc(0, 0, physmem_alloc_flags_data, alloc_sz);
         if (phys == PHYSMEM_NO_ALLOC)
@@ -80,7 +93,10 @@ static void *malloc_unlocked(size_t sz)
         //setup a mem_node_t at the top
         mem_node_t *n_node = (mem_node_t *)vmem_phystovirt(phys, alloc_sz, vmem_flags_cachewriteback | vmem_flags_kernel | vmem_flags_rw);
         n_node->next = NULL;
-        n_node->len = alloc_sz - sizeof(mem_node_t);
+        n_node->len = (uint64_t)(alloc_sz - sizeof(mem_node_t));
+        n_node->phys_base = phys;
+        n_node->chunk_size = alloc_sz;
+        n_node->chunk = n_node;
         n_node->isFree = false;
 
         cur_best_fit = n_node;
@@ -98,21 +114,18 @@ static void *malloc_unlocked(size_t sz)
         }
     }
 
-    if (cur_best_fit->len > sz + sizeof(mem_node_t))
+    if (cur_best_fit->len - (uint64_t)sz > (uint64_t)sizeof(mem_node_t))
     {
-
         //Create a new free node with the remaining memory
         mem_node_t *n_node = (mem_node_t *)(cur_best_fit->data + sz);
         n_node->next = NULL;
         n_node->len = cur_best_fit->len - sz - sizeof(mem_node_t);
+        n_node->phys_base = cur_best_fit->phys_base;
+        n_node->chunk_size = cur_best_fit->chunk_size;
+        n_node->chunk = cur_best_fit->chunk;
         n_node->isFree = true;
 
         node_cnt++;
-
-        if (n_node->len <= sz / 2)
-        {
-            //TODO: report freenode creations that are at or below half the allocation size, this can be used to tune the best 'fit' scoring
-        }
 
         //insert the node into the list
         n_node->next = cur_best_fit->next;
@@ -142,10 +155,94 @@ void *WEAK malloc(size_t sz)
     return retAddr;
 }
 
-static void mem_compact()
+static void remove_node(mem_node_t *node)
 {
-    //TODO: compact list if it gets too big, to clear out small fragmented areas
-    //TODO: detect adjacent free areas and merge them
+    if (node == NULL)
+        return;
+
+    if (root == node)
+    {
+        root = node->next;
+        return;
+    }
+
+    mem_node_t *iter = root;
+    while (iter != NULL && iter->next != node)
+        iter = iter->next;
+
+    if (iter != NULL)
+        iter->next = node->next;
+}
+
+//Merge `desc` with an adjacent free node belonging to the same physical chunk.
+//Returns the surviving node, or NULL if no merge was possible. Only nodes from
+//the same chunk are coalesced so a chunk can later be identified and returned
+//to SysPhysicalMemory as a whole.
+static mem_node_t *merge_adjacent(mem_node_t *desc)
+{
+    uint8_t *next_addr =
+        (uint8_t *)desc + sizeof(mem_node_t) + (size_t)desc->len;
+
+    for (mem_node_t *iter = root; iter != NULL; iter = iter->next)
+    {
+        if (iter != desc && iter->isFree && iter->chunk == desc->chunk &&
+            (uint8_t *)iter == next_addr)
+        {
+            desc->len += (uint64_t)sizeof(mem_node_t) + iter->len;
+            remove_node(iter);
+            if (node_cnt > 0)
+                node_cnt--;
+            return desc;
+        }
+    }
+
+    for (mem_node_t *iter = root; iter != NULL; iter = iter->next)
+    {
+        if (iter != desc && iter->isFree && iter->chunk == desc->chunk &&
+            (uint8_t *)iter + sizeof(mem_node_t) + (size_t)iter->len ==
+                (uint8_t *)desc)
+        {
+            iter->len += (uint64_t)sizeof(mem_node_t) + desc->len;
+            remove_node(desc);
+            if (node_cnt > 0)
+                node_cnt--;
+            return iter;
+        }
+    }
+
+    return NULL;
+}
+
+static void reclaim_chunk_if_empty(mem_node_t *node)
+{
+    if (!node->isFree || node != node->chunk)
+        return;
+    if ((uint64_t)sizeof(mem_node_t) + node->len !=
+        (uint64_t)node->chunk_size)
+        return;
+
+    uintptr_t phys = node->phys_base;
+    size_t chunk_size = node->chunk_size;
+
+    remove_node(node);
+    if (node_cnt > 0)
+        node_cnt--;
+    physmem_free(phys, chunk_size);
+}
+
+static void coalesce_node(mem_node_t *desc)
+{
+    bool merged = true;
+    while (merged)
+    {
+        mem_node_t *survivor = merge_adjacent(desc);
+        if (survivor != NULL)
+            desc = survivor;
+        else
+            merged = false;
+    }
+
+    reclaim_chunk_if_empty(desc);
 }
 
 static void *doublefree_addr = NULL;
@@ -166,8 +263,6 @@ static void free_unlocked(void *sz)
     //access the node info
     mem_node_t *desc = (mem_node_t *)((intptr_t)sz - sizeof(mem_node_t));
 
-    //Remove any freed pages from the allocator
-
     //Mark the remaining space as available
     if (desc->isFree)
     {
@@ -177,9 +272,9 @@ static void free_unlocked(void *sz)
 
     desc->isFree = true;
 
-    //TODO: implement returning remaining memory to system
-    if (node_cnt >= 512)
-        mem_compact();
+    //Coalesce with neighbouring free blocks and return a fully-free chunk to
+    //the physical allocator.
+    coalesce_node(desc);
 }
 
 void WEAK free(void *sz)
@@ -213,15 +308,20 @@ void *WEAK realloc(void *ptr, size_t size)
         return NULL;
     }
 
+    if (size > (~(size_t)0) - 15)
+    {
+        local_spinlock_unlock(&alloc_lock);
+        sti(cli_state);
+        return NULL;
+    }
+
     //Round up exactly like malloc_unlocked so the in-place comparison matches
     //the size the original allocation was actually rounded to.
-    size_t req = size;
-    if (req % 8)
-        req += 8 - (req % 8);
+    size_t req = (size + 15) & ~(size_t)15;
 
     //Recover the existing block's size from its node metadata.
     mem_node_t *desc = (mem_node_t *)((intptr_t)ptr - sizeof(mem_node_t));
-    size_t old_len = desc->len;
+    size_t old_len = (size_t)desc->len;
 
     //If the existing block already satisfies the request, keep it in place.
     //(No splitting on shrink: the allocator only ever tracks whole-node sizes,

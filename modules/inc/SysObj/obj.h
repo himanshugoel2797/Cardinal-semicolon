@@ -64,7 +64,7 @@ cs_error obj_getdirectory(const char *path, dir_t *dir);
 
 cs_error obj_next(dir_t *dir);
 
-cs_error obj_readlocal_key(dir_t dir, char *keyname);
+cs_error obj_readlocal_key(dir_t dir, char *keyname, size_t keyname_len);
 
 cs_error obj_readlocal_uint(dir_t dir, uint64_t *val);
 
@@ -72,7 +72,7 @@ cs_error obj_readlocal_ptr(dir_t dir, void **val);
 
 cs_error obj_readlocal_int(dir_t dir, int64_t *val);
 
-cs_error obj_readlocal_str(dir_t dir, char **val);
+cs_error obj_readlocal_str(dir_t dir, char *val, size_t *val_len);
 
 cs_error obj_readlocal_bool(dir_t dir, bool *val);
 
@@ -83,5 +83,9 @@ cs_error obj_lock(dir_t dir);
 cs_error obj_unlock(dir_t dir);
 
 cs_error obj_islocked(dir_t dir, bool *status);
+
+// Release a handle obtained from obj_getdirectory(), obj_next() or
+// obj_readlocal_dir().
+cs_error obj_release_directory(dir_t dir);
 
 #endif

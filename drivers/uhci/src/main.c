@@ -54,6 +54,12 @@ static uint32_t read32(uhci_ctrl_state_t *state, uint16_t addr)
     return inl(state->iobar + addr);
 }
 
+static void uhci_start(uhci_ctrl_state_t *state)
+{
+    // Run, Configure Flag, MAXP = 64 bytes.
+    write16(state, USBCMD_REG, USBCMD_RS | USBCMD_CF | USBCMD_MAXP_64);
+}
+
 static void uhci_reset(uhci_ctrl_state_t *state)
 {
     write16(state, USBCMD_REG, USBCMD_GRESET);
@@ -70,7 +76,33 @@ static void uhci_reset(uhci_ctrl_state_t *state)
     if (read16(state, USBCMD_REG) & USBCMD_HCRESET)
         DEBUG_PRINT("[UHCI] HCRESET timeout\r\n");
     write32(state, FRBASEADDR_REG, state->framelist_pmem);
-    write16(state, USBCMD_REG, 1);
+    uhci_start(state);
+}
+
+// Stop the controller and clear the TD chain so no in-flight DMA can still
+// write into the shared scratch page when the next transfer reuses it.
+static void uhci_abort_chain(uhci_ctrl_state_t *state, transfer_descriptor_t *tds,
+                             int n, uhci_qh_t *qh)
+{
+    // Clear Run/Stop and wait (bounded) for the controller to halt. A halted
+    // controller cannot touch the QH/TDs or scratch data buffers.
+    write16(state, USBCMD_REG, USBCMD_CF | USBCMD_MAXP_64);
+    timer_timeout_t to;
+    timer_timeout_start(&to, MS(10));
+    while (!(read16(state, USBSTS_REG) & USBSTS_HCHALTED))
+        if (timer_timeout_expired(&to))
+            break;
+    int halted = (read16(state, USBSTS_REG) & USBSTS_HCHALTED) != 0;
+
+    qh->elp = 1;
+    for (int i = 0; i < n; i++)
+        tds[i].status.status &= ~0x80;
+    __sync_synchronize();
+
+    if (!halted)
+        uhci_reset(state);  // guarantee the controller no longer owns the chain
+    else
+        uhci_start(state);
 }
 
 static void uhci_enableport(uhci_ctrl_state_t *state, int idx)
@@ -99,10 +131,13 @@ static int uhci_control_transfer(void *hc_state, int dev_addr, usb_speed_t speed
     int low_speed = (speed == usb_speed_low) ? 1 : 0;
     if (max_packet <= 0)
         max_packet = 8;
-    if (data_len < 0)
-        data_len = 0;
-    if (data_len > UHCI_DATA_MAX)
-        data_len = UHCI_DATA_MAX;
+    if (data_len < 0 || data_len > UHCI_DATA_MAX)
+        return -1;
+    if (max_packet > UHCI_DATA_MAX)
+        max_packet = UHCI_DATA_MAX;
+    int data_tds = data_len > 0 ? (data_len + max_packet - 1) / max_packet : 0;
+    if (data_tds > UHCI_TD_COUNT - 2)  // leave room for SETUP and STATUS
+        return -1;
 
     local_spinlock_lock(&st->ctrl_lock);
 
@@ -139,7 +174,7 @@ static int uhci_control_transfer(void *hc_state, int dev_addr, usb_speed_t speed
     int toggle = 1;
     int rem = data_len;
     uint32_t bptr = data_phys;
-    while (rem > 0 && n < UHCI_TD_COUNT - 1) {
+    while (rem > 0) {
         int chunk = rem > max_packet ? max_packet : rem;
         memset(&tds[n], 0, sizeof(transfer_descriptor_t));
         tds[n].status.status = 0x80;
@@ -157,8 +192,9 @@ static int uhci_control_transfer(void *hc_state, int dev_addr, usb_speed_t speed
         bptr += chunk;
     }
 
-    // STATUS stage: opposite direction, zero length, DATA1.
-    int status_pid = is_read ? UHCI_PID_OUT : UHCI_PID_IN;
+    // STATUS stage: zero length, DATA1. It is OUT only for a control-IN data
+    // stage; no-data and control-OUT transfers use an IN status stage.
+    int status_pid = (data_len > 0 && is_read) ? UHCI_PID_OUT : UHCI_PID_IN;
     int status_idx = n;
     memset(&tds[n], 0, sizeof(transfer_descriptor_t));
     tds[n].status.status = 0x80;
@@ -206,7 +242,10 @@ static int uhci_control_transfer(void *hc_state, int dev_addr, usb_speed_t speed
             break;
     }
 
-    qh->elp = 1;  // detach the chain
+    if (result != 0)
+        uhci_abort_chain(st, tds, n, qh);
+    else
+        qh->elp = 1;  // detach the chain
 
     int transferred = -1;
     if (result == 0) {
@@ -236,10 +275,13 @@ static int uhci_data_transfer(uhci_ctrl_state_t *st, int dev_addr, int low_speed
 {
     if (max_packet <= 0)
         max_packet = 8;
-    if (len < 0)
-        len = 0;
-    if (len > UHCI_DATA_MAX)
-        len = UHCI_DATA_MAX;
+    if (len < 0 || len > UHCI_DATA_MAX)
+        return -1;
+    if (max_packet > UHCI_DATA_MAX)
+        max_packet = UHCI_DATA_MAX;
+    int tds_needed = len > 0 ? (len + max_packet - 1) / max_packet : 1;
+    if (tds_needed > UHCI_TD_COUNT)
+        return -1;
     int ep = endpoint & 0xF;
 
     local_spinlock_lock(&st->ctrl_lock);
@@ -276,7 +318,7 @@ static int uhci_data_transfer(uhci_ctrl_state_t *st, int dev_addr, int low_speed
         toggle ^= 1;
         rem -= chunk;
         bptr += chunk;
-    } while (rem > 0 && n < UHCI_TD_COUNT);
+    } while (rem > 0);
 
     for (int i = 0; i < n; i++)
         tds[i].link.lp = (i == n - 1) ? 1 : ((td_phys_base + (i + 1) * sizeof(transfer_descriptor_t)) | (1 << 2));
@@ -308,7 +350,10 @@ static int uhci_data_transfer(uhci_ctrl_state_t *st, int dev_addr, int low_speed
             break;
     }
 
-    qh->elp = 1;
+    if (result != 0)
+        uhci_abort_chain(st, tds, n, qh);
+    else
+        qh->elp = 1;
 
     int transferred;
     if (result == 0) {
@@ -362,17 +407,23 @@ static void uhci_disconnect(void *hc_state, int dev_addr) {
 }
 
 static void intr_handler(uhci_ctrl_state_t *inst){
-    while (!inst->init_complete)
-        ;
-    while (true)
+    while (!inst->init_complete) {
+        if (inst->stop) {
+            inst->stopped = true;
+            task_end_kernel(task_current());
+            return;
+        }
+        task_yield();
+    }
+    while (!inst->stop)
     {
         uint16_t sts = read16(inst, USBSTS_REG);
 
         for (int i = 0; i < PORT_COUNT; i++){
             uint16_t p_sts = read16(inst, PORTSCn_REG(i));
 
-            if (p_sts & PORTSC_CONNECTCHG)
-                write16(inst, PORTSCn_REG(i), PORTSC_CONNECTCHG);  //ack change
+            if (p_sts & PORTSC_CONNECTCHG)  // ack change, preserving RW bits (PORTEN etc.)
+                write16(inst, PORTSCn_REG(i), (uint16_t)((p_sts & ~PORTSC_CONNECTCHG) | PORTSC_CONNECTCHG));
 
             bool connected = (p_sts & PORTSC_CURCONNECT) != 0;
             if (connected && !inst->port_enum[i]) {
@@ -397,11 +448,15 @@ static void intr_handler(uhci_ctrl_state_t *inst){
         }
         task_yield(); //halt(); //swap for yield later
     }
+    inst->stopped = true;
+    task_end_kernel(task_current());
 }
 
 int module_init(void *ecam_addr)
 {
     pci_config_t *device = (pci_config_t *)vmem_phystovirt((intptr_t)ecam_addr, KiB(4), vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    if (device == NULL)
+        return -1;
 
     //enable pci bus master
     device->command.busmaster = 1;
@@ -416,12 +471,17 @@ int module_init(void *ecam_addr)
     // on xHCI (MSI); see notes/servers/CoreUsb-status.md. The poll task also
     // handles port connect/enumeration cooperatively (it task_yield()s).
     uhci_ctrl_state_t *instance = malloc(sizeof(uhci_ctrl_state_t));
+    if (instance == NULL)
+        return -1;
+    memset(instance, 0, sizeof(*instance));
+    instance->init_complete = false;
+    instance->ctrl_lock = 0;
+    for (int i = 0; i < PORT_COUNT; i++)
+        instance->port_enum[i] = false;
 
     int cli_state = cli();
     local_spinlock_lock(&instance_lock);
     instance->id = instance_count++;
-    instance->next = instances;
-    instances = instance;
     local_spinlock_unlock(&instance_lock);
     sti(cli_state);
 
@@ -436,24 +496,36 @@ int module_init(void *ecam_addr)
     if (framelist_phys == PHYSMEM_NO_ALLOC)
     {
         DEBUG_PRINT("[UHCI] Out of memory allocating frame list.\r\n");
+        free(instance);
         return -1;
     }
     instance->framelist_pmem = (uint32_t)framelist_phys;
     instance->framelist = (uhci_framelist_entry_t *)vmem_phystovirt((intptr_t)instance->framelist_pmem, KiB(4), vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
-    instance->init_complete = false;
-    instance->ctrl_lock = 0;
-    for (int i = 0; i < PORT_COUNT; i++)
-        instance->port_enum[i] = false;
+    if (instance->framelist == NULL)
+    {
+        physmem_free(framelist_phys, KiB(4));
+        free(instance);
+        return -1;
+    }
 
     //Allocate the control-transfer DMA scratch (QH + TD pool + buffers).
     uintptr_t dma_phys = physmem_alloc(0, 0, physmem_alloc_flags_32bit | physmem_alloc_flags_data | physmem_alloc_flags_zero, KiB(4));
     if (dma_phys == PHYSMEM_NO_ALLOC)
     {
         DEBUG_PRINT("[UHCI] Out of memory allocating DMA scratch.\r\n");
+        physmem_free(framelist_phys, KiB(4));
+        free(instance);
         return -1;
     }
     instance->dma_phys = dma_phys;
     instance->dma_virt = (uint8_t *)vmem_phystovirt((intptr_t)dma_phys, KiB(4), vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    if (instance->dma_virt == NULL)
+    {
+        physmem_free(dma_phys, KiB(4));
+        physmem_free(framelist_phys, KiB(4));
+        free(instance);
+        return -1;
+    }
 
     //Point every frame at the (idle) control QH so submitted transfers run; the
     //QH's element pointer terminates until a transfer is armed.
@@ -464,6 +536,13 @@ int module_init(void *ecam_addr)
         instance->framelist[i].flp = (uint32_t)dma_phys | (1 << 1);  // is_qh, valid
 
     usb_hci_desc_t *desc = malloc(sizeof(usb_hci_desc_t));
+    if (desc == NULL)
+    {
+        physmem_free(dma_phys, KiB(4));
+        physmem_free(framelist_phys, KiB(4));
+        free(instance);
+        return -1;
+    }
     memset(desc, 0, sizeof(usb_hci_desc_t));
     itoa(instance->id, desc->name, 10);
     desc->state = instance;
@@ -473,16 +552,51 @@ int module_init(void *ecam_addr)
     desc->handlers.bulk = uhci_bulk;
     desc->handlers.disconnect = uhci_disconnect;
     desc->lock = 0;
-    usb_register_hostcontroller(desc, &instance->handle);
-
-    //Reset HCI
-    uhci_reset(instance);
 
     //Start polling process (also handles connect detection + enumeration)
     cs_id int_task = 0;
-    task_create_kernel("uhci_int_poll", task_permissions_kernel, &int_task);
-    task_start_kernel(int_task, (void (*)(void *))intr_handler, instance);
+    if (task_create_kernel("uhci_int_poll", task_permissions_kernel, &int_task) != CS_OK)
+    {
+        free(desc);
+        physmem_free(dma_phys, KiB(4));
+        physmem_free(framelist_phys, KiB(4));
+        free(instance);
+        return -1;
+    }
+    if (task_start_kernel(int_task, (void (*)(void *))intr_handler, instance) != CS_OK)
+    {
+        task_end_kernel(int_task);
+        free(desc);
+        physmem_free(dma_phys, KiB(4));
+        physmem_free(framelist_phys, KiB(4));
+        free(instance);
+        return -1;
+    }
     instance->intr_task = int_task;
+
+    if (usb_register_hostcontroller(desc, &instance->handle) != 0)
+    {
+        DEBUG_PRINT("[UHCI] Failed to register host controller.\r\n");
+        instance->stop = true;
+        instance->init_complete = true;
+        while (!instance->stopped)
+            task_yield();
+        free(desc);
+        physmem_free(dma_phys, KiB(4));
+        physmem_free(framelist_phys, KiB(4));
+        free(instance);
+        return -1;
+    }
+
+    //Reset HCI now that our DMA/framelist are ready and owned by this instance.
+    uhci_reset(instance);
+
+    cli_state = cli();
+    local_spinlock_lock(&instance_lock);
+    instance->next = instances;
+    instances = instance;
+    local_spinlock_unlock(&instance_lock);
+    sti(cli_state);
 
     instance->init_complete = true;
 

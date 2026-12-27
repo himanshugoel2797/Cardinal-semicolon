@@ -19,8 +19,8 @@
 static void hmac_compute(uint8_t key[32], const void *msg, size_t len,
                          uint8_t out[32]) {
     hmac_ctx ctx;
-    hmac_init(&ctx, key);
-    hmac_update(&ctx, (uint8_t *)msg, len);
+    hmac_init(&ctx, key, 32);
+    hmac_update(&ctx, (const uint8_t *)msg, len);
     hmac_final(&ctx, out);
 }
 
@@ -60,9 +60,14 @@ void test_hmac(void) {
     // Incremental update equals one-shot.
     hmac_ctx ictx;
     uint8_t e[32];
-    hmac_init(&ictx, key);
-    hmac_update(&ictx, (uint8_t *)"The quick ", 10);
-    hmac_update(&ictx, (uint8_t *)"brown fox", 9);
+    hmac_init(&ictx, key, 32);
+    hmac_update(&ictx, (const uint8_t *)"The quick ", 10);
+    hmac_update(&ictx, (const uint8_t *)"brown fox", 9);
     hmac_final(&ictx, e);
     CHECK(memcmp(a, e, 32) == 0);
+
+    // Key length is validated (never read past the supplied key buffer).
+    hmac_ctx bad_ctx;
+    CHECK(hmac_init(&bad_ctx, key, 31) < 0);
+    CHECK(hmac_init(&bad_ctx, key, 33) < 0);
 }

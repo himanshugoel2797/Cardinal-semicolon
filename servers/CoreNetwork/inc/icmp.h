@@ -15,6 +15,9 @@
 #define ICMP_TYPE_ECHO_REPLY (0)
 #define ICMP_TYPE_ECHO_REQUEST (8)
 
+// Echo header: type, code, checksum, 16-bit id, 16-bit sequence.
+#define ICMP_ECHO_HEADER_LEN (8)
+
 typedef struct {
     uint8_t type;
     uint8_t code;

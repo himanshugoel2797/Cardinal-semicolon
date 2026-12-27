@@ -84,6 +84,13 @@ void csmux_log_flush(void);
 // never is (test bodies run from the runner, not from inside print_str).
 int csmux_send(uint8_t chan, const void *buf, uint32_t len);
 
+// Trap-safe / lock-bypassing send for the death-report path: builds the frame
+// in a private buffer, briefly tries the TX lock, and if another core is stuck
+// holding it (or the fault occurred inside csmux_send on this core) emits the
+// frame directly rather than losing the DIED notification. Safe from cli/trap
+// context; does not flush the buffered log.
+int csmux_send_trapsafe(uint8_t chan, const void *buf, uint32_t len);
+
 // Unframed write over the active link, serialised by the same lock as
 // csmux_send. print_str's raw (pre-activation) path uses this so raw logging from
 // one core cannot interleave with another core's frame (which would corrupt it).

@@ -19,23 +19,54 @@
 #include "state.h"
 #include "registers.h"
 
+static void rtl8139_drain_rx(rtl8139_state_t *state)
+{
+    //Drain completed packets from the 64KiB RX ring. The NIC writes a 4-byte
+    //header (status, length) followed by the frame; length includes the 4-byte
+    //CRC. We clear the header status after consuming so a later wrap does not
+    //re-deliver stale entries.
+    while (true)
+    {
+        uint32_t off = state->rx_offset & 0xFFFFu;
+        uint8_t *pkt = state->rx_buffer + off;
+        uint16_t status = (uint16_t)(pkt[0] | ((uint16_t)pkt[1] << 8));
+        if (!(status & 0x1)) //ROK not set: no complete packet at read pointer
+            break;
+
+        uint16_t pkt_len = (uint16_t)(pkt[2] | ((uint16_t)pkt[3] << 8));
+        bool ok = (status & 0x3E) == 0 && pkt_len >= 4 &&
+                  (off + 4u + (uint32_t)pkt_len) <= (uint32_t)RX_BUFFER_SIZE;
+        int payload_len = (int)pkt_len - 4;
+        if (ok && payload_len > 0)
+        {
+            //Copy out before clearing the header in case the ring wraps.
+            network_rx_packet(state->net_handle, pkt + 4, payload_len);
+        }
+
+        pkt[0] = 0;
+        pkt[1] = 0;
+
+        uint32_t advance = (4u + (uint32_t)pkt_len + 3u) & ~3u;
+        uint32_t new_off = (off + advance) % 65536u;
+        state->rx_offset = new_off;
+        *(volatile uint16_t *)(state->memar + CAPR_REG) = (uint16_t)((new_off - 16u) & 0xFFFFu);
+    }
+}
+
 void rtl8139_intr_handler(rtl8139_state_t *state)
 {
     while (true)
     {
+        uint16_t isr;
         local_spinlock_lock(&state->lock);
-        if (*(uint16_t *)&state->memar[ISR_REG] & INTR_ROK)
-        {
-            *(uint16_t *)&state->memar[ISR_REG] = INTR_ROK;
-            DEBUG_PRINT("[RTL8139] Receive Interrupt\r\n");
-        }
-
-        if (*(uint16_t *)&state->memar[ISR_REG] & INTR_TOK)
-        {
-            *(uint16_t *)&state->memar[ISR_REG] = INTR_TOK;
-            DEBUG_PRINT("[RTL8139] Transmit Interrupt\r\n");
-        }
+        isr = *(volatile uint16_t *)(state->memar + ISR_REG);
+        if (isr != 0)
+            *(volatile uint16_t *)(state->memar + ISR_REG) = isr;
         local_spinlock_unlock(&state->lock);
+
+        if (isr & INTR_ROK)
+            rtl8139_drain_rx(state);
+
         //halt(); //stop after each iteration to allow other tasks to work, swap for yield later
         task_yield();
     }
@@ -54,27 +85,41 @@ int rtl8139_tx(void *state, void *packet, int len, network_device_tx_flags_t gso
         return -1;
 
     rtl8139_state_t *device = (rtl8139_state_t *)state;
-    //Wait for the previous transmission on this descriptor to finish, bounded by
-    //a real wall-clock timeout. The NIC sets OWN (bit 13) and TOK (bit 15) when
-    //transmission completes; poll until both are set. On timeout
-    //drop the packet. This runs before the lock is taken, so no unlock is needed
-    //on the timeout path.
-    if ((device->memar[TX_STS_REG(device->free_tx_buf_idx)] & 0xfff) != 0)
+
+    //Serialise the entire wait/select/copy/start sequence. Otherwise two
+    //concurrent senders could wait on the same descriptor and then transmit
+    //from the same slot after the index is advanced.
+    local_spinlock_lock(&device->lock);
+
+    uint8_t idx = device->free_tx_buf_idx;
+    volatile uint32_t *tx_sts = (volatile uint32_t *)(device->memar + TX_STS_REG(idx));
+
+    //Wait for the previous transmission on this descriptor to finish, bounded
+    //by a real wall-clock timeout. The status register is 32-bit (OWN bit 13,
+    //TOK bit 15); reading a single byte made the wait always time out.
+    uint32_t sts = *tx_sts;
+    if ((sts & 0xFFFu) != 0) //descriptor has been used before
     {
         timer_timeout_t to;
-        timer_timeout_start(&to, MS(100));  //100ms (a TX completes in us)
-        while ((device->memar[TX_STS_REG(device->free_tx_buf_idx)] & (TX_STS_OWN | TX_STS_TOK)) != (TX_STS_OWN | TX_STS_TOK))
+        timer_timeout_start(&to, MS(100)); //100ms (a TX completes in us)
+        while ((sts = *tx_sts) & TX_STS_OWN)
         {
             if (timer_timeout_expired(&to))
+            {
+                local_spinlock_unlock(&device->lock);
                 return -1;
+            }
+        }
+        if (!(sts & TX_STS_TOK))
+        {
+            local_spinlock_unlock(&device->lock);
+            return -1;
         }
     }
 
-    local_spinlock_lock(&device->lock);
-
-    memcpy(device->tx_buffer[device->free_tx_buf_idx], packet, len);
-    *(uint32_t *)&device->memar[TX_STS_REG(device->free_tx_buf_idx)] = (len & 0xfff); //starts the transmission
-    device->free_tx_buf_idx = (device->free_tx_buf_idx + 1) % 4;
+    memcpy(device->tx_buffer[idx], packet, len);
+    *tx_sts = (uint32_t)(len & 0xFFF); //starts the transmission
+    device->free_tx_buf_idx = (uint8_t)((idx + 1) % 4);
 
     local_spinlock_unlock(&device->lock);
     return 0;
@@ -138,15 +183,13 @@ int rtl8139_init(rtl8139_state_t *state)
     if (state->rx_buffer_phys & ~0xffffffff)
     {
         DEBUG_PRINT("[RTL8139] Unable to allocate 32-bit physical memory for this device!\r\n");
+        physmem_free(buffer_phys, RX_BUFFER_SIZE + TX_BUFFER_SIZE);
         return -1;
     }
 
-    //Register to network service
-    device_desc.state = (void *)state;
-    network_register(&device_desc, &state->net_handle);
-
     //Start the receiver and transmitter
     state->free_tx_buf_idx = 0;
+    state->rx_offset = 0;
     state->lock = 0;
     state->memar[CMD_REG] |= CMD_TX_EN | CMD_RX_EN;
 
@@ -165,6 +208,10 @@ int rtl8139_init(rtl8139_state_t *state)
 
     //Configure transmitter
     *(uint32_t *)&state->memar[TX_CFG_REG] = (*(uint32_t *)&state->memar[TX_CFG_REG] & 0x03080000) /*Preserve IFG*/ | (6 << 8) /*Max DMA Burst = 1024*/;
+
+    //Register to network service only after the hardware is fully configured.
+    device_desc.state = (void *)state;
+    network_register(&device_desc, &state->net_handle);
 
     return 0;
 }

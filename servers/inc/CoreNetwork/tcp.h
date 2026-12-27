@@ -10,9 +10,10 @@
 #include <types.h>
 
 #include "CoreNetwork/driver.h"
-// interface_def_t is defined in the server-private net_priv.h; pull it in by
-// relative path so public consumers do not need CoreNetwork/inc on -I.
-#include "../../CoreNetwork/inc/net_priv.h"
+
+// Opaque interface handle; the full definition is private to CoreNetwork
+// (servers/CoreNetwork/inc/net_priv.h). Public callers only pass it through.
+typedef struct interface_def interface_def_t;
 
 // Public TCP API exported by CoreNetwork. Connections are event-driven: the
 // owner supplies a callback and receives CONNECTED/ACCEPTED/DATA/CLOSED/ERROR

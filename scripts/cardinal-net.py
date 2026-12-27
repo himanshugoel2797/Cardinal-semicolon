@@ -123,9 +123,10 @@ def cmd_ping(args):
     return 0 if recv == sent else 1
 
 
-def _await_ack(sock, want_xfer, want_offset):
-    """Read ACKs until one for want_xfer with offset >= want_offset; return
-    (offset, fin) or None on timeout."""
+def _await_ack(sock, want_xfer, want_offset, total_len):
+    """Read ACKs until one for want_xfer with want_offset <= offset <= total_len;
+    return (offset, fin) or None on timeout. ACKs claiming an offset beyond the
+    transfer's total_len are malformed and ignored (never assigned to recd)."""
     while True:
         try:
             data, _ = sock.recvfrom(65535)
@@ -135,7 +136,11 @@ def _await_ack(sock, want_xfer, want_offset):
         if parsed is None:
             continue
         flags, xfer_id, offset = parsed
-        if xfer_id == want_xfer and offset >= want_offset:
+        if xfer_id != want_xfer:
+            continue
+        if offset > total_len:
+            continue  # reject out-of-range ACK; keep waiting/retransmitting
+        if offset >= want_offset:
             return offset, bool(flags & RDT_FLAG_FIN)
 
 
@@ -168,7 +173,7 @@ def cmd_upload(args):
     acked = False
     for _ in range(args.retries):
         sock.sendto(start, addr)
-        r = _await_ack(sock, xfer_id, 0)
+        r = _await_ack(sock, xfer_id, 0, total)
         if r is not None:
             acked = True
             recd, fin = r
@@ -185,11 +190,15 @@ def cmd_upload(args):
         progressed = False
         for _ in range(args.retries):
             sock.sendto(pkt, addr)
-            r = _await_ack(sock, xfer_id, recd + len(chunk))
+            r = _await_ack(sock, xfer_id, recd + len(chunk), total)
             if r is not None:
-                recd, fin = r
-                progressed = True
-                break
+                new_recd, fin = r
+                # _await_ack already rejects offset > total; keep the check
+                # explicit before mutating the transfer cursor.
+                if 0 <= new_recd <= total:
+                    recd = new_recd
+                    progressed = True
+                    break
             retransmits += 1
         if not progressed:
             print(f"\nerror: transfer stalled at {recd}/{total} bytes", file=sys.stderr)
@@ -202,7 +211,10 @@ def cmd_upload(args):
     rate = (total / dt / 1024.0) if dt > 0 else 0.0
     print(f"done: {total} bytes in {dt:.3f} s = {rate:.1f} KiB/s "
           f"({retransmits} retransmits)")
-    print(f"verify: device should log digest=0x{digest:08x}")
+    # The guest formats this digest with itoa(..., 16), i.e. lowercase hex
+    # without leading zero padding. Compare numerically, not as fixed-width text.
+    print(f"verify: device should log digest=0x{digest:08x} "
+          f"(unpadded 0x{digest:x}; compare numerically)")
     return 0
 
 

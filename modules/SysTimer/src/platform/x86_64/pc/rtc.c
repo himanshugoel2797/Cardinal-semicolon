@@ -26,7 +26,12 @@
 #define BIN_FROM_BCD(bcd) (((bcd / 16) * 10) + (bcd & 0xf))
 
 static uint8_t century = 0, year = 0, month = 0, dayofmonth = 0, weekday = 0, hours = 0, minutes = 0, seconds = 0;
-static uint64_t ms_100000000x = 0, ms_sinceboot = 0;
+static uint64_t ms_sinceboot = 0;
+static uint64_t rtc_frac_ms = 0; // fractional-ms accumulator (units of 1/RTC_PERIOD_HZ ms)
+static uint64_t rtc_cal_ms = 0;  // calendar millisecond accumulator
+
+#define RTC_PERIOD_HZ 1024ULL
+#define RTC_RS_1024 0x06 // register B rate select: 1024Hz periodic
 
 static uint8_t rtc_read(uint8_t off)
 {
@@ -50,11 +55,13 @@ static void rtc_write(uint8_t off, uint8_t val)
 
 static void rtc_gettime(uint8_t *century, uint8_t *year, uint8_t *month, uint8_t *dayofmonth, uint8_t *weekday, uint8_t *hours, uint8_t *minutes, uint8_t *seconds)
 {
-
-    while ((rtc_read(STATUS_A) & 0x80) != 0x80)
-        ; //Wait for update in progress bit to be set
-    while ((rtc_read(STATUS_A) & 0x80) == 0x80)
-        ; //Wait for update in progress bit to be clear
+    // Wait for update-in-progress to clear, bounded so a missing/broken RTC
+    // cannot hang boot forever; on timeout fall back to reading the snapshot.
+    for (uint64_t guard = 0; guard < 10000000ULL; guard++)
+    {
+        if ((rtc_read(STATUS_A) & 0x80) == 0)
+            break;
+    }
 
     //Read the time
     uint8_t rtc_data[64];
@@ -105,14 +112,22 @@ static void rtc_interrupt(int int_num)
     int_num = 0;
 
     uint8_t int_mask = rtc_read(0x0C);
-    if (int_mask & 0x40)
-        ms_100000000x += 9765625; //increment by the period of the interrupt
-    if (ms_100000000x >= 100000000)
-    {
-        seconds++;
-        ms_100000000x -= 100000000;
-        ms_sinceboot++;
-    }
+    if (!(int_mask & 0x40))
+        return;
+
+    // Configured for 1024Hz: each tick is 1000/1024 ms. Accumulate in
+    // millisecond-numerator units so ms_sinceboot advances at the real 1ms tick
+    // rate and the calendar advances once per real second.
+    rtc_frac_ms += 1000;
+    uint64_t ms = rtc_frac_ms / RTC_PERIOD_HZ;
+    rtc_frac_ms %= RTC_PERIOD_HZ;
+    ms_sinceboot += ms;
+    rtc_cal_ms += ms;
+    if (rtc_cal_ms < 1000)
+        return;
+    rtc_cal_ms -= 1000;
+
+    seconds++;
     if (seconds >= 60)
     {
         seconds -= 60;
@@ -158,14 +173,22 @@ PRIVATE int rtc_init()
     //Read the start time and setup a periodic interrupt to maintain system time in ms
     rtc_gettime(&century, &year, &month, &dayofmonth, &weekday, &hours, &minutes, &seconds);
     century = atoi(CURRENT_YEAR, 10) / 100;
+    ms_sinceboot = 0;
+    rtc_frac_ms = 0;
+    rtc_cal_ms = 0;
 
     //The read is guaranteed to start at ms = 0, thus start the periodic interrupt
-    int irq = 8 + 32;
+    const int line = 8;
+    int irq = line + 32;
     if (interrupt_allocate(1, interrupt_flags_fixed | interrupt_flags_exclusive, &irq) == 0)
     {
         interrupt_register_handler(irq, rtc_interrupt);
-        interrupt_setmask(irq, false);
-        rtc_write(STATUS_B, rtc_read(STATUS_B) | 0x40);
+        interrupt_mapinterrupt(line, irq, false, false);
+        interrupt_setmask(line, false);
+        uint8_t status_b = rtc_read(STATUS_B);
+        status_b = (status_b & ~0x0F) | RTC_RS_1024;
+        status_b |= 0x40; // periodic interrupt enable
+        rtc_write(STATUS_B, status_b);
 
         //Register a read only realtime timer
         timer_handlers_t main_counter = {.name = "rtc"};
@@ -179,7 +202,8 @@ PRIVATE int rtc_init()
         main_counter.set_enable = NULL;
         main_counter.set_handler = NULL;
 
-        timer_register(main_features, &main_counter);
+        if (timer_register(main_features, &main_counter) < 0)
+            return -1;
         DEBUG_PRINT("[SysTimer] RTC Initialized\r\n");
         return 0;
     }

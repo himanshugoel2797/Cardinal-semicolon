@@ -107,6 +107,13 @@ int arp_request(interface_def_t *interface, uint32_t ip_be) {
     if (interface == NULL)
         return -1;
 
+    interface_config_t cfg;
+    interface_config_get(interface, &cfg);
+    if (!cfg.configured || cfg.ip == 0)
+        return -1;  // unconfigured interface has no source address to announce
+    if (ip_be == 0)
+        return -1;
+
     arp_t req;
     memset(&req, 0, sizeof(req));
     req.hw_type = TO_BE_FRM_LE_16(ARP_HW_TYPE_ETHERNET);
@@ -116,7 +123,7 @@ int arp_request(interface_def_t *interface, uint32_t ip_be) {
     req.opcode = TO_BE_FRM_LE_16(ARP_REQUEST);
     for (int i = 0; i < 6; i++)
         req.src_mac[i] = interface->mac[i];
-    req.src_ip = interface->ip;
+    req.src_ip = cfg.ip;
     // dst_mac stays zero (unknown target); broadcast at L2.
     req.dst_ip = ip_be;
 
@@ -126,6 +133,8 @@ int arp_request(interface_def_t *interface, uint32_t ip_be) {
 int arp_resolve(interface_def_t *interface, uint32_t ip_be, uint8_t mac_out[6]) {
     if (interface == NULL || mac_out == NULL)
         return -1;
+    if (!interface_configured(interface))
+        return -1;
 
     if (arp_cache_lookup(ip_be, mac_out))
         return 0;
@@ -134,8 +143,10 @@ int arp_resolve(interface_def_t *interface, uint32_t ip_be, uint8_t mac_out[6]) 
     return ret < 0 ? ret : -1;
 }
 
-static void arp_send_reply(interface_def_t *interface, arp_t *request) {
+static void arp_send_reply(interface_def_t *interface, arp_t *request,
+                           uint32_t src_ip) {
     arp_t reply;
+    memset(&reply, 0, sizeof(reply));
     reply.hw_type = TO_BE_FRM_LE_16(ARP_HW_TYPE_ETHERNET);
     reply.protocol_type = TO_BE_FRM_LE_16(ARP_PROTO_TYPE_IPV4);
     reply.hw_addr_len = 6;
@@ -145,14 +156,38 @@ static void arp_send_reply(interface_def_t *interface, arp_t *request) {
         reply.src_mac[i] = interface->mac[i];
         reply.dst_mac[i] = request->src_mac[i];
     }
-    reply.src_ip = interface->ip;
+    reply.src_ip = src_ip;
     reply.dst_ip = request->src_ip;
 
     ethernet_tx(interface, request->src_mac, ETHERNET_TYPE_ARP, &reply, sizeof(arp_t));
 }
 
+static bool arp_mac_is_valid_src(const uint8_t mac[6]) {
+    // Reject group/broadcast addresses and the all-zero MAC.
+    if ((mac[0] & 0x01) != 0)
+        return false;
+    bool all_zero = true;
+    for (int i = 0; i < 6; i++) {
+        if (mac[i] != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    return !all_zero;
+}
+
+static bool arp_ip_is_valid_src(uint32_t ip_be) {
+    // Require a nonzero unicast IPv4 sender address.
+    if (ip_be == 0 || ip_be == IPV4_ADDR(255, 255, 255, 255))
+        return false;
+    if ((ip_be & IPV4_ADDR(240, 0, 0, 0)) == IPV4_ADDR(224, 0, 0, 0))
+        return false;  // multicast 224.0.0.0/4
+    return true;
+}
+
 int arp_rx(interface_def_t *interface, const uint8_t *src_mac, void *packet, int len) {
-    src_mac = NULL;  // ARP carries its own sender hardware address; ignore the L2 one
+    if (interface == NULL || packet == NULL)
+        return 0;
     if (len < (int)sizeof(arp_t))
         return 0;  // too short to be a complete ARP packet
 
@@ -164,12 +199,36 @@ int arp_rx(interface_def_t *interface, const uint8_t *src_mac, void *packet, int
         pkt->hw_addr_len != 6 || pkt->protocol_addr_len != 4)
         return 0;
 
-    // Learn the sender regardless of opcode.
-    arp_cache_update(pkt->src_ip, pkt->src_mac);
+    // Validate the sender before touching the cache: nonzero unicast IP, a
+    // unicast hardware address, and (when the L2 source is known) a sender MAC
+    // that matches the Ethernet source so a frame cannot claim another host's
+    // binding.
+    if (!arp_ip_is_valid_src(pkt->src_ip) || !arp_mac_is_valid_src(pkt->src_mac))
+        return 0;
+    if (src_mac != NULL && memcmp(src_mac, pkt->src_mac, 6) != 0)
+        return 0;
+
+    interface_config_t cfg;
+    interface_config_get(interface, &cfg);
+    if (!cfg.configured || cfg.ip == 0)
+        return 0;  // unconfigured interface neither answers nor learns
 
     uint16_t opcode = TO_LE_FRM_BE_16(pkt->opcode);
-    if (opcode == ARP_REQUEST && pkt->dst_ip == interface->ip)
-        arp_send_reply(interface, pkt);
+
+    // Cache policy: learn only from ARP replies or requests whose target
+    // protocol address is this interface's configured IP. Unsolicited frames
+    // aimed at other hosts are ignored to avoid trivial cache poisoning. The
+    // cache itself remains global across interfaces (per-interface caches are
+    // future work).
+    if (pkt->dst_ip != cfg.ip)
+        return 0;
+
+    if (opcode == ARP_REPLY) {
+        arp_cache_update(pkt->src_ip, pkt->src_mac);
+    } else if (opcode == ARP_REQUEST) {
+        arp_cache_update(pkt->src_ip, pkt->src_mac);
+        arp_send_reply(interface, pkt, cfg.ip);
+    }
 
     return 0;
 }

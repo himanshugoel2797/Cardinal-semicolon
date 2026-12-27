@@ -26,6 +26,7 @@
 #include "elf.h"
 #include "priv_test.h"
 #include "SysDebug/csmux.h" // csmux_log_flush (direct: SysDebug loads before SysTest)
+#include "SysTimer/timer.h"   // TIMER_NO_COUNTER constant only (ops resolved by name)
 
 // ---- registration list -----------------------------------------------------
 
@@ -66,6 +67,7 @@ typedef struct {
     void (*task_yield)(void);
     int (*task_corecount)(void);
     int (*mp_corecount)(void);
+    uint64_t (*now_ns)(void);
     bool resolved_tasks;  // task create/start/sem all present
     bool resolved_percpu; // additionally task_create_oncore + corecounts present
 } task_ops_t;
@@ -87,6 +89,7 @@ static void resolve_ops(void) {
     g_ops.task_yield = (void (*)(void))elf_resolvefunction("task_yield");
     g_ops.task_corecount = (int (*)(void))elf_resolvefunction("task_corecount");
     g_ops.mp_corecount = (int (*)(void))elf_resolvefunction("mp_corecount");
+    g_ops.now_ns = (uint64_t (*)(void))elf_resolvefunction("timer_timestamp_ns");
 
     g_ops.resolved_tasks = g_ops.task_create && g_ops.task_start && g_ops.sem_init &&
                            g_ops.sem_signal && g_ops.sem_wait;
@@ -170,6 +173,11 @@ typedef struct {
     systest_sem_t *done;
 } task_arg_t;
 
+// Per-test watchdog. A wedged TASK/PERCPU test must not hang the whole run
+// until the external QEMU timeout fires; after this budget the runner reports
+// a failure, marks the task ended, and continues.
+#define SYSTEST_TASK_TIMEOUT_MS 5000u
+
 // Entry point for a TEST_RUN_TASK / TEST_RUN_PERCPU test task. Runs the test,
 // signals completion, then returns -- kernel_entry_handler ends the task.
 static void test_task_trampoline(void *a) {
@@ -177,6 +185,45 @@ static void test_task_trampoline(void *a) {
     ta->fn(ta->ctx);
     g_ops.sem_signal(ta->done);
 }
+
+// Wait for one semaphore signal with a bounded timeout. The runner is the only
+// consumer, so polling the count and then consuming via sem_wait is race-free
+// with respect to the signalling test tasks.
+static bool sem_wait_timeout(systest_sem_t *sem, uint32_t timeout_ms) {
+    uint64_t start = 0;
+    bool have_clock = false;
+    if (g_ops.now_ns != NULL) {
+        uint64_t t = g_ops.now_ns();
+        if (t != TIMER_NO_COUNTER) {
+            have_clock = true;
+            start = t;
+        }
+    }
+    uint64_t spins = 0;
+    while (__atomic_load_n(&sem->count, __ATOMIC_ACQUIRE) == 0) {
+        if (have_clock) {
+            uint64_t now = g_ops.now_ns();
+            if (now == TIMER_NO_COUNTER) {
+                if (++spins >= 5000000ull)
+                    return false;
+            } else if ((now - start) >= (uint64_t)timeout_ms * 1000000ull) {
+                return false;
+            }
+        } else if (++spins >= 5000000ull) {
+            return false;
+        }
+        if (g_ops.task_yield != NULL)
+            g_ops.task_yield();
+    }
+    g_ops.sem_wait(sem);
+    return true;
+}
+
+typedef struct {
+    task_arg_t ta;
+    systest_sem_t sem;
+    struct test_ctx ctx;
+} task_run_t;
 
 // Report one finished test as a TAP line. Returns the test's failure count.
 static uint32_t report_entry(int idx, test_entry_t *e) {
@@ -208,32 +255,55 @@ static void run_inline(test_entry_t *e) {
 }
 
 static void run_task(test_entry_t *e) {
-    struct test_ctx ctx = {.suite = e->def.suite, .name = e->def.name, .core = 0};
-    systest_sem_t sem;
-    g_ops.sem_init(&sem);
-    task_arg_t arg = {.fn = e->def.fn, .ctx = &ctx, .done = &sem};
+    // Heap-allocate the task argument so a timed-out task that later runs can
+    // never touch a dead stack frame (we intentionally leak it on timeout).
+    task_run_t *tr = (task_run_t *)malloc(sizeof(task_run_t));
+    if (tr == NULL) {
+        e->checks = 1;
+        e->fails = 1;
+        DEBUG_PRINT("    # FAIL: out of memory spawning test task\r\n");
+        return;
+    }
+    memset(tr, 0, sizeof(*tr));
+    tr->ctx.suite = e->def.suite;
+    tr->ctx.name = e->def.name;
+    tr->ctx.core = 0;
+    g_ops.sem_init(&tr->sem);
+    tr->ta.fn = e->def.fn;
+    tr->ta.ctx = &tr->ctx;
+    tr->ta.done = &tr->sem;
 
     systest_id_t id = 0;
     if (g_ops.task_create("systest_task", SYSTEST_PERM_KERNEL, &id) != CS_OK) {
-        ctx.checks++;
-        ctx.fails++;
         DEBUG_PRINT("    # FAIL: could not create test task\r\n");
-    } else if (g_ops.task_start(id, (void *)test_task_trampoline, &arg) != CS_OK) {
+        free(tr);
+        e->checks = 1;
+        e->fails = 1;
+        return;
+    }
+    if (g_ops.task_start(id, (void *)test_task_trampoline, &tr->ta) != CS_OK) {
         // Created but not started: reap the orphan so it isn't stranded in a
         // run queue forever (it never ran, so it will never signal the sem).
         if (g_ops.task_end)
             g_ops.task_end(id);
-        ctx.checks++;
-        ctx.fails++;
         DEBUG_PRINT("    # FAIL: could not start test task\r\n");
-    } else {
-        // sem_wait blocks (deschedules) until the task signals. The arg/ctx/sem
-        // live on this frame and stay valid because we do not return until then;
-        // a genuinely wedged task is backstopped by the outer harness timeout.
-        g_ops.sem_wait(&sem);
+        free(tr);
+        e->checks = 1;
+        e->fails = 1;
+        return;
     }
-    e->checks = ctx.checks;
-    e->fails = ctx.fails;
+
+    if (!sem_wait_timeout(&tr->sem, SYSTEST_TASK_TIMEOUT_MS)) {
+        DEBUG_PRINT("    # FAIL: test task timed out (wedged?)\r\n");
+        if (g_ops.task_end)
+            g_ops.task_end(id); // mark exited/reap; leave tr leaked for safety
+        e->checks = 1;
+        e->fails = 1;
+        return;
+    }
+    e->checks = tr->ctx.checks;
+    e->fails = tr->ctx.fails;
+    free(tr);
 }
 
 // Wait (yielding) until every core SysMP knows about has joined the scheduler,
@@ -275,6 +345,18 @@ static void run_percpu(test_entry_t *e) {
         return;
     }
 
+    systest_id_t *ids = (systest_id_t *)malloc(sizeof(systest_id_t) * (size_t)n);
+    if (ids == NULL) {
+        e->checks = 1;
+        e->fails = 1;
+        DEBUG_PRINT("    # FAIL: out of memory spawning per-CPU test\r\n");
+        free(ctxs);
+        free(args);
+        return;
+    }
+    for (int c = 0; c < n; c++)
+        ids[c] = 0;
+
     int launched = 0;
     for (int c = 0; c < n; c++) {
         ctxs[c].suite = e->def.suite;
@@ -305,11 +387,29 @@ static void run_percpu(test_entry_t *e) {
             DEBUG_PRINT("\r\n");
             continue;
         }
+        ids[c] = id;
         launched++;
     }
 
-    for (int i = 0; i < launched; i++)
-        g_ops.sem_wait(&sem);
+    bool timed_out = false;
+    for (int i = 0; i < launched; i++) {
+        if (!sem_wait_timeout(&sem, SYSTEST_TASK_TIMEOUT_MS)) {
+            timed_out = true;
+            break;
+        }
+    }
+
+    if (timed_out) {
+        DEBUG_PRINT("    # FAIL: per-CPU test timed out (wedged?)\r\n");
+        for (int c = 0; c < n; c++)
+            if (ids[c] != 0 && g_ops.task_end)
+                g_ops.task_end(ids[c]);
+        e->checks = 1;
+        e->fails = 1;
+        free(ids);
+        // Leave ctxs/args allocated: a wedged task may still touch them.
+        return;
+    }
 
     uint32_t checks = 0, fails = 0;
     for (int c = 0; c < n; c++) {
@@ -319,6 +419,7 @@ static void run_percpu(test_entry_t *e) {
     e->checks = checks;
     e->fails = fails;
 
+    free(ids);
     free(ctxs);
     free(args);
 }
@@ -379,9 +480,9 @@ static int (*g_gdb_poll)(void) = NULL;
 static void gdb_pump_task(void *a) {
     (void)a;
     for (;;) {
+        csmux_log_flush(); // flush before a possible debugger break-in
         if (g_gdb_poll != NULL)
             g_gdb_poll();
-        csmux_log_flush(); // push out any buffered log so it isn't stuck while idle
         if (g_ops.task_yield != NULL)
             g_ops.task_yield();
     }

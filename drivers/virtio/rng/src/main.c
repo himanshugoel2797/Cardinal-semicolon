@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <cardinal/local_spinlock.h>
+
 #include "virtio.h"
 #include "rng.h"
 
@@ -37,6 +39,7 @@ typedef struct
 } virtio_rng_state_t;
 
 static virtio_rng_state_t rng_dev;
+static int rng_lock = 0;
 static virtio_virtq_cmd_state_t rng_cmds[VIRTIO_RNG_QUEUE_LEN];
 static virtio_virtq_cmd_state_t *rng_cmd_ptrs[1] = {rng_cmds};
 static int rng_avail_idx[1];
@@ -105,12 +108,22 @@ static int rng_pull(void)
 
 int virtio_rng_bytes(uint8_t *out, size_t n)
 {
+    local_spinlock_lock(&rng_lock);
     if (!rng_dev.ready)
+    {
+        local_spinlock_unlock(&rng_lock);
         return -1;
+    }
     if (n == 0)
+    {
+        local_spinlock_unlock(&rng_lock);
         return 0;
+    }
     if (out == NULL)
+    {
+        local_spinlock_unlock(&rng_lock);
         return -1;
+    }
 
     size_t off = 0;
     while (off < n)
@@ -119,7 +132,10 @@ int virtio_rng_bytes(uint8_t *out, size_t n)
         {
             int got = rng_pull();
             if (got <= 0)
+            {
+                local_spinlock_unlock(&rng_lock);
                 return -1;
+            }
             rng_dev.pool_len = (size_t)got;
             rng_dev.pool_used = 0;
         }
@@ -131,6 +147,7 @@ int virtio_rng_bytes(uint8_t *out, size_t n)
         rng_dev.pool_used += take;
         off += take;
     }
+    local_spinlock_unlock(&rng_lock);
     return 0;
 }
 
@@ -138,6 +155,7 @@ int module_init(void *ecam_addr)
 {
     memset(&rng_dev, 0, sizeof(rng_dev));
     memset(rng_cmds, 0, sizeof(rng_cmds));
+    rng_lock = 0;
     rng_avail_idx[0] = 0;
     rng_used_idx[0] = 0;
 
@@ -201,11 +219,21 @@ int module_init(void *ecam_addr)
         return 0;
     }
 
+    common->common_cfg->queue_select = 0;
+    uint16_t actual_qlen = common->common_cfg->queue_size;
+    if (actual_qlen == 0)
+    {
+        DEBUG_PRINT("[VirtioRng] invalid queue size\r\n");
+        return 0;
+    }
+
     uint8_t *base = (uint8_t *)qbase;
-    rng_dev.qlen = qlen;
+    rng_dev.qlen = actual_qlen;
     rng_dev.desc = (volatile virtq_desc_t *)base;
-    rng_dev.avail = (volatile virtq_avail_t *)(base + 16 * qlen);
-    rng_dev.used = (volatile virtq_used_t *)(base + 16 * qlen + 6 + 2 * qlen);
+    rng_dev.avail = (volatile virtq_avail_t *)(base +
+                                               virtio_queue_avail_offset(actual_qlen));
+    rng_dev.used = (volatile virtq_used_t *)(base +
+                                             virtio_queue_used_offset(actual_qlen));
 
     rng_dev.buf_phys = physmem_alloc(0, 0,
                                      physmem_alloc_flags_data |

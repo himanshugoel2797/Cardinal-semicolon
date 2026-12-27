@@ -15,6 +15,11 @@
 #define IP_PROTOCOL_TCP (6)
 #define IP_PROTOCOL_UDP (17)
 
+// Largest IPv4 datagram we emit over Ethernet (the 1500-byte MTU) and the
+// largest upper-layer payload that fits in it with a 20-byte IPv4 header.
+#define IPV4_MAX_PACKET_LEN (ETHERNET_MTU)
+#define IPV4_MAX_PAYLOAD (IPV4_MAX_PACKET_LEN - 20)
+
 typedef struct {
     uint8_t ihl : 4;        //Header length in 32-bit words; >=5 accepted (5 = no options)
     uint8_t version : 4;    //Value: 4

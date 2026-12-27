@@ -48,11 +48,14 @@ shifting every tx frame left by 2 bytes, and a pre-existing **KVM boot hang**
 (boots only under `-accel tcg`; reproduces on master).
 
 ### How to exercise it
-Default interface IP is `10.0.2.15` (`NET_DEFAULT_IPV4`), the address QEMU's
-user-mode (slirp) network assigns the guest. ARP for the guest and (slirp
-permitting) ICMP echo should now be answered. Note QEMU slirp's ICMP support is
-limited and host→guest reachability is restricted, so a packet-trace or a
-TAP/bridge setup is the reliable way to verify, not a host `ping`.
+Interfaces start **unconfigured** (`ip = 0`) unless given an explicit address
+with `cardinal.ip=A.B.C.D` (e.g. `10.0.2.15` for QEMU slirp) or told to run
+DHCP with `cardinal.dhcp`, which acquires `10.0.2.15` from slirp and logs
+`[CoreNetwork] DHCP bound ip=... gw=... mask=... lease=...`. ARP for the
+configured guest address and (slirp permitting) ICMP echo should now be
+answered. Note QEMU slirp's ICMP support is limited and host→guest reachability
+is restricted, so a packet-trace or a TAP/bridge setup is the reliable way to
+verify, not a host `ping`.
 
 ## UDP + reliable delivery (RDT)
 
@@ -83,13 +86,18 @@ service to use (public headers in `servers/inc/CoreNetwork/`):
   binds a UDP port and fires `cb` with the assembled blob. Hostile inputs are
   bounded: `RDT_MAX_BLOB` cap on the declared length, a fixed transfer-table size
   with round-robin eviction, and a per-datagram checksum.
-- **Interface address override** (`net_dev.c`): `cardinal.ip=A.B.C.D` on the
-  kernel command line overrides `NET_DEFAULT_IPV4` at registration time — a small
-  stepping stone toward DHCP, and what lets a QEMU run pick the slirp address.
+- **Interface addressing** (`net_dev.c`, `dhcp.c`): interfaces start
+  unconfigured (`ip = 0`, `configured = false`); there is no hard-coded fallback
+  address. `cardinal.ip=A.B.C.D` sets a static address at registration time,
+  while `cardinal.dhcp` starts the DHCP client (`dhcp_start`) and applies the
+  lease (logging `[CoreNetwork] DHCP bound ip=... gw=... mask=... lease=...`).
 - **Consumer** (`servers/CoreNetDebug/`): a separate, optional server gated by the
   `cardinal.netdbg` cmdline flag. It binds UDP 1337 (echo, for liveness/latency)
   and `rdt_listen`s 1338 (reliable upload, logging the blob name/len/FNV-1a
-  digest). Host side: `scripts/cardinal-net.py ping|upload`.
+  digest). Host side: `scripts/cardinal-net.py ping|upload`. The QEMU regression
+  `scripts/run-net-qemu.sh` sends its echo probe from inline Python and uses
+  `cardinal-net.py upload` for RDT, comparing digests numerically (the guest
+  prints unpadded hex via `itoa`).
 
 ### Runtime validation (2026-06, QEMU slirp, virtio-net)
 
@@ -130,8 +138,10 @@ learned only from actual ARP traffic).
 - **TX from RX context.** Replies (ARP, ICMP) are sent synchronously from the
   driver's RX callback, which runs under `cli()`. This is fine for the current
   reply-only traffic but is not a general design (see "tx path" below).
-- **UDP** RX checksum code predates this pass and is left as-is; it is not yet
-  wired to any delivery mechanism.
+- **UDP dispatch**: IPv4 UDP RX validates the checksum (zero means "absent"),
+  looks up the destination port in the `udp_bind` table, and invokes the bound
+  handler (unbound ports are dropped silently). IPv6 UDP (`udp_ipv6_rx`) is
+  still only parsed/logged and does not dispatch to handlers yet.
 
 ## Deliberately deferred (consequential design decisions — DO NOT guess)
 
@@ -144,25 +154,30 @@ design and should be decided deliberately, in line with the microkernel model:
    *userspace* surface — how a userspace task binds a port and receives datagrams
    (a `SysUser` syscall family? a `SysObj` object per socket? a shared-memory
    ring?) — and the "raw queue" TODO for unhandled protocols. TCP also needs this.
-2. **TX path architecture.** A proper transmit path wants a per-device tx queue,
-   a tx worker task draining it to the driver, and outbound ARP resolution
-   (hold the packet, emit an ARP request, retry/timeout on reply). The current
-   inline-from-RX send and the broadcast-only `network_tx_packet` are
-   placeholders for this.
-3. **Interface addressing / configuration.** The default IP is still build-time
-   (`NET_DEFAULT_IPV4`), now overridable per-boot via the `cardinal.ip=` cmdline.
-   Real addressing still needs per-interface config (registry or userspace) and
-   **DHCP** (RDT-style UDP services make a DHCP client straightforward now).
-   Subnet mask, gateway, and a routing table all live here.
+2. **TX path architecture.** Outbound ARP resolution (`arp_resolve` /
+   `ipv4_tx_arp`) and cache aging exist, but a proper transmit path still wants
+   a per-device tx queue and a tx worker task draining it to the driver (hold
+   the packet, emit an ARP request, retry/timeout on reply). The current send is
+   inline from the caller/RX context and `network_tx_packet` remains
+   broadcast-only.
+3. **Interface addressing / configuration.** Interfaces start unconfigured;
+   per-boot `cardinal.ip=` static addressing and the `cardinal.dhcp` client are
+   implemented (DHCP fills ip/gateway/netmask/DNS). Still deferred: userspace or
+   registry-driven per-interface configuration and multi-interface/longest-prefix
+   routing beyond the current single host-route helper.
 4. **IPv4 options / fragmentation / reassembly.** Only `ihl == 5`, unfragmented
    datagrams are meaningfully handled.
-5. **TCP.** Not started; needs the socket API (1) and the tx path (2) first.
-6. **ARP aging.** The cache has no timed expiry or a state machine for in-flight
-   resolutions; entries only get overwritten under pressure.
+5. **TCP.** The kernel-side IPv4 TCP stack is implemented (active/passive open,
+   out-of-order reassembly, Go-Back-N retransmit, FIN/TIME-WAIT) and covered by
+   in-OS SysTests; the userspace socket API (1) remains deferred.
+6. **ARP in-flight resolution.** Cache entries now age out after 120s when a
+   readable clock exists, but there is still no state machine for in-flight
+   resolutions (`arp_resolve` sends one request and reports a miss).
 
 ## Testability
 
 The pure logic (checksums, ARP-cache insert/lookup, frame/header building) is
 written to be host-compilable and is covered by the host unit tests under
-`tests/` (see that directory's README). The protocol I/O paths still need a
-QEMU TAP/bridge or a packet capture to validate against a real peer.
+`tests/` (see that directory's README). Live protocol I/O paths are exercised
+over QEMU slirp by `scripts/run-net-qemu.sh` and `scripts/run-drivers-qemu.sh`;
+a TAP/bridge or packet capture remains useful for packet-level checks.

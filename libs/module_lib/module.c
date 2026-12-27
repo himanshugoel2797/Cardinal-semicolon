@@ -47,15 +47,70 @@ uint8_t str2byte(const char *val) {
     return res;
 }
 
-int VerifyModule(ModuleHeader *hdr, uint8_t *key) {
+static int hex_digit(char c, uint8_t *out) {
+    if (c >= '0' && c <= '9')
+        *out = (uint8_t)(c - '0');
+    else if (c >= 'a' && c <= 'f')
+        *out = (uint8_t)(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F')
+        *out = (uint8_t)(c - 'A' + 10);
+    else
+        return -1;
+    return 0;
+}
+
+// Parse a 64-character hex key into exactly 32 bytes. Rejecting every other
+// length prevents distinct short keys from colliding via zero-extension and
+// avoids hashing uninitialised bytes.
+static int parse_key_hex(const char *key, uint8_t out[256 / 8]) {
+    if (key == NULL || out == NULL)
+        return -1;
+
+    size_t idx = 0;
+    while (*key != 0) {
+        if (idx >= (256 / 8))
+            return -1;
+
+        uint8_t hi = 0;
+        uint8_t lo = 0;
+        if (hex_digit(key[0], &hi) != 0)
+            return -1;
+        if (key[1] == 0 || hex_digit(key[1], &lo) != 0)
+            return -1;
+
+        out[idx++] = (uint8_t)((hi << 4) | lo);
+        key += 2;
+    }
+    return idx == (256 / 8) ? 0 : -1;
+}
+
+static int bytes_equal(const uint8_t *a, const uint8_t *b, size_t len) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < len; i++)
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+int VerifyModule(ModuleHeader *hdr, size_t buf_len, const char *key) {
+
+    if (hdr == NULL || key == NULL)
+        return -1;
+    if (buf_len < sizeof(ModuleHeader))
+        return -1;
+    if (hdr->elf_len > buf_len - sizeof(ModuleHeader))
+        return -1;
+
+    uint8_t key_i[256 / 8];
+    if (parse_key_hex(key, key_i) != 0)
+        return -1;
 
     ModuleHeader m_hdr;
     memcpy(&m_hdr, hdr, sizeof(ModuleHeader));
     memset(m_hdr.hash, 0, 256 / 8);
 
     {
-        if (strncmp(hdr->magic, MODULE_HEADER_MAGIC, sizeof(MODULE_HEADER_MAGIC)) !=
-                0)
+        // magic is a 4-byte tag (not NUL-terminated); compare exactly its width.
+        if (memcmp(hdr->magic, MODULE_HEADER_MAGIC, sizeof(hdr->magic)) != 0)
             return -1;
     }
 
@@ -65,12 +120,11 @@ int VerifyModule(ModuleHeader *hdr, uint8_t *key) {
 
         SHA256_CTX ctx;
         sha256_init(&ctx);
-        sha256_update(&ctx, key, 256 / 8);
+        sha256_update(&ctx, key_i, sizeof(key_i));
         sha256_final(&ctx, key_hash);
 
-        for (int i = 0; i < 256 / 8; i++)
-            if (key_hash[i] != hdr->key_hash[i])
-                return -1;
+        if (!bytes_equal(key_hash, hdr->key_hash, 256 / 8))
+            return -1;
     }
 
     // Compute the overall hash
@@ -78,14 +132,17 @@ int VerifyModule(ModuleHeader *hdr, uint8_t *key) {
         uint8_t hash[256 / 8];
 
         hmac_ctx ctx;
-        hmac_init(&ctx, key);
-        hmac_update(&ctx, (uint8_t *)&m_hdr, sizeof(ModuleHeader));
-        hmac_update(&ctx, hdr->data, hdr->elf_len);
-        hmac_final(&ctx, hash);
+        if (hmac_init(&ctx, key_i, sizeof(key_i)) != 0)
+            return -1;
+        if (hmac_update(&ctx, (const uint8_t *)&m_hdr, sizeof(ModuleHeader)) != 0)
+            return -1;
+        if (hmac_update(&ctx, hdr->data, hdr->elf_len) != 0)
+            return -1;
+        if (hmac_final(&ctx, hash) != 0)
+            return -1;
 
-        for (int i = 0; i < 256 / 8; i++)
-            if (hash[i] != hdr->hash[i])
-                return -1;
+        if (!bytes_equal(hash, hdr->hash, 256 / 8))
+            return -1;
     }
 
     return 0;
@@ -95,6 +152,18 @@ int BuildModuleHeader(ModuleHeader *hdr, const char *module_name,
                       const char *dev_name, const char *dev_name2,
                       const char *min_ver, const char *maj_ver, const char *key,
                       uint8_t *elf, size_t elf_len, size_t uncompressed_len) {
+
+    if (hdr == NULL || key == NULL || module_name == NULL || dev_name == NULL ||
+        dev_name2 == NULL || min_ver == NULL || maj_ver == NULL)
+        return -1;
+    if (elf == NULL && elf_len != 0)
+        return -1;
+    if (elf_len > 0xffffffffull || uncompressed_len > 0xffffffffull)
+        return -1;
+
+    uint8_t key_i[256 / 8];
+    if (parse_key_hex(key, key_i) != 0)
+        return -1;
 
     memset(hdr, 0, sizeof(ModuleHeader));
     // magic is a 4-byte tag (not NUL-terminated); copy exactly its width.
@@ -108,14 +177,6 @@ int BuildModuleHeader(ModuleHeader *hdr, const char *module_name,
     hdr->major_ver = str2short(maj_ver);
     hdr->elf_len = elf_len;
     hdr->uncompressed_len = uncompressed_len;
-
-    uint8_t key_i[256 / 8];
-    int idx = 0;
-    while (*key != 0) {
-        key_i[idx] = str2byte(key);
-        key += 2;
-        idx++;
-    }
 
     // Compute the key hash
     {
@@ -144,13 +205,16 @@ int BuildModuleHeader(ModuleHeader *hdr, const char *module_name,
     }
 
     // Calculate elf and header hash with key, put them in appropriate field
-    // Key hash is 128-bit truncated sha256 hash
     {
         hmac_ctx ctx;
-        hmac_init(&ctx, key_i);
-        hmac_update(&ctx, (uint8_t *)hdr, sizeof(ModuleHeader));
-        hmac_update(&ctx, elf, elf_len);
-        hmac_final(&ctx, hdr->hash);
+        if (hmac_init(&ctx, key_i, sizeof(key_i)) != 0)
+            return -1;
+        if (hmac_update(&ctx, (const uint8_t *)hdr, sizeof(ModuleHeader)) != 0)
+            return -1;
+        if (hmac_update(&ctx, elf, elf_len) != 0)
+            return -1;
+        if (hmac_final(&ctx, hdr->hash) != 0)
+            return -1;
     }
 
     return 0;

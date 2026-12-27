@@ -63,17 +63,22 @@ static void intr_handler(int intr_num) {
 }
 
 int module_init(void *ecam_addr) {
-    return 0;
-
     pci_config_t *device = (pci_config_t*)vmem_phystovirt((intptr_t)ecam_addr, KiB(4), vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
 
-    //enable pci bus master
+    //enable pci memory space decode and bus master
+    device->command.mem_space = 1;
     device->command.busmaster = 1;
 
     //identify the device
     iwifi_dev_state_t *dev_state = malloc(sizeof(iwifi_dev_state_t));
+    if(dev_state == NULL) {
+        DEBUG_PRINT("iwifi out of memory allocating state!\r\n");
+        return -1;
+    }
+    memset(dev_state, 0, sizeof(iwifi_dev_state_t));
     if(iwifi_getdevice(device->deviceID, &dev_state->device) != 0) {
         DEBUG_PRINT("iwifi driver loaded for unsupported device!");
+        free(dev_state);
         return 0;
     }
     g_state = dev_state;
@@ -83,13 +88,25 @@ int module_init(void *ecam_addr) {
 
     if(int_val < 0)
         DEBUG_PRINT("NO MSI\r\n");
-
-    interrupt_register_handler(int_val, intr_handler);
+    else
+        interrupt_register_handler(int_val, intr_handler);
 
     //figure out which bar to use
     uint64_t bar = pci_first_mmio_bar(device);
+    if(bar == 0) {
+        DEBUG_PRINT("iwifi invalid MMIO BAR; aborting.\r\n");
+        g_state = NULL;
+        free(dev_state);
+        return -1;
+    }
     dev_state->bar_phys = (uintptr_t)bar;
     dev_state->bar = (uint8_t*)vmem_phystovirt((intptr_t)bar, KiB(4), vmem_flags_rw | vmem_flags_uncached | vmem_flags_kernel);
+    if(dev_state->bar == NULL) {
+        DEBUG_PRINT("iwifi failed to map MMIO BAR; aborting.\r\n");
+        g_state = NULL;
+        free(dev_state);
+        return -1;
+    }
 
     //Read basic device info
     dev_state->hw_rev = iwifi_read32(dev_state, IWM_CSR_HW_REV);
@@ -111,31 +128,47 @@ int module_init(void *ecam_addr) {
     tx_cmd_rings_sz = ALIGN_UP(tx_cmd_rings_sz, 4096);
     rx_bufs_sz = ALIGN_UP(rx_bufs_sz, 4096);
 
-    //Allocate memory
-    dev_state->tx_sched_mem.paddr = physmem_alloc(0, 0, physmem_alloc_flags_32bit | physmem_alloc_flags_data, tx_sched_rings_sz);
-    dev_state->kw_mem.paddr = physmem_alloc(0, 0, physmem_alloc_flags_32bit | physmem_alloc_flags_data, kw_page_sz);
-    dev_state->rx_mem.paddr = physmem_alloc(0, 0, physmem_alloc_flags_32bit | physmem_alloc_flags_data, rx_rings_sz);
-    dev_state->tx_mem.paddr = physmem_alloc(0, 0, physmem_alloc_flags_32bit | physmem_alloc_flags_data, tx_rings_sz);
-    dev_state->tx_cmd_mem.paddr = physmem_alloc(0, 0, physmem_alloc_flags_32bit | physmem_alloc_flags_data, tx_cmd_rings_sz);
-    dev_state->rx_bufs_mem.paddr = physmem_alloc(0, 0, physmem_alloc_flags_32bit | physmem_alloc_flags_data, rx_bufs_sz);
-
-    if (dev_state->tx_sched_mem.paddr == PHYSMEM_NO_ALLOC ||
-        dev_state->kw_mem.paddr == PHYSMEM_NO_ALLOC ||
-        dev_state->rx_mem.paddr == PHYSMEM_NO_ALLOC ||
-        dev_state->tx_mem.paddr == PHYSMEM_NO_ALLOC ||
-        dev_state->tx_cmd_mem.paddr == PHYSMEM_NO_ALLOC ||
-        dev_state->rx_bufs_mem.paddr == PHYSMEM_NO_ALLOC)
-    {
-        DEBUG_PRINT("[iwm] Out of memory allocating DMA rings.\r\n");
-        return -1;
+    //Allocate memory (zeroed so no stale descriptors/rings are visible to HW)
+    iwifi_addr_t *dmamems[6] = {
+        &dev_state->tx_sched_mem, &dev_state->kw_mem, &dev_state->rx_mem,
+        &dev_state->tx_mem, &dev_state->tx_cmd_mem, &dev_state->rx_bufs_mem
+    };
+    size_t dmasizes[6] = {
+        tx_sched_rings_sz, kw_page_sz, rx_rings_sz,
+        tx_rings_sz, tx_cmd_rings_sz, rx_bufs_sz
+    };
+    int dma_count = 0;
+    for(int i = 0; i < 6; i++) {
+        dmamems[i]->paddr = physmem_alloc(0, 0, physmem_alloc_flags_32bit | physmem_alloc_flags_data | physmem_alloc_flags_zero, dmasizes[i]);
+        if(dmamems[i]->paddr == PHYSMEM_NO_ALLOC) {
+            DEBUG_PRINT("[iwm] Out of memory allocating DMA rings.\r\n");
+            for(int j = 0; j < dma_count; j++)
+                physmem_free(dmamems[j]->paddr, dmasizes[j]);
+            g_state = NULL;
+            free(dev_state);
+            return -1;
+        }
+        dma_count++;
     }
 
-    dev_state->tx_sched_mem.vaddr = (uint8_t*)vmem_phystovirt((intptr_t)dev_state->tx_sched_mem.paddr, tx_sched_rings_sz, vmem_flags_uncached | vmem_flags_rw | vmem_flags_kernel);
-    dev_state->kw_mem.vaddr = (uint8_t*)vmem_phystovirt((intptr_t)dev_state->kw_mem.paddr, kw_page_sz, vmem_flags_uncached | vmem_flags_rw | vmem_flags_kernel);
-    dev_state->rx_mem.vaddr = (uint8_t*)vmem_phystovirt((intptr_t)dev_state->rx_mem.paddr, rx_rings_sz, vmem_flags_uncached | vmem_flags_rw | vmem_flags_kernel);
-    dev_state->tx_mem.vaddr = (uint8_t*)vmem_phystovirt((intptr_t)dev_state->tx_mem.paddr, tx_rings_sz, vmem_flags_uncached | vmem_flags_rw | vmem_flags_kernel);
-    dev_state->tx_cmd_mem.vaddr = (uint8_t*)vmem_phystovirt((intptr_t)dev_state->tx_cmd_mem.paddr, tx_cmd_rings_sz, vmem_flags_uncached | vmem_flags_rw | vmem_flags_kernel);
-    dev_state->rx_bufs_mem.vaddr = (uint8_t*)vmem_phystovirt((intptr_t)dev_state->rx_bufs_mem.paddr, rx_bufs_sz, vmem_flags_uncached | vmem_flags_rw | vmem_flags_kernel);
+    for(int i = 0; i < 6; i++) {
+        dmamems[i]->vaddr = (uint8_t*)vmem_phystovirt((intptr_t)dmamems[i]->paddr, dmasizes[i], vmem_flags_uncached | vmem_flags_rw | vmem_flags_kernel);
+        if(dmamems[i]->vaddr == NULL) {
+            DEBUG_PRINT("[iwm] Failed to map DMA ring.\r\n");
+            for(int j = 0; j < 6; j++)
+                physmem_free(dmamems[j]->paddr, dmasizes[j]);
+            g_state = NULL;
+            free(dev_state);
+            return -1;
+        }
+    }
+
+    memset(dev_state->tx_sched_mem.vaddr, 0, tx_sched_rings_sz);
+    memset(dev_state->kw_mem.vaddr, 0, kw_page_sz);
+    memset(dev_state->rx_mem.vaddr, 0, rx_rings_sz);
+    memset(dev_state->tx_mem.vaddr, 0, tx_rings_sz);
+    memset(dev_state->tx_cmd_mem.vaddr, 0, tx_cmd_rings_sz);
+    memset(dev_state->rx_bufs_mem.vaddr, 0, rx_bufs_sz);
 
     //Setup the rx memory
     uint32_t *rx_ring = (uint32_t*)dev_state->rx_mem.vaddr;
@@ -144,9 +177,6 @@ int module_init(void *ecam_addr) {
 
     dev_state->rx_status_mem.vaddr = dev_state->rx_mem.vaddr + RX_RING_COUNT * sizeof(uint32_t);
     dev_state->rx_status_mem.paddr = dev_state->rx_mem.paddr + RX_RING_COUNT * sizeof(uint32_t);
-
-    //Setup the tx memory
-    memset(dev_state->kw_mem.vaddr, 0, kw_page_sz);
 
     //Start the hw
     iwifi_hw_start(dev_state);

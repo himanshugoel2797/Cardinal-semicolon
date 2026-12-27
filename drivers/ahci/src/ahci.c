@@ -5,8 +5,10 @@
  * https://opensource.org/licenses/MIT
  */
 
+#include <types.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <cardinal/local_spinlock.h>
 
 #include "SysVirtualMemory/vmem.h"
@@ -117,8 +119,12 @@ PRIVATE int ahci_initializeport(ahci_instance_t *inst, int index)
             return -1;
     }
 
-    if (ahci_read32(inst, HBA_PxSACT(index)) != 0)
-        PANIC("Expected 0!");
+    uint32_t stale_sact = ahci_read32(inst, HBA_PxSACT(index));
+    if (stale_sact != 0)
+    {
+        DEBUG_PRINT("[AHCI] Clearing stale PxSACT\r\n");
+        ahci_write32(inst, HBA_PxSACT(index), 0);
+    }
 
     //Command buffer is 1024 bytes
     ahci_write32(inst, HBA_PxCLB(index), dma_base + (index * CMD_BUF_SIZE));
@@ -128,12 +134,14 @@ PRIVATE int ahci_initializeport(ahci_instance_t *inst, int index)
     ahci_write32(inst, HBA_PxFB(index), dma_base + 32 * CMD_BUF_SIZE + (index * FIS_SIZE));
     ahci_write32(inst, HBA_PxFBU(index), 0);
 
-    //Initialize all 32 command header slots
+    //Initialize all 32 command header slots, each with its own command table
     ahci_cmd_t *cmd_entry = (ahci_cmd_t *)(dma_vaddr + (index * CMD_BUF_SIZE));
     for (int i = 0; i < 32; i++)
     {
-        cmd_entry->PRDTL = 64;
-        cmd_entry->commandTableBaseAddress = (dma_base + 32 * (CMD_BUF_SIZE + FIS_SIZE) + index * sizeof(ahci_cmdtable_t));
+        memset(cmd_entry, 0, sizeof(*cmd_entry));
+        cmd_entry->PRDTL = 0;
+        cmd_entry->commandTableBaseAddress = (dma_base + 32 * (CMD_BUF_SIZE + FIS_SIZE) +
+                                              (index * 32 + i) * sizeof(ahci_cmdtable_t));
         cmd_entry->commandTableBaseAddressUpper = 0;
         cmd_entry++;
     }
@@ -176,6 +184,10 @@ PRIVATE int ahci_getcmdslot(ahci_instance_t *inst, int index)
     for (int i = 0; i < 32; i++)
         if (~cmd_slots & (1 << i))
         {
+            //Reserve the slot before dropping the lock so no concurrent caller
+            //can hand out the same command header/table.
+            inst->activeCmdBits[index] |= (1 << i);
+            inst->finishedCmdBits[index] &= ~(1u << i);
             local_spinlock_unlock(&inst->lock);
             return i;
         }
@@ -184,55 +196,102 @@ PRIVATE int ahci_getcmdslot(ahci_instance_t *inst, int index)
     return -1;
 }
 
+PRIVATE void ahci_releaseslot(ahci_instance_t *inst, int index, int slot)
+{
+    local_spinlock_lock(&inst->lock);
+    inst->activeCmdBits[index] &= ~(1u << slot);
+    inst->finishedCmdBits[index] &= ~(1u << slot);
+    local_spinlock_unlock(&inst->lock);
+}
+
 PRIVATE int ahci_readdev(ahci_instance_t *inst, int index, uint64_t loc, void *addr, uint32_t len)
 {
+    if (addr == NULL || len == 0 || (len % 512) != 0)
+        return -1;
+
+    //The command table holds 128 PRDT entries. Each entry is capped at 32KiB
+    //(and never crosses a page boundary), so reject transfers that cannot be
+    //represented rather than silently truncating them.
+    const uint32_t max_len = 128u * 32768u;
+    if (len > max_len)
+        return -1;
+
+    uint32_t sector_count = len / 512;
+    if (sector_count == 0 || sector_count > 0xFFFF)
+        return -1;
 
     uint32_t dma_base = (uint32_t)inst->port_dma.phys_addr;
     uintptr_t dma_vaddr = inst->port_dma.virt_addr;
-
-    uint32_t target_len = len;
-    if (target_len % (32 * 1024))
-        target_len -= target_len % (32 * 1024);
 
     //Clear interrupt flags
     ahci_write32(inst, HBA_PxIS(index), 0xFFFFFFFF);
 
     int slot = ahci_getcmdslot(inst, index);
+    if (slot < 0 || slot >= 32)
+        return -1;
 
     ahci_cmd_t *ahci_cmd = (ahci_cmd_t *)(dma_vaddr + (index * CMD_BUF_SIZE));
     ahci_cmd += slot;
+    memset(ahci_cmd, 0, sizeof(*ahci_cmd));
+
+    ahci_cmdtable_t *cmd_table = (ahci_cmdtable_t *)(dma_vaddr + 32 * (CMD_BUF_SIZE + FIS_SIZE) +
+                                                     (index * 32 + slot) * sizeof(ahci_cmdtable_t));
+    memset(cmd_table, 0, sizeof(*cmd_table));
+
+    //Build PRDT entries by walking the virtual buffer one page at a time and
+    //coalescing physically-contiguous pages into up to 32KiB entries.
+    int prdt_count = 0;
+    uint32_t offset = 0;
+    while (offset < len)
+    {
+        uintptr_t va = (uintptr_t)addr + offset;
+        uint64_t pa = 0;
+        if (vmem_virttophys(NULL, (intptr_t)va, (intptr_t *)&pa) != 0)
+        {
+            ahci_releaseslot(inst, index, slot);
+            return -1;
+        }
+
+        uint32_t page_rem = 4096u - (uint32_t)(va & 0xFFFu);
+        uint32_t chunk = len - offset;
+        if (chunk > page_rem)
+            chunk = page_rem;
+
+        if (prdt_count > 0)
+        {
+            ahci_prdt_t *prev = &cmd_table->prdt[prdt_count - 1];
+            uint64_t prev_base = ((uint64_t)prev->baseAddressUpper << 32) | prev->baseAddress;
+            if (prev_base + prev->byteCount == pa && (prev->byteCount + chunk) <= 32768u)
+            {
+                prev->byteCount += chunk;
+                offset += chunk;
+                continue;
+            }
+        }
+
+        if (prdt_count >= 128)
+        {
+            ahci_releaseslot(inst, index, slot);
+            return -1;
+        }
+
+        cmd_table->prdt[prdt_count].baseAddress = (uint32_t)pa;
+        cmd_table->prdt[prdt_count].baseAddressUpper = (uint32_t)(pa >> 32);
+        cmd_table->prdt[prdt_count].rsv0 = 0;
+        cmd_table->prdt[prdt_count].rsv1 = 0;
+        cmd_table->prdt[prdt_count].byteCount = chunk;
+        cmd_table->prdt[prdt_count].intCompletion = 0;
+        prdt_count++;
+        offset += chunk;
+    }
 
     ahci_cmd->info.cfl = sizeof(register_h2d_fis_t) / sizeof(uint32_t);
     ahci_cmd->info.write = 0;
     ahci_cmd->info.atapi = 0;
-
-    ahci_cmd->PRDTL = (target_len / (32 * 1024));
-
-    ahci_cmdtable_t *cmd_table = (ahci_cmdtable_t *)(dma_vaddr + 32 * (CMD_BUF_SIZE + FIS_SIZE) + index * sizeof(ahci_cmdtable_t));
-
-    uint64_t p_addr = 0;
-    vmem_virttophys(NULL, (intptr_t)addr, (intptr_t *)&p_addr);
-    uint64_t p_curaddr = p_addr;
-
-    int i = 0;
-    for (; i < 127 && target_len > 32 * 1024; i++)
-    {
-        cmd_table->prdt[i].baseAddress = (uint32_t)p_curaddr;
-        cmd_table->prdt[i].baseAddressUpper = (uint32_t)(p_curaddr >> 32);
-        cmd_table->prdt[i].rsv0 = 0;
-        cmd_table->prdt[i].rsv1 = 0;
-        cmd_table->prdt[i].byteCount = 32 * 1024;
-        cmd_table->prdt[i].intCompletion = 0;
-
-        target_len -= 32 * 1024;
-        p_curaddr += 32 * 1024;
-    }
-    cmd_table->prdt[i].baseAddress = (uint32_t)p_curaddr;
-    cmd_table->prdt[i].baseAddressUpper = (uint32_t)(p_curaddr >> 32);
-    cmd_table->prdt[i].rsv0 = 0;
-    cmd_table->prdt[i].rsv1 = 0;
-    cmd_table->prdt[i].byteCount = target_len;
-    cmd_table->prdt[i].intCompletion = 0;
+    ahci_cmd->PRDTL = (uint16_t)prdt_count;
+    ahci_cmd->commandTableBaseAddress = (dma_base + 32 * (CMD_BUF_SIZE + FIS_SIZE) +
+                                         (index * 32 + slot) * sizeof(ahci_cmdtable_t));
+    ahci_cmd->commandTableBaseAddressUpper = 0;
 
     register_h2d_fis_t *fis = (register_h2d_fis_t *)cmd_table->cmd_fis;
     fis->fisType = fis_type_RegisterH2D;
@@ -244,14 +303,13 @@ PRIVATE int ahci_readdev(ahci_instance_t *inst, int index, uint64_t loc, void *a
     fis->lba_hi = (uint8_t)(loc >> 40);
 
     fis->device = 1 << 6; //LBA48 mode
-    fis->count = target_len / 512;
+    fis->count = (uint16_t)sector_count;
 
+    //The slot was reserved (activeCmdBits set) by ahci_getcmdslot before the
+    //command is handed to the HBA, so an interrupt completing it cannot see the
+    //slot as free or miss the command.
     ahci_write32(inst, HBA_PxSACT(index), 1 << slot);
     ahci_write32(inst, HBA_PxCI(index), 1 << slot);
-
-    local_spinlock_lock(&inst->lock);
-    inst->activeCmdBits[index] |= (1 << slot);
-    local_spinlock_unlock(&inst->lock);
 
     //Wait for the command to complete, bounded by a real wall-clock timeout so a
     //stuck device cannot hang the caller forever.
@@ -261,5 +319,7 @@ PRIVATE int ahci_readdev(ahci_instance_t *inst, int index, uint64_t loc, void *a
         ;
     if (ahci_read32(inst, HBA_PxCI(index)) & (1 << slot))
         return -1;
+
+    ahci_releaseslot(inst, index, slot);
     return 0;
 }

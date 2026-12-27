@@ -15,6 +15,9 @@ int main(void) {
     test_checksum();
     test_sha256();
     test_hmac();
+    test_aes();
+    test_png();
+    test_module();
     test_time();
 
     printf("-------------------------\n");

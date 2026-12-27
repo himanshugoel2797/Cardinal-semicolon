@@ -37,6 +37,16 @@ typedef struct PACKED {
 } MADT_EntryLAPIC;
 #define MADT_LAPIC_ENTRY_TYPE 0 //!< The type ID describing a Local APIC entry
 
+//! A Local x2APIC entry in the MADT (ACPI 5.0+, type 9)
+typedef struct PACKED {
+    MADT_EntryHeader h;
+    uint16_t reserved;
+    uint32_t x2apic_id;
+    uint32_t flags;
+    uint32_t processor_id;
+} MADT_EntryX2APIC;
+#define MADT_X2APIC_ENTRY_TYPE 9 //!< The type ID describing a Local x2APIC entry
+
 //! An IO APIC entry in the MADT
 typedef struct PACKED {
     MADT_EntryHeader h;

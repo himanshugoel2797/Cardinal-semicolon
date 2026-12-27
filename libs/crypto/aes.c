@@ -78,18 +78,10 @@ NOTE:   String length must be evenly divisible by 16byte (str_len % 16 == 0)
 /*****************************************************************************/
 // state - array holding the intermediate results during decryption.
 typedef uint8_t state_t[4][4];
-static state_t *state;
 
-// The array that stores the round keys.
-static uint8_t RoundKey[keyExpSize];
-
-// The Key input to the AES Program
-static const uint8_t *Key;
-
-#if defined(CBC) && CBC
-// Initial Vector used only for CBC mode
-static uint8_t *Iv;
-#endif
+// All mutable cipher state (round keys, state, IV) lives on the caller's stack
+// per call; there is no shared global state, so concurrent callers on different
+// CPUs do not race.
 
 // The lookup-tables are marked const so they can be placed in read-only storage
 // instead of RAM
@@ -205,26 +197,26 @@ static uint8_t getSBoxInvert(uint8_t num) {
 
 // This function produces Nb(Nr+1) round keys. The round keys are used in each
 // round to decrypt the states.
-static void KeyExpansion(void) {
+static void KeyExpansion(const uint8_t *key, uint8_t *roundKey) {
     uint32_t i, k;
     uint8_t tempa[4]; // Used for the column/row operations
 
     // The first round key is the key itself.
     for (i = 0; i < Nk; ++i) {
-        RoundKey[(i * 4) + 0] = Key[(i * 4) + 0];
-        RoundKey[(i * 4) + 1] = Key[(i * 4) + 1];
-        RoundKey[(i * 4) + 2] = Key[(i * 4) + 2];
-        RoundKey[(i * 4) + 3] = Key[(i * 4) + 3];
+        roundKey[(i * 4) + 0] = key[(i * 4) + 0];
+        roundKey[(i * 4) + 1] = key[(i * 4) + 1];
+        roundKey[(i * 4) + 2] = key[(i * 4) + 2];
+        roundKey[(i * 4) + 3] = key[(i * 4) + 3];
     }
 
     // All other round keys are found from the previous round keys.
     // i == Nk
     for (; i < Nb * (Nr + 1); ++i) {
         {
-            tempa[0] = RoundKey[(i - 1) * 4 + 0];
-            tempa[1] = RoundKey[(i - 1) * 4 + 1];
-            tempa[2] = RoundKey[(i - 1) * 4 + 2];
-            tempa[3] = RoundKey[(i - 1) * 4 + 3];
+            tempa[0] = roundKey[(i - 1) * 4 + 0];
+            tempa[1] = roundKey[(i - 1) * 4 + 1];
+            tempa[2] = roundKey[(i - 1) * 4 + 2];
+            tempa[3] = roundKey[(i - 1) * 4 + 3];
         }
 
         if (i % Nk == 0) {
@@ -264,27 +256,28 @@ static void KeyExpansion(void) {
             }
         }
 #endif
-        RoundKey[i * 4 + 0] = RoundKey[(i - Nk) * 4 + 0] ^ tempa[0];
-        RoundKey[i * 4 + 1] = RoundKey[(i - Nk) * 4 + 1] ^ tempa[1];
-        RoundKey[i * 4 + 2] = RoundKey[(i - Nk) * 4 + 2] ^ tempa[2];
-        RoundKey[i * 4 + 3] = RoundKey[(i - Nk) * 4 + 3] ^ tempa[3];
+        roundKey[i * 4 + 0] = roundKey[(i - Nk) * 4 + 0] ^ tempa[0];
+        roundKey[i * 4 + 1] = roundKey[(i - Nk) * 4 + 1] ^ tempa[1];
+        roundKey[i * 4 + 2] = roundKey[(i - Nk) * 4 + 2] ^ tempa[2];
+        roundKey[i * 4 + 3] = roundKey[(i - Nk) * 4 + 3] ^ tempa[3];
     }
 }
 
 // This function adds the round key to state.
 // The round key is added to the state by an XOR function.
-static void AddRoundKey(uint8_t round) {
+static void AddRoundKey(state_t *state, uint8_t round,
+                        const uint8_t *roundKey) {
     uint8_t i, j;
     for (i = 0; i < 4; ++i) {
         for (j = 0; j < 4; ++j) {
-            (*state)[i][j] ^= RoundKey[round * Nb * 4 + i * Nb + j];
+            (*state)[i][j] ^= roundKey[round * Nb * 4 + i * Nb + j];
         }
     }
 }
 
 // The SubBytes Function Substitutes the values in the
 // state matrix with values in an S-box.
-static void SubBytes(void) {
+static void SubBytes(state_t *state) {
     uint8_t i, j;
     for (i = 0; i < 4; ++i) {
         for (j = 0; j < 4; ++j) {
@@ -296,7 +289,7 @@ static void SubBytes(void) {
 // The ShiftRows() function shifts the rows in the state to the left.
 // Each row is shifted with different offset.
 // Offset = Row number. So the first row is not shifted.
-static void ShiftRows(void) {
+static void ShiftRows(state_t *state) {
     uint8_t temp;
 
     // Rotate first row 1 columns to left
@@ -328,7 +321,7 @@ static uint8_t xtime(uint8_t x) {
 }
 
 // MixColumns function mixes the columns of the state matrix
-static void MixColumns(void) {
+static void MixColumns(state_t *state) {
     uint8_t i;
     uint8_t Tmp, Tm, t;
     for (i = 0; i < 4; ++i) {
@@ -370,7 +363,7 @@ static uint8_t Multiply(uint8_t x, uint8_t y) {
 // The method used to multiply may be difficult to understand for the
 // inexperienced.
 // Please use the references to gain more information.
-static void InvMixColumns(void) {
+static void InvMixColumns(state_t *state) {
     int i;
     uint8_t a, b, c, d;
     for (i = 0; i < 4; ++i) {
@@ -392,7 +385,7 @@ static void InvMixColumns(void) {
 
 // The SubBytes Function Substitutes the values in the
 // state matrix with values in an S-box.
-static void InvSubBytes(void) {
+static void InvSubBytes(state_t *state) {
     uint8_t i, j;
     for (i = 0; i < 4; ++i) {
         for (j = 0; j < 4; ++j) {
@@ -401,7 +394,7 @@ static void InvSubBytes(void) {
     }
 }
 
-static void InvShiftRows(void) {
+static void InvShiftRows(state_t *state) {
     uint8_t temp;
 
     // Rotate first row 1 columns to right
@@ -429,50 +422,50 @@ static void InvShiftRows(void) {
 }
 
 // Cipher is the main function that encrypts the PlainText.
-static void Cipher(void) {
+static void Cipher(state_t *state, const uint8_t *roundKey) {
     uint8_t round = 0;
 
     // Add the First round key to the state before starting the rounds.
-    AddRoundKey(0);
+    AddRoundKey(state, 0, roundKey);
 
     // There will be Nr rounds.
     // The first Nr-1 rounds are identical.
     // These Nr-1 rounds are executed in the loop below.
     for (round = 1; round < Nr; ++round) {
-        SubBytes();
-        ShiftRows();
-        MixColumns();
-        AddRoundKey(round);
+        SubBytes(state);
+        ShiftRows(state);
+        MixColumns(state);
+        AddRoundKey(state, round, roundKey);
     }
 
     // The last round is given below.
     // The MixColumns function is not here in the last round.
-    SubBytes();
-    ShiftRows();
-    AddRoundKey(Nr);
+    SubBytes(state);
+    ShiftRows(state);
+    AddRoundKey(state, Nr, roundKey);
 }
 
-static void InvCipher(void) {
+static void InvCipher(state_t *state, const uint8_t *roundKey) {
     uint8_t round = 0;
 
     // Add the First round key to the state before starting the rounds.
-    AddRoundKey(Nr);
+    AddRoundKey(state, Nr, roundKey);
 
     // There will be Nr rounds.
     // The first Nr-1 rounds are identical.
     // These Nr-1 rounds are executed in the loop below.
     for (round = (Nr - 1); round > 0; --round) {
-        InvShiftRows();
-        InvSubBytes();
-        AddRoundKey(round);
-        InvMixColumns();
+        InvShiftRows(state);
+        InvSubBytes(state);
+        AddRoundKey(state, round, roundKey);
+        InvMixColumns(state);
     }
 
     // The last round is given below.
     // The MixColumns function is not here in the last round.
-    InvShiftRows();
-    InvSubBytes();
-    AddRoundKey(0);
+    InvShiftRows(state);
+    InvSubBytes(state);
+    AddRoundKey(state, 0, roundKey);
 }
 
 /*****************************************************************************/
@@ -480,112 +473,102 @@ static void InvCipher(void) {
 /*****************************************************************************/
 #if defined(ECB) && (ECB == 1)
 
-void AES_ECB_encrypt(const uint8_t *input, const uint8_t *key, uint8_t *output,
-                     const uint32_t length) {
-    // Copy input to output, and work in-memory on output
-    memcpy(output, input, length);
-    state = (state_t *)output;
+int AES_ECB_encrypt(const uint8_t *input, const uint8_t *key, uint8_t *output,
+                    const uint32_t length) {
+    if (input == NULL || key == NULL || output == NULL)
+        return -1;
+    if ((length % BLOCKLEN) != 0)
+        return -1;
 
-    Key = key;
-    KeyExpansion();
+    uint8_t roundKey[keyExpSize];
+    KeyExpansion(key, roundKey);
 
-    // The next function call encrypts the PlainText with the Key using AES
-    // algorithm.
-    Cipher();
+    for (uint32_t off = 0; off < length; off += BLOCKLEN) {
+        state_t state;
+        memcpy(state, input + off, BLOCKLEN);
+        Cipher(&state, roundKey);
+        memcpy(output + off, state, BLOCKLEN);
+    }
+    return 0;
 }
 
-void AES_ECB_decrypt(const uint8_t *input, const uint8_t *key, uint8_t *output,
-                     const uint32_t length) {
-    // Copy input to output, and work in-memory on output
-    memcpy(output, input, length);
-    state = (state_t *)output;
+int AES_ECB_decrypt(const uint8_t *input, const uint8_t *key, uint8_t *output,
+                    const uint32_t length) {
+    if (input == NULL || key == NULL || output == NULL)
+        return -1;
+    if ((length % BLOCKLEN) != 0)
+        return -1;
 
-    // The KeyExpansion routine must be called before encryption.
-    Key = key;
-    KeyExpansion();
+    uint8_t roundKey[keyExpSize];
+    KeyExpansion(key, roundKey);
 
-    InvCipher();
+    for (uint32_t off = 0; off < length; off += BLOCKLEN) {
+        state_t state;
+        memcpy(state, input + off, BLOCKLEN);
+        InvCipher(&state, roundKey);
+        memcpy(output + off, state, BLOCKLEN);
+    }
+    return 0;
 }
 
 #endif // #if defined(ECB) && (ECB == 1)
 
 #if defined(CBC) && (CBC == 1)
 
-static void XorWithIv(uint8_t *buf) {
-    uint8_t i;
-    for (i = 0; i < BLOCKLEN; ++i) // WAS for(i = 0; i < KEYLEN; ++i) but the
-        // block in AES is always 128bit so 16 bytes!
-    {
-        buf[i] ^= Iv[i];
+int AES_CBC_encrypt_buffer(uint8_t *output, const uint8_t *input, uint32_t length,
+                           const uint8_t *key, const uint8_t *iv) {
+    if (output == NULL || input == NULL || key == NULL || iv == NULL)
+        return -1;
+    if ((length % BLOCKLEN) != 0)
+        return -1;
+
+    uint8_t roundKey[keyExpSize];
+    KeyExpansion(key, roundKey);
+
+    uint8_t ivbuf[BLOCKLEN];
+    memcpy(ivbuf, iv, BLOCKLEN);
+
+    for (uint32_t off = 0; off < length; off += BLOCKLEN) {
+        uint8_t block[BLOCKLEN];
+        for (int j = 0; j < BLOCKLEN; ++j)
+            block[j] = (uint8_t)(input[off + j] ^ ivbuf[j]);
+
+        state_t state;
+        memcpy(state, block, BLOCKLEN);
+        Cipher(&state, roundKey);
+        memcpy(output + off, state, BLOCKLEN);
+        memcpy(ivbuf, output + off, BLOCKLEN);
     }
+    return 0;
 }
 
-void AES_CBC_encrypt_buffer(uint8_t *output, uint8_t *input, uint32_t length,
-                            const uint8_t *key, const uint8_t *iv) {
-    uintptr_t i;
-    uint8_t extra =
-        length % BLOCKLEN; /* Remaining bytes in the last non-full block */
+int AES_CBC_decrypt_buffer(uint8_t *output, const uint8_t *input, uint32_t length,
+                           const uint8_t *key, const uint8_t *iv) {
+    if (output == NULL || input == NULL || key == NULL || iv == NULL)
+        return -1;
+    if ((length % BLOCKLEN) != 0)
+        return -1;
 
-    // Skip the key expansion if key is passed as 0
-    if (0 != key) {
-        Key = key;
-        KeyExpansion();
+    uint8_t roundKey[keyExpSize];
+    KeyExpansion(key, roundKey);
+
+    uint8_t prev[BLOCKLEN];
+    memcpy(prev, iv, BLOCKLEN);
+
+    for (uint32_t off = 0; off < length; off += BLOCKLEN) {
+        uint8_t cipher[BLOCKLEN];
+        memcpy(cipher, input + off, BLOCKLEN);
+
+        state_t state;
+        memcpy(state, cipher, BLOCKLEN);
+        InvCipher(&state, roundKey);
+
+        const uint8_t *plain = (const uint8_t *)state;
+        for (int j = 0; j < BLOCKLEN; ++j)
+            output[off + j] = (uint8_t)(plain[j] ^ prev[j]);
+        memcpy(prev, cipher, BLOCKLEN);
     }
-
-    if (iv != 0) {
-        Iv = (uint8_t *)iv;
-    }
-
-    for (i = 0; i < length; i += BLOCKLEN) {
-        XorWithIv(input);
-        memcpy(output, input, BLOCKLEN);
-        state = (state_t *)output;
-        Cipher();
-        Iv = output;
-        input += BLOCKLEN;
-        output += BLOCKLEN;
-        // printf("Step %d - %d", i/16, i);
-    }
-
-    if (extra) {
-        memcpy(output, input, extra);
-        state = (state_t *)output;
-        Cipher();
-    }
-}
-
-void AES_CBC_decrypt_buffer(uint8_t *output, uint8_t *input, uint32_t length,
-                            const uint8_t *key, const uint8_t *iv) {
-    uintptr_t i;
-    uint8_t extra =
-        length % BLOCKLEN; /* Remaining bytes in the last non-full block */
-
-    // Skip the key expansion if key is passed as 0
-    if (0 != key) {
-        Key = key;
-        KeyExpansion();
-    }
-
-    // If iv is passed as 0, we continue to encrypt without re-setting the Iv
-    if (iv != 0) {
-        Iv = (uint8_t *)iv;
-    }
-
-    for (i = 0; i < length; i += BLOCKLEN) {
-        memcpy(output, input, BLOCKLEN);
-        state = (state_t *)output;
-        InvCipher();
-        XorWithIv(output);
-        Iv = input;
-        input += BLOCKLEN;
-        output += BLOCKLEN;
-    }
-
-    if (extra) {
-        memcpy(output, input, extra);
-        state = (state_t *)output;
-        InvCipher();
-    }
+    return 0;
 }
 
 #endif // #if defined(CBC) && (CBC == 1)

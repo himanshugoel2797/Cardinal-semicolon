@@ -54,7 +54,7 @@ typedef struct
     uint32_t established_modes;  // EDID established-timings bitmap (bytes 35-37)
     uint8_t standard_timing_count;
     edid_standard_timings_t standard_timings[8];
-    char display_name[13];
+    char display_name[14];
     uint8_t detailed_mode_count;
     edid_detailed_mode_t detailed_modes[4];
 

@@ -103,6 +103,7 @@ static void test_getdefaultstate_smoke(test_ctx_t *ctx) {
 // pinned task per core sequentially enough that the latch is visible -- but we
 // still gate the latch on a "captured" flag so only the first core writes.
 static volatile int g_fp_ref_captured = 0;
+static volatile int g_fp_ref_ready = 0;
 static volatile int g_fp_ref_size = 0;
 static volatile int g_fp_ref_align = 0;
 
@@ -121,12 +122,17 @@ static void test_mp_init_consistency(test_ctx_t *ctx) {
     TEST_CHECK_MSG(ctx, align == 16 || align == 64,
                    "per-core FP state alignment is 16 (FXSAVE) or 64 (XSAVE)");
 
-    if (!g_fp_ref_captured) {
-        // First core: latch the reference values.
+    // Atomically elect the first core to capture the reference values; other
+    // cores wait until the capture is published (release/acquire) so they
+    // cannot observe the flag before the values are written.
+    if (__sync_bool_compare_and_swap(&g_fp_ref_captured, 0, 1)) {
         g_fp_ref_size = size;
         g_fp_ref_align = align;
-        g_fp_ref_captured = 1;
+        __sync_synchronize();
+        __atomic_store_n(&g_fp_ref_ready, 1, __ATOMIC_RELEASE);
     } else {
+        while (__atomic_load_n(&g_fp_ref_ready, __ATOMIC_ACQUIRE) == 0)
+            __asm__ volatile("pause");
         // Later cores: must agree with the first core's values.
         TEST_CHECK_EQ_U(ctx, (uint64_t)size, (uint64_t)g_fp_ref_size);
         TEST_CHECK_EQ_U(ctx, (uint64_t)align, (uint64_t)g_fp_ref_align);

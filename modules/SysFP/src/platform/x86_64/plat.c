@@ -17,10 +17,22 @@ static uint64_t xsave_bits = 0;
 static uint64_t xsave_sz = 0;
 int fp_platform_init() {
 
-    //check for xsave support
-    registry_readkey_bool("HW/PROC", "XSAVE", &xsave);
-    registry_readkey_uint("HW/PROC", "XSAVE_BITS", &xsave_bits);
-    registry_readkey_uint("HW/PROC", "XSAVE_SZ", &xsave_sz);
+    // Check for xsave support, validating every registry read: a partial
+    // registry (or a CPUID report with missing/zero bits/size) must fall back
+    // to FXSAVE rather than issuing xsetbv with mask 0 or reporting a state
+    // size smaller than the 512-byte FXSAVE legacy area.
+    bool xsave_reg = false;
+    uint64_t bits = 0, sz = 0;
+    if (registry_readkey_bool("HW/PROC", "XSAVE", &xsave_reg) != CS_OK)
+        xsave_reg = false;
+    if (registry_readkey_uint("HW/PROC", "XSAVE_BITS", &bits) != CS_OK)
+        bits = 0;
+    if (registry_readkey_uint("HW/PROC", "XSAVE_SZ", &sz) != CS_OK)
+        sz = 0;
+    bool use_xsave = xsave_reg && (bits & 1ull) != 0 && sz >= 512;
+    xsave = use_xsave;
+    xsave_bits = use_xsave ? bits : 0;
+    xsave_sz = use_xsave ? sz : 0;
 
     //Enable FPU
     uint64_t cr0 = 0;

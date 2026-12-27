@@ -6,6 +6,7 @@
 #define CARDINAL_KVS_LIB_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <types.h>
 
@@ -34,6 +35,8 @@ typedef enum {
 typedef struct kvs {
     char key[key_len];
     bool owner_locked;
+    int lock_owner;   // APIC id of the core holding owner_locked (-1 if unlocked)
+    uint32_t refs;    // node lifetime refs (1 = tree owner; retained by dir handles)
     uint32_t key_hash;
     int val_type;
     union {
@@ -64,7 +67,7 @@ int kvs_find(kvs_t *r, const char *key, kvs_t **res);
 
 int kvs_next(kvs_t **r);
 
-int kvs_get_key(kvs_t *r, char *key);
+int kvs_get_key(kvs_t *r, char *key, size_t cap);
 int kvs_get_ptr(kvs_t *r, uintptr_t *key);
 int kvs_get_uint(kvs_t *r, uint64_t *key);
 int kvs_get_bool(kvs_t *r, bool *key);
@@ -83,6 +86,14 @@ int kvs_get_type(kvs_t *idx, kvs_val_type *val_type);
 
 int kvs_remove(kvs_t *r, kvs_t *idx);
 int kvs_delete(kvs_t *r);
+
+// Retain/release a node for a caller-held directory/key handle.  A node is
+// created with one reference owned by its parent directory/list; kvs_remove and
+// kvs_delete drop that owner reference but defer freeing until every retained
+// handle is released, so raw dir_t handles cannot be freed under a concurrent
+// reader.
+void kvs_retain(kvs_t *r);
+void kvs_release(kvs_t *r);
 
 // Walk a '/'-separated path starting from `root`, acquiring and releasing
 // `*lock` (a local_spinlock int) around the traversal.  Each path component

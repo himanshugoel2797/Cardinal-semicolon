@@ -110,7 +110,9 @@ uint8_t PS2Keyboard_Initialize()
     WAIT_DATA_AVL;
     inb(DATA_PORT);
 
-    while (IS_DATA_AVL)
+    timer_timeout_t flush_to;
+    timer_timeout_start(&flush_to, MS(100));
+    while (IS_DATA_AVL && !timer_timeout_expired(&flush_to))
     {
         char c = inb(DATA_PORT);
     }

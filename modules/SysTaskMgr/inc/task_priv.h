@@ -51,6 +51,7 @@ typedef struct map_entry
     size_t sz;
     task_map_perms_t owner_perms;
     task_map_perms_t child_perms;
+    task_map_perms_t effective_perms; // currently applied permissions (monotonically narrowed by task_updatemap)
     task_map_flags_t flags;
     bool is_owner;
     int child_count;
@@ -88,6 +89,7 @@ typedef struct process_desc
     char name[TASK_NAME_LEN];
     vmem_t *mem;
     cs_id id;
+    cs_id owner_id; // task that created this one (0 for boot/kernel-created tasks)
     int lock;
 
     task_state_t state;

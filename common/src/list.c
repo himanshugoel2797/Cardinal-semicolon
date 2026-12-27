@@ -171,7 +171,8 @@ list_rot_prev(list_t *a)
 
     void *val = NULL;
     if (a->entry_count != 0)
-        val = list_at(a, (a->last_accessed_index - 1) % a->entry_count);
+        val = list_at(a, (a->last_accessed_index + a->entry_count - 1) %
+                             a->entry_count);
     return val;
 }
 

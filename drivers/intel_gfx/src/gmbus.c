@@ -61,7 +61,7 @@ void igfx_gmbus_stoptransaction(igfx_dev_state_t *driver)
     igfx_write32(driver, driver->display_mmio_base + IGFX_GMBUS1, (1 << 30) | (1 << 27));
 }
 
-void igfx_gmbus_read(igfx_dev_state_t *driver, uint32_t disp_idx, uint8_t offset,
+bool igfx_gmbus_read(igfx_dev_state_t *driver, uint32_t disp_idx, uint8_t offset,
                      uint16_t sz, uint8_t *buf)
 {
     uint32_t gmbus0_val = 0;
@@ -87,7 +87,7 @@ void igfx_gmbus_read(igfx_dev_state_t *driver, uint32_t disp_idx, uint8_t offset
         {
             // Timeout or bus error: abort the transaction instead of hanging.
             igfx_gmbus_stoptransaction(driver);
-            return;
+            return false;
         }
 
         uint32_t bytes = igfx_read32(driver, driver->display_mmio_base + IGFX_GMBUS3);
@@ -104,4 +104,5 @@ void igfx_gmbus_read(igfx_dev_state_t *driver, uint32_t disp_idx, uint8_t offset
     igfx_gmbus_stoptransaction(driver);
 
     print_hexdump(buf, sz);
+    return true;
 }

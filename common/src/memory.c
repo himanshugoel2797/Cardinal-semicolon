@@ -43,6 +43,9 @@ void *WEAK memcpy(void *restrict dest, const void *restrict src, size_t n) {
 
 int WEAK memcmp(const void *__s1, const void *__s2, size_t __n) {
 
+    if (__n == 0)
+        return 0;
+
     const uint8_t *s1 = (const uint8_t *)__s1;
     const uint8_t *s2 = (const uint8_t *)__s2;
 
@@ -165,19 +168,16 @@ const char *WEAK strrchr(const char *__s, int __c) {
         return NULL;
 
     char c = (char)__c;
-    const char *prev_s = NULL;
+    const char *last = NULL;
 
-    while (true) {
-        __s++;
-
-        if (*__s == 0)
-            return prev_s;
-
+    for (;; __s++) {
         if (*__s == c)
-            prev_s = __s;
+            last = __s;
+        if (*__s == 0)
+            break;
     }
 
-    return NULL;
+    return last;
 }
 
 const char *WEAK strstr(const char *haystack, const char *needle) {

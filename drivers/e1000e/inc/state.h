@@ -65,6 +65,8 @@ typedef struct
     uint8_t *tx_buf;
 
     uint32_t tx_free_idx;
+    uint32_t rx_drops;
+    uint32_t tx_drops;
     int has_msi;
     int lock;
     void *net_handle;

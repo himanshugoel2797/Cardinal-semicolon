@@ -7,6 +7,7 @@
 #define CARDINAL_SYSTIMER_PRIV_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "SysTimer/timer.h"
 
@@ -18,6 +19,9 @@ struct timer_handlers {
     uint64_t (*set_mode)(timer_handlers_t *, timer_features_t);
     void (*set_enable)(timer_handlers_t *, bool);
     void (*set_handler)(timer_handlers_t *, void (*)(int));
+    void (*get_handler)(timer_handlers_t *, void (**)(int));
+    bool (*get_enable)(timer_handlers_t *);
+    timer_features_t (*get_mode)(timer_handlers_t *);
     uint64_t rate;
     uint64_t state;
 };

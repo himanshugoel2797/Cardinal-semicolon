@@ -14,7 +14,7 @@ char *WEAK itoa(int val, char *dst, int base) {
     int len = 0, start = 0;
     uint32_t tmp = (uint32_t)val;
 
-    if (base == 0)
+    if (base < 2 || base > 36)
         return NULL;
 
     if (dst == NULL)
@@ -27,7 +27,7 @@ char *WEAK itoa(int val, char *dst, int base) {
     }
 
     if (val < 0 && base == 10)
-        tmp = (uint32_t)-val;
+        tmp = 0u - (uint32_t)val;
 
     while (tmp != 0) {
         char v = tmp % base;
@@ -68,7 +68,7 @@ char* WEAK ltoa(long long val, char *dst, int base) {
     int len = 0, start = 0;
     uint64_t tmp = (uint64_t)val;
 
-    if (base == 0)
+    if (base < 2 || base > 36)
         return NULL;
 
     if (dst == NULL)
@@ -81,7 +81,7 @@ char* WEAK ltoa(long long val, char *dst, int base) {
     }
 
     if (val < 0 && base == 10)
-        tmp = (uint64_t)-val;
+        tmp = 0ull - (uint64_t)val;
 
     while (tmp != 0) {
         char v = tmp % base;

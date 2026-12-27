@@ -56,6 +56,12 @@
 // Recommended TIPG for copper: IPGT=10, IPGR1=8, IPGR2=6 -> 0x0060200A.
 #define E1000E_TIPG_VALUE 0x0060200Au
 
+// --- EERD (EEPROM read) ------------------------------------------------------
+#define E1000E_EERD_START (1u << 0)
+#define E1000E_EERD_DONE (1u << 4)
+#define E1000E_EERD_ADDR_SHIFT 8u
+#define E1000E_EERD_DATA_SHIFT 16u
+
 // --- RAH0 --------------------------------------------------------------------
 #define E1000E_RAH_AV (1u << 31) // address valid
 

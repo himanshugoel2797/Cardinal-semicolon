@@ -148,13 +148,18 @@ PRIVATE void hpet_timer_sendeoi(timer_handlers_t *handler) {
 }
 
 PRIVATE void hpet_timer_handler(int irq) {
+    if(timers == NULL || timers[0].hpet == NULL)
+        return;
     HPET_Main *hpet = timers[0].hpet;
+    uint64_t status = hpet->InterruptStatus;
     for(int i = 0; i <= hpet->Capabilities.TimerCount; i++) {
-        if(timers[i].enabled) {
-            if(timers[i].cur_handler != NULL)
-                timers[i].cur_handler(irq);
-            hpet->InterruptStatus = (1u << i);
-        }
+        uint64_t bit = 1ULL << i;
+        if((status & bit) == 0)
+            continue;
+        if(timers[i].enabled && timers[i].cur_handler != NULL)
+            timers[i].cur_handler(irq);
+        // Clear only the timer(s) that actually fired (write-1-to-clear).
+        hpet->InterruptStatus = bit;
     }
 }
 
@@ -165,6 +170,10 @@ PRIVATE int hpet_getcount() {
         return -1;
 
     base_addr = (HPET_Main*)vmem_phystovirt(hpet_phys_base_addr, sizeof(HPET_Main), vmem_flags_uncached | vmem_flags_kernel);
+    if(base_addr == NULL)
+        return -1;
+    if(base_addr->Capabilities.ClockPeriod == 0)
+        return -1;
 
     return base_addr->Capabilities.TimerCount + 2;
 }
@@ -177,6 +186,10 @@ PRIVATE int hpet_init() {
         return -1;
 
     base_addr = (HPET_Main*)vmem_phystovirt(hpet_phys_base_addr, sizeof(HPET_Main), vmem_flags_uncached | vmem_flags_kernel);
+    if(base_addr == NULL)
+        return -1;
+    if(base_addr->Capabilities.ClockPeriod == 0)
+        return -1;
 
     //Initialize the main counter
     base_addr->Configuration.GlobalEnable = 0;  //Disable the counter during setup
@@ -187,6 +200,19 @@ PRIVATE int hpet_init() {
     if(base_addr->Capabilities.Is64Bit)
         common_features |= timer_features_64bit;
 
+    uint64_t rate = 1000000000000000 / (uint64_t)base_addr->Capabilities.ClockPeriod;
+
+    //Allocate interrupt handler and timer state before registering any timer, so
+    //a failure here cannot leave a half-registered frozen HPET main counter.
+    int intrpt_num = 240;   //low priority interrupt
+    if(interrupt_allocate(1, interrupt_flags_none, &intrpt_num) != CS_OK)
+        return -1;
+    uint32_t timer_entries = base_addr->Capabilities.TimerCount + 1;
+    timers = (HPET_TimerState*)malloc(sizeof(HPET_TimerState) * timer_entries);
+    if(timers == NULL)
+        return -1;
+    memset(timers, 0, sizeof(HPET_TimerState) * timer_entries);
+
     //Register main counter
     {
         timer_handlers_t main_counter = { .name = "hpet_main" };
@@ -194,7 +220,7 @@ PRIVATE int hpet_init() {
 
         main_features |= timer_features_counter | timer_features_write;
 
-        main_counter.rate = 1000000000000000 / (uint64_t)base_addr->Capabilities.ClockPeriod;
+        main_counter.rate = rate;
         main_counter.state = (uint64_t)base_addr;
         main_counter.read = hpet_main_read;
         main_counter.write = hpet_main_write;
@@ -202,13 +228,10 @@ PRIVATE int hpet_init() {
         main_counter.set_enable = NULL;
         main_counter.set_handler = NULL;
 
-        timer_register(main_features, &main_counter);
+        if(timer_register(main_features, &main_counter) < 0)
+            return -1;
     }
 
-    //Allocate interrupt handler
-    int intrpt_num = 240;   //low priority interrupt
-    interrupt_allocate(1, interrupt_flags_none, &intrpt_num);
-    timers = (HPET_TimerState*)malloc(sizeof(HPET_TimerState) * base_addr->Capabilities.TimerCount + 1);
     interrupt_register_handler(intrpt_num, hpet_timer_handler);
 
     //Enable MSI/FSB interrupt mode for timers, but keep interrupts disabled
@@ -216,7 +239,7 @@ PRIVATE int hpet_init() {
 
         //Register remaining counters
         {
-            timer_handlers_t sub_counter;
+            timer_handlers_t sub_counter = {0};
             timer_features_t sub_features = common_features;
             sub_features |= timer_features_write | timer_features_oneshot;
 
@@ -237,16 +260,18 @@ PRIVATE int hpet_init() {
                 //Try to configure all timers to use the same ioapic line
                 //If not possible, map the next available line to the same vector
                 int line = 0;
-                int sup_lines = base_addr->timers[i].Configuration.RoutingCapability;
-                while((sup_lines & 1) == 0) {
-                    sup_lines = sup_lines >> 1;
-                    line++;
+                uint32_t sup_lines = base_addr->timers[i].Configuration.RoutingCapability;
+                if(sup_lines != 0) {
+                    while((sup_lines & 1) == 0) {
+                        sup_lines = sup_lines >> 1;
+                        line++;
+                    }
+
+                    base_addr->timers[i].Configuration.InterruptRoute = line;
+
+                    interrupt_mapinterrupt(line, intrpt_num, false, false);
+                    interrupt_setmask(line, false);
                 }
-
-                base_addr->timers[i].Configuration.InterruptRoute = line;
-
-                interrupt_mapinterrupt(line, intrpt_num, false, false);
-                interrupt_setmask(line, false);
             }
 
 
@@ -257,7 +282,7 @@ PRIVATE int hpet_init() {
             sub_counter.name[8] = (i + '0');
             sub_counter.name[9] = 0;
 
-            sub_counter.rate = 1000000000000000 / (uint64_t)base_addr->Capabilities.ClockPeriod;
+            sub_counter.rate = rate;
             sub_counter.state = i;
             sub_counter.read = hpet_timer_read;
             sub_counter.write = hpet_timer_write;
@@ -265,7 +290,8 @@ PRIVATE int hpet_init() {
             sub_counter.set_enable = hpet_timer_setenable;
             sub_counter.set_handler = hpet_timer_sethandler;
 
-            timer_register(sub_features, &sub_counter);
+            if(timer_register(sub_features, &sub_counter) < 0)
+                return -1;
 
             //Ensure that all timers are disabled
             hpet_timer_write(&sub_counter, 0);

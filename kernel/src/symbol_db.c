@@ -1,5 +1,6 @@
 #include "symbol_db.h"
 #include <hash.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <types.h>
@@ -16,6 +17,64 @@ static uint64_t *symbol_e_offsets = NULL;
 static uint64_t *symbol_hdr_offsets = NULL;
 static uint64_t *symbol_strhdr_offsets = NULL;
 static uint32_t symbol_cnt = 0;
+
+static bool symboldb_name_length(const Elf64_Shdr *strhdr,
+                                 const Elf64_Sym *sym, size_t *out_len)
+{
+    if (strhdr == NULL || sym == NULL || out_len == NULL ||
+        strhdr->sh_addr == 0)
+        return false;
+    if (sym->st_name >= strhdr->sh_size)
+        return false;
+
+    const char *name = (const char *)strhdr->sh_addr + sym->st_name;
+    size_t max_len = (size_t)(strhdr->sh_size - sym->st_name);
+    for (size_t i = 0; i < max_len; i++)
+    {
+        if (name[i] == '\0')
+        {
+            *out_len = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool symboldb_name_valid(const Elf64_Shdr *strhdr, const Elf64_Sym *sym)
+{
+    size_t len = 0;
+    return symboldb_name_length(strhdr, sym, &len);
+}
+
+static bool symboldb_names_equal(const Elf64_Shdr *strhdr_a,
+                                 const Elf64_Sym *sym_a,
+                                 const Elf64_Shdr *strhdr_b,
+                                 const Elf64_Sym *sym_b)
+{
+    size_t len_a = 0;
+    size_t len_b = 0;
+    if (!symboldb_name_length(strhdr_a, sym_a, &len_a) ||
+        !symboldb_name_length(strhdr_b, sym_b, &len_b))
+        return false;
+    if (len_a != len_b)
+        return false;
+
+    const char *a = (const char *)strhdr_a->sh_addr + sym_a->st_name;
+    const char *b = (const char *)strhdr_b->sh_addr + sym_b->st_name;
+    return strncmp(a, b, len_a) == 0;
+}
+
+static bool symboldb_name_matches_cstr(const Elf64_Shdr *strhdr,
+                                       const Elf64_Sym *sym, const char *str)
+{
+    size_t name_len = 0;
+    if (str == NULL || !symboldb_name_length(strhdr, sym, &name_len))
+        return false;
+
+    const char *name = (const char *)strhdr->sh_addr + sym->st_name;
+    size_t str_len = strlen(str);
+    return name_len == str_len && strncmp(name, str, name_len) == 0;
+}
 
 void symboldb_init()
 {
@@ -95,6 +154,9 @@ static NO_UBSAN uint32_t murmur3_32(const char *key, size_t len, uint32_t seed)
 static int symboldb_addentry(uint32_t idx, Elf64_Shdr *strhdr, Elf64_Shdr *hdr,
                              Elf64_Sym *sym)
 {
+    if (!symboldb_name_valid(strhdr, sym))
+        return -1;
+
     if (symbol_e_offsets[idx] == 0)
     {
         // insert the entry
@@ -113,14 +175,10 @@ static int symboldb_addentry(uint32_t idx, Elf64_Shdr *strhdr, Elf64_Shdr *hdr,
     else
     {
         // Check if the entry is the same name and weak
-        Elf64_Shdr *n_hdr = TO_HDR(idx);
         Elf64_Shdr *n_strtab = TO_STRTAB(idx);
         Elf64_Sym *n_sym = TO_SYM(idx);
 
-        char *orig_sym_str = (char *)strhdr->sh_addr + sym->st_name;
-        char *ent_sym_str = (char *)n_strtab->sh_addr + n_sym->st_name;
-
-        if (strcmp(orig_sym_str, ent_sym_str) != 0)
+        if (!symboldb_names_equal(strhdr, sym, n_strtab, n_sym))
             return -1;
 
         // check if symbol is weak and replace if so
@@ -128,6 +186,7 @@ static int symboldb_addentry(uint32_t idx, Elf64_Shdr *strhdr, Elf64_Shdr *hdr,
         if (ELF64_ST_BIND(n_sym->st_info) == STB_WEAK)
         {
 #ifdef DEBUG_SYMBOLDB_VERBOSE_HIGH
+            char *orig_sym_str = (char *)strhdr->sh_addr + sym->st_name;
             DEBUG_PRINT("Override WEAK symbol: ");
             DEBUG_PRINT(orig_sym_str);
             DEBUG_PRINT("\r\n");
@@ -148,19 +207,16 @@ static int symboldb_entrymatch(uint32_t idx, Elf64_Shdr *strhdr,
                                Elf64_Shdr *hdr, Elf64_Sym *sym,
                                Elf64_Shdr **r_hdr, Elf64_Sym **r_sym)
 {
-
     if (symbol_e_offsets[idx] == 0)
         return -1;
 
-    hdr = NULL;
+    (void)hdr;
 
     Elf64_Shdr *n_shdr = TO_HDR(idx);
     Elf64_Shdr *n_strtab = TO_STRTAB(idx);
     Elf64_Sym *n_sym = TO_SYM(idx);
-    char *n_str = (char *)strhdr->sh_addr + sym->st_name;
-    char *sym_str = (char *)n_strtab->sh_addr + n_sym->st_name;
 
-    if (strcmp(sym_str, n_str) == 0)
+    if (symboldb_names_equal(strhdr, sym, n_strtab, n_sym))
     {
         *r_hdr = n_shdr;
         *r_sym = n_sym;
@@ -172,20 +228,24 @@ static int symboldb_entrymatch(uint32_t idx, Elf64_Shdr *strhdr,
 
 int symboldb_add(Elf64_Shdr *strhdr, Elf64_Shdr *hdr, Elf64_Sym *symbol)
 {
-
     // Compute the hash and add it to the table
     // If hash collides, check if the names match and weak symbol, replace it
     // If names dont match, hash the hash and try again
     // If failure, report failure and error out
 
-    if (symbol_cnt == MAX_SYMBOL_CNT)
+    if (!symboldb_name_valid(strhdr, symbol))
+        return -1;
+
+    if (symbol_cnt >= MAX_SYMBOL_CNT)
         PANIC("[Kernel] CRITICAL ERROR: Out of symbol cache space!");
 
     // Get the symbol name
-    char *sym_str = (char *)strhdr->sh_addr + symbol->st_name;
-    
+    const char *sym_str = (const char *)strhdr->sh_addr + symbol->st_name;
+    size_t sym_len = 0;
+    symboldb_name_length(strhdr, symbol, &sym_len);
+
     // hash and modulus table len
-    uint32_t s_hash = fnv1a_hash(sym_str, strlen(sym_str));
+    uint32_t s_hash = fnv1a_hash(sym_str, sym_len);
     uint32_t idx = s_hash % MAX_SYMBOL_CNT;
 
     if (symboldb_addentry(idx, strhdr, hdr, symbol) == 0)
@@ -194,8 +254,8 @@ int symboldb_add(Elf64_Shdr *strhdr, Elf64_Shdr *hdr, Elf64_Sym *symbol)
         return 0;
     }
 
-    s_hash = murmur3_32(sym_str, strlen(sym_str),
-                        sym_str[0] + strlen(sym_str));
+    s_hash = murmur3_32(sym_str, sym_len,
+                        (uint32_t)(unsigned char)sym_str[0] + (uint32_t)sym_len);
 
     idx = s_hash % MAX_SYMBOL_CNT;
 
@@ -220,7 +280,8 @@ int symboldb_findfunc(const char *str, Elf64_Shdr **r_hdr, Elf64_Sym **r_sym)
     if (r_sym == NULL)
         return -1;
 
-    uint32_t str_hash = fnv1a_hash(str, strlen(str));
+    size_t str_len = strlen(str);
+    uint32_t str_hash = fnv1a_hash(str, str_len);
     uint32_t idx = str_hash % MAX_SYMBOL_CNT;
 
     if (symbol_e_offsets[idx] != 0)
@@ -228,9 +289,8 @@ int symboldb_findfunc(const char *str, Elf64_Shdr **r_hdr, Elf64_Sym **r_sym)
         Elf64_Shdr *n_shdr = TO_HDR(idx);
         Elf64_Shdr *n_strtab = TO_STRTAB(idx);
         Elf64_Sym *n_sym = TO_SYM(idx);
-        char *sym_str = (char *)n_strtab->sh_addr + n_sym->st_name;
 
-        if (strcmp(str, sym_str) == 0)
+        if (symboldb_name_matches_cstr(n_strtab, n_sym, str))
         {
             *r_hdr = n_shdr;
             *r_sym = n_sym;
@@ -238,7 +298,8 @@ int symboldb_findfunc(const char *str, Elf64_Shdr **r_hdr, Elf64_Sym **r_sym)
         }
     }
 
-    str_hash = murmur3_32(str, strlen(str), str[0] + strlen(str));
+    str_hash = murmur3_32(str, str_len,
+                          (uint32_t)(unsigned char)str[0] + (uint32_t)str_len);
     idx = str_hash % MAX_SYMBOL_CNT;
 
     if (symbol_e_offsets[idx] != 0)
@@ -246,9 +307,8 @@ int symboldb_findfunc(const char *str, Elf64_Shdr **r_hdr, Elf64_Sym **r_sym)
         Elf64_Shdr *n_shdr = TO_HDR(idx);
         Elf64_Shdr *n_strtab = TO_STRTAB(idx);
         Elf64_Sym *n_sym = TO_SYM(idx);
-        char *sym_str = (char *)n_strtab->sh_addr + n_sym->st_name;
 
-        if (strcmp(str, sym_str) == 0)
+        if (symboldb_name_matches_cstr(n_strtab, n_sym, str))
         {
             *r_hdr = n_shdr;
             *r_sym = n_sym;
@@ -265,28 +325,34 @@ int symboldb_findmatch(Elf64_Shdr *strhdr, Elf64_Shdr *hdr, Elf64_Sym *sym,
     // compute the hash, check the entry
     // if the name matches, return the result
 
+    if (strhdr == NULL || sym == NULL || r_hdr == NULL || r_sym == NULL)
+        return -1;
+
     if (symbol_cnt == 0)
         return -1;
 
+    if (!symboldb_name_valid(strhdr, sym))
+        return -1;
+
     // Get the symbol name
-    char *sym_str = (char *)strhdr->sh_addr + sym->st_name;
+    const char *sym_str = (const char *)strhdr->sh_addr + sym->st_name;
+    size_t sym_len = 0;
+    symboldb_name_length(strhdr, sym, &sym_len);
 
     // hash and modulus table len
-    uint32_t s_hash = fnv1a_hash(sym_str, strlen(sym_str));
+    uint32_t s_hash = fnv1a_hash(sym_str, sym_len);
     uint32_t idx = s_hash % MAX_SYMBOL_CNT;
 
     if (symboldb_entrymatch(idx, strhdr, hdr, sym, r_hdr, r_sym) == 0)
         return 0;
 
-    s_hash = murmur3_32(sym_str, strlen(sym_str),
-                        sym_str[0] + strlen(sym_str));
+    s_hash = murmur3_32(sym_str, sym_len,
+                        (uint32_t)(unsigned char)sym_str[0] + (uint32_t)sym_len);
     idx = s_hash % MAX_SYMBOL_CNT;
 
     if (symboldb_entrymatch(idx, strhdr, hdr, sym, r_hdr, r_sym) == 0)
         return 0;
 
-    DEBUG_PRINT(sym_str);
-    PANIC("[Kernel] CRITICAL ERROR: Could not find symbol.");
     return -1;
 }
 

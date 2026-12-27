@@ -25,6 +25,8 @@ struct tm {
 
 struct tm *gmtime(const time_t *);
 
+struct tm *gmtime_r(const time_t *, struct tm *);
+
 size_t strftime(char *restrict __s, size_t __maxsize,
                 const char *restrict __format, const struct tm *restrict __tp);
 

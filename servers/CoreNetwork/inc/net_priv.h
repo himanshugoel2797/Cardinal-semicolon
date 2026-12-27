@@ -8,7 +8,12 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <cardinal/local_spinlock.h>
 #include "CoreNetwork/driver.h"
+
+// Maximum Ethernet payload (IPv4 MTU) and the resulting maximum IPv4 payload.
+#define ETHERNET_MTU (1500)
 
 // Build an IPv4 address constant in on-wire (network) byte order, suitable for
 // direct comparison against the src_ip/dst_ip fields of a received packet (which
@@ -21,7 +26,7 @@
 // DHCP lease with "cardinal.dhcp". There is deliberately no built-in fallback
 // address: claiming a hardcoded LAN address risks colliding with a real host.
 
-typedef struct {
+typedef struct interface_def {
     network_device_type_t type;
     network_device_desc_t device;
     uint8_t mac[6];
@@ -31,8 +36,54 @@ typedef struct {
     uint32_t dns[2];   // DNS servers, network byte order (0 = unset)
     bool dhcp_bound;   // true once a DHCP lease has been applied
     bool configured;   // true once ip/netmask have been configured
+    int config_lock;   // protects the address fields above (see interface_config_get)
     int idx;
 } interface_def_t;
+
+// Consistent snapshot of the mutable interface configuration. DHCP updates
+// these fields from its background task while rx/tx paths read them, so readers
+// take a short snapshot under the per-interface config lock instead of reading
+// fields piecemeal.
+typedef struct {
+    uint32_t ip;
+    uint32_t netmask;
+    uint32_t gateway;
+    uint32_t dns[2];
+    bool configured;
+    bool dhcp_bound;
+} interface_config_t;
+
+static inline void interface_config_get(interface_def_t *iface, interface_config_t *out) {
+    if (out == NULL)
+        return;
+    out->ip = 0;
+    out->netmask = 0;
+    out->gateway = 0;
+    out->dns[0] = 0;
+    out->dns[1] = 0;
+    out->configured = false;
+    out->dhcp_bound = false;
+    if (iface == NULL)
+        return;
+
+    local_spinlock_lock(&iface->config_lock);
+    out->ip = iface->ip;
+    out->netmask = iface->netmask;
+    out->gateway = iface->gateway;
+    out->dns[0] = iface->dns[0];
+    out->dns[1] = iface->dns[1];
+    out->configured = iface->configured;
+    out->dhcp_bound = iface->dhcp_bound;
+    local_spinlock_unlock(&iface->config_lock);
+}
+
+// An interface is usable for normal unicast traffic only once it has a
+// non-zero configured address. ip == 0 is the unconfigured sentinel.
+static inline bool interface_configured(interface_def_t *iface) {
+    interface_config_t cfg;
+    interface_config_get(iface, &cfg);
+    return cfg.configured && cfg.ip != 0;
+}
 
 
 PRIVATE int ethernet_rx(interface_def_t *interface, void *packet, int len);

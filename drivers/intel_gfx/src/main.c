@@ -29,14 +29,19 @@ int module_init(void *ecam_addr)
 
     pci_config_t *device = (pci_config_t *)vmem_phystovirt((intptr_t)ecam_addr, KiB(4), vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
 
-    //enable pci bus master
+    //enable pci memory space decode and bus master
+    device->command.mem_space = 1;
     device->command.busmaster = 1;
 
     //identify the device
     igfx_dev_state_t *dev_state = malloc(sizeof(igfx_dev_state_t));
+    if (dev_state == NULL)
+        return 0;
+    memset(dev_state, 0, sizeof(igfx_dev_state_t));
     if (igfx_getdevice(device->deviceID, &dev_state->device) != 0)
     {
         DEBUG_PRINT("[intel_gfx] Driver loaded for unsupported device!");
+        free(dev_state);
         return 0;
     }
 
@@ -45,11 +50,17 @@ int module_init(void *ecam_addr)
 
     if (int_val < 0)
         DEBUG_PRINT("NO MSI\r\n");
-
-    interrupt_register_handler(int_val, intr_handler);
+    else
+        interrupt_register_handler(int_val, intr_handler);
 
     //figure out which bar to use
     uint64_t bar = pci_first_mmio_bar(device);
+    if (bar == 0)
+    {
+        DEBUG_PRINT("[intel_gfx] Invalid MMIO BAR; aborting.\r\n");
+        free(dev_state);
+        return 0;
+    }
     dev_state->bar_phys = (uintptr_t)bar;
 
     // Map enough of the register BAR (GTTMMADR) to reach the display registers.
@@ -75,6 +86,15 @@ int module_init(void *ecam_addr)
     }
 
     dev_state->bar = (uint8_t *)vmem_phystovirt((intptr_t)bar, mmio_sz, vmem_flags_rw | vmem_flags_uncached | vmem_flags_kernel);
+    if (dev_state->bar == NULL)
+    {
+        DEBUG_PRINT("[intel_gfx] Failed to map MMIO BAR; aborting.\r\n");
+        free(dev_state);
+        return 0;
+    }
+
+    if (dev_state->device->arch == IGFX_IRONLAKE && dev_state->aperture_phys == 0)
+        DEBUG_PRINT("[intel_gfx] Ironlake graphics aperture BAR2 is zero; display hand-off skipped.\r\n");
 
     igfx_gmbus_init(dev_state);
     igfx_display_init(dev_state);

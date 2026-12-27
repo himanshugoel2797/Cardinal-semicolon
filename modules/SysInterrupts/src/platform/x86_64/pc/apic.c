@@ -6,7 +6,9 @@
  */
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <types.h>
+#include <cardinal/local_spinlock.h>
 
 #include "SysInterrupts/interrupts.h"
 #include "SysVirtualMemory/vmem.h"
@@ -155,7 +157,9 @@ void interrupt_sendipi(int cpu, int vector, ipi_delivery_mode_t delivery_mode) {
     }
 }
 
-static int intrpt_num = 0;
+static int intrpt_num = -1;
+static int apic_calib_lock = 0;
+static uint64_t calibrated_apic_freq = 0;
 
 //configure timer for tsc deadline
 // Measure the local APIC timer's input frequency against PIT channel 2 (a
@@ -167,6 +171,8 @@ static int intrpt_num = 0;
 static uint64_t apic_timer_calibrate(void) {
     const uint32_t calib_ms = 10;
     uint16_t pit_count = (uint16_t)((uint64_t)PIT_FREQ * calib_ms / 1000); //~11932
+    if (pit_count == 0)
+        return 0;
 
     // PIT channel 2: gate on (0x61 bit0), speaker off (bit1); mode 0 one-shot.
     outb(0x61, (inb(0x61) & (uint8_t)~0x02) | 0x01);
@@ -180,12 +186,21 @@ static uint64_t apic_timer_calibrate(void) {
     // Load the PIT count (starts it), then poll OUT (0x61 bit5) for terminal count.
     outb(0x42, (uint8_t)(pit_count & 0xff));
     outb(0x42, (uint8_t)((pit_count >> 8) & 0xff));
-    while (!(inb(0x61) & 0x20))
-        ;
+    uint64_t guard = 0;
+    while (!(inb(0x61) & 0x20)) {
+        if (++guard > 100000000ULL) {
+            apic_write(APIC_ICoR, 0); //stop timer on timeout
+            return 0;
+        }
+    }
 
     uint32_t remaining = (uint32_t)apic_read(APIC_CCoR);
     apic_write(APIC_ICoR, 0); //stop
+    if (remaining >= 0xFFFFFFFFu)
+        return 0;
     uint32_t elapsed = 0xFFFFFFFFu - remaining;
+    if (elapsed == 0)
+        return 0;
 
     // elapsed ticks happened in calib_ms at divide-by-2; undo both to get the
     // pre-divider bus frequency in Hz.
@@ -194,21 +209,28 @@ static uint64_t apic_timer_calibrate(void) {
 
 int local_apic_timer_init(bool tsc_mode, void (*handler)(int), bool ap) {
 
+    int vec;
     if(!ap) {
-        intrpt_num = 50;   //Allocate a low priority interrupt
-        interrupt_allocate(1, interrupt_flags_exclusive, &intrpt_num);
-        interrupt_register_handler(intrpt_num, handler);
+        int new_vec = 50;   //Allocate a low priority interrupt
+        if(interrupt_allocate(1, interrupt_flags_exclusive, &new_vec) != CS_OK ||
+           new_vec < 32 || new_vec >= 256)
+            return -1;
+        vec = new_vec;
+    } else {
+        vec = __atomic_load_n(&intrpt_num, __ATOMIC_ACQUIRE);
+        if(vec < 32 || vec >= 256)
+            return -1;
     }
 
     uint64_t v = apic_read(APIC_TIMER);
-    v = v & ~0x007100ff;
-    v |= (intrpt_num & 0xff);
+    v = v & ~0x000700ffULL;
+    v |= (uint64_t)(vec & 0xff);
 
     uint64_t initial_count = 0;
     if(tsc_mode) {
-        v |= (2 << 17); //Set TSC-Deadline mode
+        v |= (2ULL << 17); //Set TSC-Deadline mode
     } else {
-        v |= (1 << 17); //Set Periodic mode
+        v |= (1ULL << 17); //Set Periodic mode
 
         uint64_t apic_freq = 0;
         if(registry_readkey_uint("HW/PROC", "APIC_FREQ", &apic_freq) != CS_OK)
@@ -218,11 +240,22 @@ int local_apic_timer_init(bool tsc_mode, void (*handler)(int), bool ap) {
         //back to measuring it against the PIT. Cache it so APs and repeat calls
         //don't re-run the 10ms calibration (the rate is uniform across cores).
         if(apic_freq < 20000) {
-            static uint64_t calibrated_apic_freq = 0;
-            if(calibrated_apic_freq == 0)
-                calibrated_apic_freq = apic_timer_calibrate();
-            apic_freq = calibrated_apic_freq;
+            uint64_t cached = __atomic_load_n(&calibrated_apic_freq, __ATOMIC_ACQUIRE);
+            if(cached == 0) {
+                local_spinlock_lock(&apic_calib_lock);
+                cached = __atomic_load_n(&calibrated_apic_freq, __ATOMIC_ACQUIRE);
+                if(cached == 0) {
+                    cached = apic_timer_calibrate();
+                    if(cached != 0)
+                        __atomic_store_n(&calibrated_apic_freq, cached, __ATOMIC_RELEASE);
+                }
+                local_spinlock_unlock(&apic_calib_lock);
+            }
+            apic_freq = cached;
         }
+
+        if(apic_freq == 0)
+            return -1;
 
         apic_write(APIC_DCR, 0x0); //divide by 2 (matches the calibration)
         // The local-APIC timer is the OS scheduler tick. Under the
@@ -237,6 +270,14 @@ int local_apic_timer_init(bool tsc_mode, void (*handler)(int), bool ap) {
         // for the next pending sleeper deadline -- would idle deeper still; left
         // as a follow-up.) initial_count = apic_freq/N gives an N Hz tick here.
         initial_count = apic_freq / 250; // 250Hz scheduler tick (4ms granularity)
+        if(initial_count == 0)
+            initial_count = 1;
+    }
+
+    if(!ap) {
+        if(handler != NULL)
+            interrupt_register_handler(vec, handler);
+        __atomic_store_n(&intrpt_num, vec, __ATOMIC_RELEASE);
     }
 
     //Program the LVT (mode + vector + unmask) BEFORE loading the initial count.
@@ -252,7 +293,7 @@ int local_apic_timer_init(bool tsc_mode, void (*handler)(int), bool ap) {
     if(!tsc_mode)
         apic_write(APIC_ICoR, initial_count);
 
-    return intrpt_num;
+    return vec;
 }
 
 

@@ -20,19 +20,38 @@
 #include "state.h"
 #include "registers.h"
 
-static _Atomic volatile int isr_pending = 0;
+static rtl8169_state_t *rtl8169_instances = NULL;
+static int rtl8169_instances_lock = 0;
+
 void rtl8169_intr_routine(int isr)
 {
-    isr = 0;
-    isr_pending = 1;
+    local_spinlock_lock(&rtl8169_instances_lock);
+    for (rtl8169_state_t *it = rtl8169_instances; it != NULL; it = it->next)
+    {
+        if (it->irq_vec == isr)
+        {
+            it->isr_pending = 1;
+            break;
+        }
+    }
+    local_spinlock_unlock(&rtl8169_instances_lock);
+}
+
+void rtl8169_bind_irq(rtl8169_state_t *state, int vec)
+{
+    state->irq_vec = vec;
+    local_spinlock_lock(&rtl8169_instances_lock);
+    state->next = rtl8169_instances;
+    rtl8169_instances = state;
+    local_spinlock_unlock(&rtl8169_instances_lock);
 }
 
 void rtl8169_intr_handler(rtl8169_state_t *state)
 {
     while (true)
     {
-        task_monitor(task_current(), (uint32_t *)&isr_pending, 0);
-        isr_pending = 0;   //consume the signal; re-arm task_monitor for the next IRQ
+        task_monitor(task_current(), (uint32_t *)&state->isr_pending, 0);
+        state->isr_pending = 0;   //consume the signal; re-arm task_monitor for the next IRQ
 
         //Follow the BSD `re` ISR sequence so an edge-triggered MSI(-X) re-arms:
         //mask the NIC interrupts, ACK the whole status up front, service it, then
@@ -59,9 +78,16 @@ void rtl8169_intr_handler(rtl8169_state_t *state)
                 if (state->rx_descs[i].status.own != 0)   //still NIC-owned: empty
                     continue;
 
-                network_rx_packet(state->net_handle,
-                                  state->rx_buffer + RX_PACKET_SIZE * i,
-                                  state->rx_descs[i].status.frame_length);
+                uint32_t frame_len = state->rx_descs[i].status.frame_length;
+                bool good = frame_len > 0 && frame_len <= RX_PACKET_SIZE &&
+                            !state->rx_descs[i].status.crc &&
+                            !state->rx_descs[i].status.runt;
+                if (good)
+                {
+                    network_rx_packet(state->net_handle,
+                                      state->rx_buffer + RX_PACKET_SIZE * i,
+                                      (int)frame_len);
+                }
 
                 state->rx_descs[i].cmd.frame_length = (RX_PACKET_SIZE & 0x3FFF);
                 state->rx_descs[i].cmd.rsvd0 = 0;
@@ -176,6 +202,15 @@ void rtl8169_enable_interrupts(rtl8169_state_t *state)
 {
     *(uint16_t *)&state->memar[ISR_REG] = 0xFFFF;          //clear stale causes
     *(uint16_t *)&state->memar[IMR_REG] = (INTR_ROK | INTR_TOK);
+}
+
+int rtl8169_register(rtl8169_state_t *state)
+{
+    device_desc.state = (void *)state;
+    int r = network_register(&device_desc, &state->net_handle);
+    if (r != 0)
+        device_desc.state = NULL;
+    return r;
 }
 
 //Setup this device
@@ -297,10 +332,6 @@ int rtl8169_init(rtl8169_state_t *state)
         //Disable RXDV gate
         *(uint32_t *)&state->memar[MISC_REG] &= ~0x00080000;
 
-        //Register to network service
-        device_desc.state = (void *)state;
-        network_register(&device_desc, &state->net_handle);
-        
         *(uint16_t *)(&state->memar[0x00e2]) |= 0x5100;
 
         //Start the receiver and transmitter

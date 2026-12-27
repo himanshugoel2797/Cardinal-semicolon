@@ -45,7 +45,8 @@ typedef struct audio_card_handlers {
     // Play a square-wave tone on the card's primary output (or the endpoint
     // selected by the driver). Returns 0 on success, <0 on error/unavailable.
     int (*play_tone)(void *state, uint32_t freq_hz, uint32_t amp, uint32_t frames);
-    // Set endpoint volume (0..100). Returns 0 on success, <0 on error.
+    // Set endpoint volume (0..100) without changing mute state. Returns 0 on
+    // success, <0 on error.
     int (*set_volume)(void *state, uint32_t endpoint_id, uint32_t volume);
     // Mute/unmute an endpoint without changing its stored volume.
     int (*set_mute)(void *state, uint32_t endpoint_id, bool mute);

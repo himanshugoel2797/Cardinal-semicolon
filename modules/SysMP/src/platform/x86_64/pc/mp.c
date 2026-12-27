@@ -27,6 +27,35 @@ static volatile int core_ready = 0;
 
 void alloc_ap_stack(void);
 
+#define MP_AP_TIMEOUT_MS 500
+#define MP_AP_SIPI_ATTEMPTS 2
+
+static void mp_delay_ms(void (*timer_wait)(uint64_t), uint64_t ms) {
+    if(timer_wait != NULL) {
+        timer_wait(MS(ms));
+    } else {
+        // No timer module yet: bounded spin fallback so bring-up cannot hang.
+        volatile uint64_t spins = ms * 100000ULL;
+        while(spins-- > 0)
+            __asm__ volatile("pause");
+    }
+}
+
+static bool mp_lapic_enabled(const char *key_idx) {
+    // SysReg may expose the MADT LAPIC flags/enabled state under either key.
+    // If the key is absent, assume enabled (backward compatible).
+    bool enabled = true;
+    if(registry_readkey_bool(key_idx, "ENABLED", &enabled) == CS_OK)
+        return enabled;
+    bool disabled = false;
+    if(registry_readkey_bool(key_idx, "DISABLED", &disabled) == CS_OK && disabled)
+        return false;
+    uint64_t flags = 1;
+    if(registry_readkey_uint(key_idx, "FLAGS", &flags) == CS_OK)
+        return (flags & 1) != 0;
+    return true;
+}
+
 int mp_init() {
 
     void (*timer_wait)(uint64_t) = elf_resolvefunction("timer_wait");
@@ -46,6 +75,9 @@ int mp_init() {
         if(registry_readkey_uint(key_idx, "APIC ID", &apic_id) != CS_OK)
             return -1;
 
+        if(!mp_lapic_enabled(key_idx))
+            continue;
+
         if((int)apic_id != interrupt_get_cpu_idx()) {
 
             core_ready = 0;
@@ -54,11 +86,28 @@ int mp_init() {
             interrupt_sendipi(apic_id, 0x0, ipi_delivery_mode_init);
 
             //Use the timer api to wait for 10ms
-            timer_wait(MS(10));
+            mp_delay_ms(timer_wait, 10);
 
-            interrupt_sendipi(apic_id, 0x0f, ipi_delivery_mode_startup);
+            bool ready = false;
+            for(int attempt = 0; attempt < MP_AP_SIPI_ATTEMPTS && !ready; attempt++) {
+                interrupt_sendipi(apic_id, 0x0f, ipi_delivery_mode_startup);
 
-            while(!core_ready);
+                // Bounded wait so a disabled/unresponsive AP cannot hang boot.
+                for(int waited = 0; waited < MP_AP_TIMEOUT_MS; waited += 10) {
+                    if(core_ready) {
+                        ready = true;
+                        break;
+                    }
+                    mp_delay_ms(timer_wait, 10);
+                    if(core_ready) {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+
+            if(!ready)
+                DEBUG_PRINT("[SysMP] AP failed to start, skipping\r\n");
         }
     }
 
@@ -112,7 +161,7 @@ cs_error mp_tls_setup() {
 
 int mp_tls_alloc(int bytes) {
     local_spinlock_lock(&mp_loc);
-    if(pos + bytes >= TLS_SIZE) {
+    if(bytes <= 0 || pos < 0 || bytes > TLS_SIZE - pos) {
         local_spinlock_unlock(&mp_loc);
         PANIC("TLS Allocation Failure\r\n");
         return -1;
@@ -125,7 +174,7 @@ int mp_tls_alloc(int bytes) {
 }
 
 TLS void* mp_tls_get(int off) {
-    if(off >= TLS_SIZE)return NULL;
+    if(off < 0 || off >= TLS_SIZE) return NULL;
     return (TLS void*)(uintptr_t)off;
 }
 
@@ -148,6 +197,9 @@ void mp_platform_setstate(const void* buf) {
 }
 
 void mp_platform_getdefaultstate(void *buf, void *stackpointer, void *instr_ptr, void *args0, void *args1) {
+    if(buf == NULL)
+        PANIC("Parameter is null.");
+
     memset(buf, 0, mp_platform_getstatesize());
     interrupt_register_state_t* regs = (interrupt_register_state_t*)buf;
 

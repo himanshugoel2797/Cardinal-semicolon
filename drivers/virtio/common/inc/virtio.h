@@ -66,6 +66,28 @@ typedef struct PACKED
     uint32_t notify_multiplier;
 } virtio_pci_notif_cfg_t;
 
+/*
+ * Split-virtqueue layout offsets within the ring allocation returned by
+ * virtio_setupqueue(). The used ring must be 4-byte aligned per the virtio
+ * spec (we align to 8 since used elements are two u32s). Keep all drivers using
+ * these helpers so the device-visible addresses and driver pointers agree.
+ */
+static inline size_t virtio_queue_avail_offset(uint16_t qlen)
+{
+    return 16u * (size_t)qlen;
+}
+
+static inline size_t virtio_queue_used_offset(uint16_t qlen)
+{
+    size_t off = 16u * (size_t)qlen + 6u + 2u * (size_t)qlen;
+    return (off + 7u) & ~(size_t)7u;
+}
+
+static inline size_t virtio_queue_total_size(uint16_t qlen)
+{
+    return virtio_queue_used_offset(qlen) + 6u + 8u * (size_t)qlen;
+}
+
 /* Arbitrary descriptor layouts. */
 #define VIRTIO_F_ANY_LAYOUT (1 << 27)
 /* Support for indirect descriptors */
@@ -140,6 +162,17 @@ typedef struct
 
     intptr_t notif_bar;
     pci_config_t *device;
+
+    int cmd_lock;                 /* local_spinlock: queue submission state */
+    int irq_vector;
+    void (*irq_handler)(int);
+
+    /* Completion callback in progress (allows a handler to repost its own
+     * descriptor without another submitter racing it). */
+    bool completing;
+    int completing_q;
+    int completing_slot;
+    cs_id completing_task;
 } virtio_state_t;
 
 PRIVATE virtio_state_t *virtio_initialize(void *ecam_addr, void (*int_handler)(int), virtio_virtq_cmd_state_t **cmds, int *avail_idx, int *used_idx);
@@ -163,6 +196,10 @@ PRIVATE void virtio_postcmd_noresp(virtio_state_t *state, int idx, void *cmd, in
 PRIVATE void virtio_postcmd(virtio_state_t *state, int idx, void *cmd, int len, void *resp, int response_len, void (*resp_handler)(virtio_virtq_cmd_state_t *));
 
 PRIVATE void virtio_accept_used(virtio_state_t *state, int idx);
+
+/* Best-effort teardown: reset the device, drop its interrupt handler, and free
+ * the transport state. Used by drivers that fail partway through bring-up. */
+PRIVATE void virtio_shutdown(virtio_state_t *state);
 
 /* ---------------------------------------------------------------------------
  * Shared ISR + poll-loop scaffolding
@@ -207,21 +244,23 @@ static inline void virtio_run_poll_loop(virtio_poll_state_t *ps,
 
     while (true)
     {
-        bool did_work = false;
+        bool ran = false;
+        bool signalled = false;
         if (ps->signalled || ps->poll_always)
         {
             local_spinlock_lock(&ps->queue_avl);
+            signalled = ps->signalled;
             ps->signalled = false;
             poll_cb(ctx);
             local_spinlock_unlock(&ps->queue_avl);
-            did_work = true;
+            ran = true;
         }
-        // Yield/sleep when idle instead of spinning on the signal flag. Drivers
-        // that need a periodic poll fallback set poll_always.
-        if (!did_work)
-            task_sleep(task_current(), MS(1));
-        else
+        // Only an actual interrupt counts as work. A poll_always fallback pass
+        // with no signal sleeps too, so periodic pollers do not spin at 100%.
+        if (ran && signalled)
             task_yield();
+        else
+            task_sleep(task_current(), MS(1));
     }
 }
 

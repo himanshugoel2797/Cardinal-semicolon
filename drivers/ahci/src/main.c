@@ -72,14 +72,20 @@ int module_init(void *ecam_addr)
     local_spinlock_lock(&device_init_lock);
     pci_config_t *device = (pci_config_t *)vmem_phystovirt((intptr_t)ecam_addr, KiB(4), vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
 
-    //enable pci bus master
+    //enable pci memory space decode and bus master
+    device->command.mem_space = 1;
     device->command.busmaster = 1;
 
     //interrupt setup
     int int_val = pci_setup_msi(device, interrupt_flags_none);
 
     if (int_val < 0)
-        DEBUG_PRINT("[AHCI] NO MSI\r\n");
+    {
+        DEBUG_PRINT("[AHCI] NO MSI, disabling controller.\r\n");
+        local_spinlock_unlock(&device_init_lock);
+        sti(cli_state);
+        return -1;
+    }
 
     {
         DEBUG_PRINT("[AHCI] Allocated Interrupt Vector: ");
@@ -93,62 +99,77 @@ int module_init(void *ecam_addr)
 
     //automatically handle
     ahci_instance_t *prev_inst = instance;
-    instance = (ahci_instance_t *)malloc(sizeof(ahci_instance_t));
-    instance->lock = 0;
-    local_spinlock_lock(&instance->lock);
-    instance->cfg = (uintptr_t)vmem_phystovirt(bar, KiB(4), vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
-    instance->interrupt_vec = int_val;
-    instance->next = prev_inst;
-    device_count++;
-    local_spinlock_unlock(&instance->lock);
-
-    ahci_obtainownership(instance);
-    ahci_reportawareness(instance);
-    ahci_resethba(instance);
-    ahci_reportawareness(instance);
-
-    //Get implemented ports
-    uint32_t ports = ahci_readports(instance);
-    uint32_t port_cnt = 32; //popcnt32(ports);
-    instance->implPortCnt = port_cnt;
-
-    //allocate dma memory
-    //32 * (CMD_BUF_SIZE + FIS_SIZE + sizeof(ahci_cmdtable_t))
-    size_t dma_sz = port_cnt * (CMD_BUF_SIZE + FIS_SIZE + sizeof(ahci_cmdtable_t));
-    instance->port_dma.phys_addr = (uint64_t)physmem_alloc(0, 0, physmem_alloc_flags_zero | physmem_alloc_flags_data, dma_sz);
-    if (instance->port_dma.phys_addr == PHYSMEM_NO_ALLOC)
+    ahci_instance_t *inst = (ahci_instance_t *)malloc(sizeof(ahci_instance_t));
+    if (inst == NULL)
     {
-        DEBUG_PRINT("[AHCI] Out of memory allocating port DMA region.\r\n");
+        DEBUG_PRINT("[AHCI] Out of memory allocating instance.\r\n");
         local_spinlock_unlock(&device_init_lock);
         sti(cli_state);
         return -1;
     }
-    instance->port_dma.virt_addr = (uint64_t)vmem_phystovirt(instance->port_dma.phys_addr, dma_sz, vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    memset(inst, 0, sizeof(ahci_instance_t));
+    inst->lock = 0;
+    inst->cfg = (uintptr_t)vmem_phystovirt(bar, KiB(4), vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    inst->interrupt_vec = int_val;
+    inst->next = NULL;
+
+    ahci_obtainownership(inst);
+    ahci_reportawareness(inst);
+    ahci_resethba(inst);
+    ahci_reportawareness(inst);
+
+    //Get implemented ports
+    uint32_t ports = ahci_readports(inst);
+    uint32_t port_cnt = 32; //popcnt32(ports);
+    inst->implPortCnt = port_cnt;
+
+    //allocate dma memory: per-port command buffers, FIS buffers, and 32 command
+    //tables per port (one per command slot).
+    size_t dma_sz = port_cnt * (CMD_BUF_SIZE + FIS_SIZE + 32 * sizeof(ahci_cmdtable_t));
+    inst->port_dma.phys_addr = (uint64_t)physmem_alloc(0, 0, physmem_alloc_flags_zero | physmem_alloc_flags_data, dma_sz);
+    if (inst->port_dma.phys_addr == PHYSMEM_NO_ALLOC)
+    {
+        DEBUG_PRINT("[AHCI] Out of memory allocating port DMA region.\r\n");
+        free(inst);
+        local_spinlock_unlock(&device_init_lock);
+        sti(cli_state);
+        return -1;
+    }
+    inst->port_dma.virt_addr = (uint64_t)vmem_phystovirt(inst->port_dma.phys_addr, dma_sz, vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
 
     //initialize ports
     //register each active port to IO interface
     for (int i = 0; i < 32; i++)
         if (ports & (1 << i))
-            if (ahci_initializeport(instance, i) == 0)
+            if (ahci_initializeport(inst, i) == 0)
             {
                 //Configure interrupts for the port
-                ahci_write32(instance, HBA_PxIS(i), 0);
-                ahci_write32(instance, HBA_IS, 0);
+                ahci_write32(inst, HBA_PxIS(i), 0);
+                ahci_write32(inst, HBA_IS, 0);
 
                 //Descriptor Processed Interrupt
                 //DMA Setup FIS Interrupt -
                 //Device to Host Register FIS Interrupt - Status/Error notification
-                ahci_write32(instance, HBA_PxIE(i), HBA_PxIS_DHRS);
+                ahci_write32(inst, HBA_PxIE(i), HBA_PxIS_DHRS);
 
                 //Register to IO interface
             }
+    //Link the fully-initialized instance into the list only now that DMA/ports
+    //are ready, so an OOM failure cannot leave a half-initialized instance
+    //reachable from the interrupt handler.
+    local_spinlock_lock(&inst->lock);
+    inst->next = prev_inst;
+    device_count++;
+    local_spinlock_unlock(&inst->lock);
+    instance = inst;
+
     //Exit init state
     local_spinlock_unlock(&device_init_lock);
     sti(cli_state);
 
     //Enable interrupts
     interrupt_register_handler(int_val, tmp_handler);
-    ahci_write32(instance, HBA_GHC, ahci_read32(instance, HBA_GHC) | (1 << 1));
+    ahci_write32(inst, HBA_GHC, ahci_read32(inst, HBA_GHC) | (1 << 1));
 
     {
         //uint64_t paddr = (uint64_t)physmem_alloc(0, 0, physmem_alloc_flags_zero | physmem_alloc_flags_data, KiB(32));

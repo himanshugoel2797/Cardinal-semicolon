@@ -7,17 +7,20 @@
 #include <stdqueue.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <string.h>
 #include <cardinal/local_spinlock.h>
 
 int queue_init(queue_t *q, int32_t sz)
 {
-    if (q == NULL)
+    if (q == NULL || sz <= 0)
         return -1;
 
-    q->queue = malloc(sz * sizeof(uint64_t));
+    q->queue = malloc((size_t)sz * sizeof(uint64_t));
 
     if (q->queue == NULL)
         return -1;
+
+    memset(q->queue, 0, (size_t)sz * sizeof(uint64_t));
 
     q->size = sz;
     q->ent_cnt = 0;

@@ -25,15 +25,28 @@ static int g_rx_lock = 0; // serialises the receive de-framer across cores
 
 // --- raw COM1 byte I/O (busy-polled; safe in trap/cli context) ---------------
 
+#define COM1_TX_SPIN_LIMIT 1000000u
+
 static inline void com1_putb(uint8_t b) {
-    while ((inb(COM1_LSR) & 0x20) == 0)
-        ;
+    uint32_t spins = 0;
+    for (;;) {
+        uint8_t lsr = inb(COM1_LSR);
+        if (lsr == 0xFF)
+            return; // UART absent (floating bus): do not spin/write forever
+        if (lsr & 0x20)
+            break;
+        if (++spins >= COM1_TX_SPIN_LIMIT)
+            return; // transmitter stuck: drop rather than hang the kernel
+        __asm__ volatile("pause");
+    }
     outb(COM1, b);
 }
 
-// Non-blocking: returns the next byte or -1 if the RX FIFO is empty.
+// Non-blocking: returns the next byte or -1 if the RX FIFO is empty or the
+// UART is absent (LSR reads 0xFF when no 16550 is decoded at this port).
 static inline int com1_getb(void) {
-    if ((inb(COM1_LSR) & 0x01) == 0)
+    uint8_t lsr = inb(COM1_LSR);
+    if (lsr == 0xFF || (lsr & 0x01) == 0)
         return -1;
     return inb(COM1);
 }
@@ -133,23 +146,30 @@ static uint32_t stuff_into(uint8_t *out, uint32_t o, uint8_t b) {
     return o;
 }
 
-// Build + emit one frame to the transport. Caller must hold the TX lock.
-static void emit_frame_locked(uint8_t chan, const uint8_t *p, uint32_t len) {
+// Build one complete stuffed frame into out; returns its length.
+static uint32_t build_frame(uint8_t *out, uint8_t chan, const uint8_t *p,
+                            uint32_t len) {
     uint8_t hdr[3] = {chan, (uint8_t)(len & 0xFF), (uint8_t)((len >> 8) & 0xFF)};
     uint16_t crc = 0xFFFF;
     uint32_t o = 0;
-    g_stage[o++] = 0x7E;
+    out[o++] = 0x7E;
     for (int i = 0; i < 3; i++) {
-        o = stuff_into(g_stage, o, hdr[i]);
+        o = stuff_into(out, o, hdr[i]);
         crc = crc16_upd(crc, hdr[i]);
     }
     for (uint32_t i = 0; i < len; i++) {
-        o = stuff_into(g_stage, o, p[i]);
+        o = stuff_into(out, o, p[i]);
         crc = crc16_upd(crc, p[i]);
     }
-    o = stuff_into(g_stage, o, (uint8_t)(crc & 0xFF));
-    o = stuff_into(g_stage, o, (uint8_t)((crc >> 8) & 0xFF));
-    g_stage[o++] = 0x7E;
+    o = stuff_into(out, o, (uint8_t)(crc & 0xFF));
+    o = stuff_into(out, o, (uint8_t)((crc >> 8) & 0xFF));
+    out[o++] = 0x7E;
+    return o;
+}
+
+// Build + emit one frame to the transport. Caller must hold the TX lock.
+static void emit_frame_locked(uint8_t chan, const uint8_t *p, uint32_t len) {
+    uint32_t o = build_frame(g_stage, chan, p, len);
     // One transport write per frame: the FTDI transport turns this into a single
     // USB bulk batch rather than a (disastrous) transfer per byte, and one write
     // keeps the frame atomic.
@@ -184,6 +204,44 @@ int csmux_send(uint8_t chan, const void *buf, uint32_t len) {
         flush_log_locked();
     emit_frame_locked(chan, (const uint8_t *)buf, len);
     tx_release(if_state);
+    return 0;
+}
+
+int csmux_send_trapsafe(uint8_t chan, const void *buf, uint32_t len) {
+    if (!g_active)
+        return -1;
+    if (len > CSMUX_MAX_PAYLOAD)
+        return -1;
+
+    // Use a private staging buffer so a core that faulted while holding the TX
+    // lock (mid-frame in g_stage) does not corrupt the DIED frame.
+    uint8_t frame[CSMUX_FRAME_MAX];
+    uint32_t o = build_frame(frame, chan, (const uint8_t *)buf, len);
+
+    int acquired = 0;
+    for (uint32_t spins = 0; spins < 100000u; spins++) {
+        if (local_spinlock_trylock(&g_tx_lock)) {
+            acquired = 1;
+            break;
+        }
+        __asm__ volatile("pause");
+    }
+
+    if (acquired) {
+        if (g_xport_heavy)
+            g_tx_owner = csmux_cpu();
+        g_xport.write(g_xport.state, frame, o);
+        if (g_xport_heavy)
+            g_tx_owner = -1;
+        local_spinlock_unlock(&g_tx_lock);
+    } else if (!g_xport_heavy) {
+        // Lock bypass: COM1 is busy-polled and safe to write directly.
+        com1_write(NULL, frame, o);
+    } else {
+        // Heavy transport held by a stuck core; try the transport directly so
+        // the death report has a chance to reach the host.
+        g_xport.write(g_xport.state, frame, o);
+    }
     return 0;
 }
 
@@ -308,9 +366,14 @@ static void handle_frame(void) {
 int csmux_recv_byte_pump(void) {
     int n = 0;
     int b;
+    // Bound each pump so a noisy/stuck transport (or an absent UART returning
+    // 0xFF forever) can never hold cli/g_rx_lock indefinitely.
+    const int max_bytes = 4096;
+    if (g_xport.getb == NULL)
+        return 0;
     int if_state = cli();
     local_spinlock_lock(&g_rx_lock);
-    while ((b = g_xport.getb(g_xport.state)) >= 0) {
+    while (n < max_bytes && (b = g_xport.getb(g_xport.state)) >= 0) {
         n++;
         uint8_t c = (uint8_t)b;
         if (c == 0x7E) {

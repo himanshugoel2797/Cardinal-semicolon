@@ -22,8 +22,12 @@
 #define USBCMD_RS (1 << 0)
 #define USBCMD_HCRESET (1 << 1)
 #define USBCMD_GRESET (1 << 2)
+#define USBCMD_CF (1 << 6)
+#define USBCMD_MAXP_SHIFT 7
+#define USBCMD_MAXP_64 (1u << USBCMD_MAXP_SHIFT)
 
 #define USBSTS_USBINT (1 << 0)
+#define USBSTS_HCHALTED (1 << 5)
 
 #define PORTSC_CURCONNECT (1 << 0)
 #define PORTSC_CONNECTCHG (1 << 1)
@@ -104,6 +108,8 @@ typedef struct uhci_ctrl_state
     uint32_t framelist_pmem;
     uhci_framelist_entry_t *framelist;
     volatile bool init_complete;
+    volatile bool stop;
+    volatile bool stopped;
     void *handle;
     cs_id intr_task;
     int id;

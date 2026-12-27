@@ -10,20 +10,30 @@
 #include <types.h>
 #include <cardinal/local_spinlock.h>
 
+#include "SysTimer/timer.h"
+
 #include "checksum.h"
 #include "CoreNetwork/udp.h"
 #include "CoreNetwork/rdt.h"
 
 // Reliable Delivery Transport. See servers/inc/CoreNetwork/rdt.h for the wire
 // protocol. All state below is protected by rdt_lock; the lock is dropped before
-// any udp_send_to or completion callback (which must not run under a lock, and
-// which may re-enter the network stack). Stop-and-wait on the host side means
-// the same transfer is never in flight twice, so a snapshot-then-act structure
-// is race-free for a given transfer.
+// any malloc/free, udp_send_to, or completion callback (which must not run under
+// a lock, and which may re-enter the network stack). Stop-and-wait on the host
+// side means the same transfer is never in flight twice, so a
+// snapshot-then-act structure is race-free for a given transfer.
 
 #define RDT_MAX_LISTENERS 4
 #define RDT_MAX_XFERS 4
 #define RDT_MEMO 8
+
+// Bound the total payload memory pinned by incomplete transfers. A single
+// maximum-size blob is allowed, but four hostile STARTs declaring 16 MiB can no
+// longer pin 64 MiB; excess STARTs are dropped and the host retries. Incomplete
+// transfers also expire after an idle timeout so abandoned ones release their
+// buffers even when no further packets arrive for them.
+#define RDT_MEM_LIMIT (2u * RDT_MAX_BLOB)
+#define RDT_XFER_TIMEOUT_NS (60ull * 1000000000ull)
 
 typedef struct {
     bool used;
@@ -34,6 +44,8 @@ typedef struct {
 
 typedef struct {
     bool used;
+    bool allocating;     // slot reserved; payload buffer is being allocated
+    void *iface;
     uint32_t src_ip;     // network order
     uint16_t src_port;   // host order
     uint16_t port;       // our listener port (host order)
@@ -41,6 +53,7 @@ typedef struct {
     uint8_t *buf;
     uint32_t total_len;
     uint32_t recd;
+    uint64_t last_activity_ns;
     char name[RDT_MAX_NAME];
     rdt_listener_t *listener;
 } rdt_xfer_t;
@@ -50,6 +63,8 @@ typedef struct {
 // re-running the sink.
 typedef struct {
     bool used;
+    void *iface;
+    uint16_t port;       // our listener port (host order)
     uint32_t src_ip;
     uint16_t src_port;
     uint32_t xfer_id;
@@ -62,6 +77,30 @@ static rdt_memo_t rdt_memos[RDT_MEMO];
 static int rdt_xfer_rr;   // round-robin eviction cursor when the table is full
 static int rdt_memo_rr;
 static int rdt_lock = 0;
+
+// Buffers detached under rdt_lock are freed by the caller after unlocking.
+typedef struct {
+    uint8_t *buf[RDT_MAX_XFERS + 1];
+    int n;
+} rdt_free_list_t;
+
+static void rdt_free_list_add(rdt_free_list_t *fl, uint8_t *buf) {
+    if (buf == NULL)
+        return;
+    if (fl->n < (int)(sizeof(fl->buf) / sizeof(fl->buf[0])))
+        fl->buf[fl->n++] = buf;
+}
+
+static void rdt_free_list_drain(rdt_free_list_t *fl) {
+    for (int i = 0; i < fl->n; i++)
+        free(fl->buf[i]);
+    fl->n = 0;
+}
+
+static uint64_t rdt_now_ns(void) {
+    uint64_t t = timer_timestamp_ns();
+    return t == TIMER_NO_COUNTER ? 0 : t;
+}
 
 // --- checksum over header (excluding its own 2 csum bytes) + trailing ---------
 // Returns the value to STORE in hdr->csum (network order via TO_BE_FRM_LE_16),
@@ -101,23 +140,29 @@ static void rdt_send_ack(void *iface, uint32_t src_ip, const uint8_t *src_mac,
 }
 
 // --- memo (idempotent re-ACK after completion) -- caller holds rdt_lock --------
-static rdt_memo_t *rdt_memo_find(uint32_t src_ip, uint16_t src_port, uint32_t xfer_id) {
+static rdt_memo_t *rdt_memo_find(void *iface, uint16_t port, uint32_t src_ip,
+                                 uint16_t src_port, uint32_t xfer_id) {
     for (int i = 0; i < RDT_MEMO; i++) {
-        if (rdt_memos[i].used && rdt_memos[i].src_ip == src_ip &&
-            rdt_memos[i].src_port == src_port && rdt_memos[i].xfer_id == xfer_id)
+        if (rdt_memos[i].used && rdt_memos[i].iface == iface &&
+            rdt_memos[i].port == port && rdt_memos[i].src_ip == src_ip &&
+            rdt_memos[i].src_port == src_port &&
+            rdt_memos[i].xfer_id == xfer_id)
             return &rdt_memos[i];
     }
     return NULL;
 }
 
-static void rdt_memo_add(uint32_t src_ip, uint16_t src_port, uint32_t xfer_id,
+static void rdt_memo_add(void *iface, uint16_t port, uint32_t src_ip,
+                         uint16_t src_port, uint32_t xfer_id,
                          uint32_t total_len) {
-    rdt_memo_t *m = rdt_memo_find(src_ip, src_port, xfer_id);
+    rdt_memo_t *m = rdt_memo_find(iface, port, src_ip, src_port, xfer_id);
     if (m == NULL) {
         m = &rdt_memos[rdt_memo_rr];
         rdt_memo_rr = (rdt_memo_rr + 1) % RDT_MEMO;
     }
     m->used = true;
+    m->iface = iface;
+    m->port = port;
     m->src_ip = src_ip;
     m->src_port = src_port;
     m->xfer_id = xfer_id;
@@ -125,36 +170,107 @@ static void rdt_memo_add(uint32_t src_ip, uint16_t src_port, uint32_t xfer_id,
 }
 
 // --- transfer table -- caller holds rdt_lock ----------------------------------
-static rdt_xfer_t *rdt_xfer_find(uint32_t src_ip, uint16_t src_port, uint32_t xfer_id) {
+static rdt_xfer_t *rdt_xfer_find(void *iface, uint16_t port, uint32_t src_ip,
+                                 uint16_t src_port, uint32_t xfer_id) {
     for (int i = 0; i < RDT_MAX_XFERS; i++) {
-        if (rdt_xfers[i].used && rdt_xfers[i].src_ip == src_ip &&
-            rdt_xfers[i].src_port == src_port && rdt_xfers[i].xfer_id == xfer_id)
+        if (rdt_xfers[i].used && rdt_xfers[i].iface == iface &&
+            rdt_xfers[i].port == port && rdt_xfers[i].src_ip == src_ip &&
+            rdt_xfers[i].src_port == src_port &&
+            rdt_xfers[i].xfer_id == xfer_id)
             return &rdt_xfers[i];
     }
     return NULL;
 }
 
-// Take a transfer slot, evicting the round-robin victim (freeing its buffer) if
-// the table is full. Caller holds rdt_lock.
-static rdt_xfer_t *rdt_xfer_alloc(void) {
-    for (int i = 0; i < RDT_MAX_XFERS; i++)
-        if (!rdt_xfers[i].used)
-            return &rdt_xfers[i];
-
-    // Table full: evict the round-robin victim. We deliberately do NOT memo it as
-    // completed -- it was incomplete, its buffer is discarded, and its sink never
-    // ran, so signalling FIN would be a false success. The victim's host instead
-    // sees its next DATA dropped, times out, and restarts. (Concurrent transfers
-    // are a pathological case for this stop-and-wait debug transport; in practice
-    // the host runs one at a time.)
-    rdt_xfer_t *victim = &rdt_xfers[rdt_xfer_rr];
-    rdt_xfer_rr = (rdt_xfer_rr + 1) % RDT_MAX_XFERS;
-    if (victim->buf != NULL) {
-        free(victim->buf);
-        victim->buf = NULL;
+static uint32_t rdt_mem_used_locked(void) {
+    uint32_t used = 0;
+    for (int i = 0; i < RDT_MAX_XFERS; i++) {
+        if (rdt_xfers[i].used)
+            used += rdt_xfers[i].total_len;
     }
-    victim->used = false;
-    return victim;
+    return used;
+}
+
+// Reclaim transfers that have been idle past RDT_XFER_TIMEOUT_NS. Their buffers
+// are appended to `fl` for the caller to free after releasing rdt_lock.
+static void rdt_xfer_gc_locked(uint64_t now, rdt_free_list_t *fl) {
+    if (now == 0)
+        return;
+    for (int i = 0; i < RDT_MAX_XFERS; i++) {
+        rdt_xfer_t *x = &rdt_xfers[i];
+        if (!x->used || x->allocating)
+            continue;
+        if (x->last_activity_ns == 0) {
+            x->last_activity_ns = now;
+            continue;
+        }
+        if (now >= x->last_activity_ns &&
+            now - x->last_activity_ns >= RDT_XFER_TIMEOUT_NS) {
+            rdt_free_list_add(fl, x->buf);
+            x->buf = NULL;
+            x->used = false;
+        }
+    }
+}
+
+// Reserve a transfer slot for a new START, enforcing the global memory quota.
+// Evicts a round-robin victim if the table is full. Caller holds rdt_lock and
+// frees any victim buffer via `fl` after unlocking.
+static rdt_xfer_t *rdt_xfer_reserve_locked(uint32_t total_len, uint64_t now,
+                                           rdt_free_list_t *fl) {
+    uint32_t used = rdt_mem_used_locked();
+    rdt_xfer_t *slot = NULL;
+    for (int i = 0; i < RDT_MAX_XFERS; i++) {
+        if (!rdt_xfers[i].used) {
+            slot = &rdt_xfers[i];
+            break;
+        }
+    }
+    if (slot == NULL) {
+        // Find a victim that is not mid-allocation. The victim's declared length
+        // is removed from the quota before deciding whether the new START fits.
+        rdt_xfer_t *victim = NULL;
+        for (int i = 0; i < RDT_MAX_XFERS; i++) {
+            int idx = (rdt_xfer_rr + i) % RDT_MAX_XFERS;
+            if (!rdt_xfers[idx].allocating) {
+                victim = &rdt_xfers[idx];
+                rdt_xfer_rr = (idx + 1) % RDT_MAX_XFERS;
+                break;
+            }
+        }
+        if (victim == NULL)
+            return NULL;
+        uint32_t after = used;
+        if (victim->used && after >= victim->total_len)
+            after -= victim->total_len;
+        else
+            after = 0;
+        if ((uint64_t)after + total_len > RDT_MEM_LIMIT)
+            return NULL;
+
+        rdt_free_list_add(fl, victim->buf);
+        victim->buf = NULL;
+        victim->used = false;
+        victim->allocating = false;
+        slot = victim;
+    } else if ((uint64_t)used + total_len > RDT_MEM_LIMIT) {
+        return NULL;
+    }
+
+    slot->used = true;
+    slot->allocating = true;
+    slot->iface = NULL;
+    slot->src_ip = 0;
+    slot->src_port = 0;
+    slot->port = 0;
+    slot->xfer_id = 0;
+    slot->buf = NULL;
+    slot->total_len = total_len;
+    slot->recd = 0;
+    slot->last_activity_ns = now;
+    slot->name[0] = '\0';
+    slot->listener = NULL;
+    return slot;
 }
 
 static void rdt_handle_start(rdt_listener_t *l, void *iface, uint32_t src_ip,
@@ -170,76 +286,146 @@ static void rdt_handle_start(rdt_listener_t *l, void *iface, uint32_t src_ip,
     if (name_len >= RDT_MAX_NAME || (int)name_len > tlen)
         return;  // name doesn't fit / not fully present
 
-    bool do_ack = false;
+    uint64_t now = rdt_now_ns();
+    rdt_free_list_t fl;
+    fl.n = 0;
+
+    bool send_ack = false, fin = false, complete = false;
     uint32_t ack_off = 0;
+    uint8_t *cbuf = NULL;
+    char cname[RDT_MAX_NAME];
+    memset(cname, 0, sizeof(cname));
+    rdt_complete_t cb = NULL;
+    void *cb_ctx = NULL;
+    void *ack_iface = iface;
+    uint16_t ack_port = l->port;
 
     local_spinlock_lock(&rdt_lock);
-    rdt_xfer_t *x = rdt_xfer_find(src_ip, src_port, xfer_id);
+    rdt_xfer_gc_locked(now, &fl);
+
+    rdt_xfer_t *x = rdt_xfer_find(iface, l->port, src_ip, src_port, xfer_id);
     if (x != NULL) {
         // Duplicate START (our ACK was lost) -> re-ACK current progress.
-        do_ack = true;
+        if (now != 0)
+            x->last_activity_ns = now;
+        ack_iface = x->iface;
+        ack_port = x->port;
+        send_ack = true;
         ack_off = x->recd;
-    } else {
-        rdt_memo_t *m = rdt_memo_find(src_ip, src_port, xfer_id);
-        if (m != NULL) {
-            // Already completed -> re-ACK FIN below (handled after unlock).
-            ack_off = m->total_len;
-        } else {
-            x = rdt_xfer_alloc();
-            uint8_t *buf = (total_len > 0) ? (uint8_t *)malloc(total_len) : NULL;
-            if (total_len > 0 && buf == NULL) {
-                local_spinlock_unlock(&rdt_lock);
-                return;  // out of memory -> drop
+        if (!x->allocating && x->recd == x->total_len) {
+            fin = true;
+            ack_off = x->total_len;
+        }
+        local_spinlock_unlock(&rdt_lock);
+        rdt_free_list_drain(&fl);
+        rdt_send_ack(ack_iface, src_ip, src_mac, ack_port, src_port, xfer_id,
+                     ack_off, fin);
+        return;
+    }
+
+    rdt_memo_t *m = rdt_memo_find(iface, l->port, src_ip, src_port, xfer_id);
+    if (m != NULL) {
+        // Already completed -> re-ACK FIN below.
+        ack_iface = m->iface;
+        ack_port = m->port;
+        ack_off = m->total_len;
+        local_spinlock_unlock(&rdt_lock);
+        rdt_free_list_drain(&fl);
+        rdt_send_ack(ack_iface, src_ip, src_mac, ack_port, src_port, xfer_id,
+                     ack_off, true);
+        return;
+    }
+
+    x = rdt_xfer_reserve_locked(total_len, now, &fl);
+    if (x == NULL) {
+        local_spinlock_unlock(&rdt_lock);
+        rdt_free_list_drain(&fl);
+        return;  // quota full / all slots allocating -> drop, host retries
+    }
+    x->iface = iface;
+    x->src_ip = src_ip;
+    x->src_port = src_port;
+    x->port = l->port;
+    x->xfer_id = xfer_id;
+    x->listener = l;
+    memcpy(x->name, trailing, name_len);
+    x->name[name_len] = '\0';
+    ack_iface = x->iface;
+    ack_port = x->port;
+    local_spinlock_unlock(&rdt_lock);
+    rdt_free_list_drain(&fl);
+
+    // Allocate the payload buffer outside the spinlock.
+    uint8_t *buf = NULL;
+    if (total_len > 0) {
+        buf = (uint8_t *)malloc(total_len);
+        if (buf == NULL) {
+            local_spinlock_lock(&rdt_lock);
+            if (x->used && x->allocating && x->iface == iface &&
+                x->port == l->port && x->src_ip == src_ip &&
+                x->src_port == src_port && x->xfer_id == xfer_id) {
+                x->used = false;
+                x->allocating = false;
             }
-            x->used = true;
-            x->src_ip = src_ip;
-            x->src_port = src_port;
-            x->port = l->port;
-            x->xfer_id = xfer_id;
-            x->buf = buf;
-            x->total_len = total_len;
-            x->recd = 0;
-            x->listener = l;
-            memcpy(x->name, trailing, name_len);
-            x->name[name_len] = '\0';
-            do_ack = true;
-            ack_off = 0;
+            local_spinlock_unlock(&rdt_lock);
+            return;  // out of memory -> drop
         }
     }
 
-    // A zero-length blob is complete the moment it starts.
-    bool complete = false;
-    uint8_t *cbuf = NULL;
-    char cname[RDT_MAX_NAME];
-    rdt_complete_t cb = NULL;
-    void *cb_ctx = NULL;
-    if (x != NULL && x->used && x->recd == x->total_len) {
-        complete = true;
-        cbuf = x->buf;
-        memcpy(cname, x->name, sizeof(cname));
-        cb = x->listener->on_complete;
-        cb_ctx = x->listener->ctx;
-        rdt_memo_add(src_ip, src_port, xfer_id, x->total_len);
-        x->used = false;
-        x->buf = NULL;
+    bool abort = false;
+    local_spinlock_lock(&rdt_lock);
+    if (!(x->used && x->allocating && x->iface == iface &&
+          x->port == l->port && x->src_ip == src_ip &&
+          x->src_port == src_port && x->xfer_id == xfer_id)) {
+        abort = true;
+    } else {
+        x->buf = buf;
+        x->allocating = false;
+        if (now != 0)
+            x->last_activity_ns = now;
+        // A zero-length blob is complete the moment it starts.
+        if (x->recd == x->total_len) {
+            complete = true;
+            fin = true;
+            cbuf = x->buf;
+            memcpy(cname, x->name, sizeof(cname));
+            cb = x->listener->on_complete;
+            cb_ctx = x->listener->ctx;
+            rdt_memo_add(x->iface, x->port, src_ip, src_port, xfer_id,
+                         x->total_len);
+            x->used = false;
+            x->buf = NULL;
+            x->allocating = false;
+            ack_off = x->total_len;
+        } else {
+            ack_off = 0;
+        }
+        send_ack = true;
     }
     local_spinlock_unlock(&rdt_lock);
+
+    if (abort) {
+        if (buf != NULL)
+            free(buf);
+        return;
+    }
 
     if (complete) {
         // Reached only by a zero-length blob (total_len == 0); offset/len are 0,
         // but pass total_len so this matches the DATA completion path's ACK.
         if (cb != NULL)
-            cb(cb_ctx, iface, src_ip, src_mac, src_port, cname, cbuf, (int)total_len);
+            cb(cb_ctx, ack_iface, src_ip, src_mac, src_port, cname, cbuf,
+               (int)total_len);
         if (cbuf != NULL)
             free(cbuf);
-        rdt_send_ack(iface, src_ip, src_mac, l->port, src_port, xfer_id, total_len, true);
+        rdt_send_ack(ack_iface, src_ip, src_mac, ack_port, src_port, xfer_id,
+                     total_len, true);
         return;
     }
 
-    if (do_ack)
-        rdt_send_ack(iface, src_ip, src_mac, l->port, src_port, xfer_id, ack_off, false);
-    else  // memo hit: completed earlier
-        rdt_send_ack(iface, src_ip, src_mac, l->port, src_port, xfer_id, ack_off, true);
+    if (send_ack)
+        rdt_send_ack(ack_iface, src_ip, src_mac, ack_port, src_port, xfer_id,
+                     ack_off, false);
 }
 
 static void rdt_handle_data(rdt_listener_t *l, void *iface, uint32_t src_ip,
@@ -253,61 +439,88 @@ static void rdt_handle_data(rdt_listener_t *l, void *iface, uint32_t src_ip,
     if ((int)chunk_len > tlen)
         return;  // chunk not fully present -> drop
 
+    uint64_t now = rdt_now_ns();
+    rdt_free_list_t fl;
+    fl.n = 0;
+
     bool do_ack = false, fin = false, complete = false;
     uint32_t ack_off = 0;
     uint8_t *cbuf = NULL;
     char cname[RDT_MAX_NAME];
+    memset(cname, 0, sizeof(cname));
     uint32_t clen = 0;
     rdt_complete_t cb = NULL;
     void *cb_ctx = NULL;
+    void *ack_iface = iface;
+    uint16_t ack_port = l->port;
 
     local_spinlock_lock(&rdt_lock);
-    rdt_xfer_t *x = rdt_xfer_find(src_ip, src_port, xfer_id);
+    rdt_xfer_gc_locked(now, &fl);
+    rdt_xfer_t *x = rdt_xfer_find(iface, l->port, src_ip, src_port, xfer_id);
     if (x == NULL) {
-        rdt_memo_t *m = rdt_memo_find(src_ip, src_port, xfer_id);
+        rdt_memo_t *m = rdt_memo_find(iface, l->port, src_ip, src_port, xfer_id);
         if (m != NULL) {            // already completed -> re-ACK FIN
             do_ack = true;
             fin = true;
             ack_off = m->total_len;
+            ack_iface = m->iface;
+            ack_port = m->port;
         }
         // else: no START seen -> drop (host will restart on timeout)
-    } else if (offset != x->recd) {
-        // Duplicate or out-of-order: re-ACK what we actually have.
-        do_ack = true;
-        ack_off = x->recd;
-    } else if ((uint64_t)offset + chunk_len > x->total_len) {
-        // Would overrun the declared length: re-ACK current progress, no copy.
-        do_ack = true;
-        ack_off = x->recd;
     } else {
-        if (chunk_len > 0)
-            memcpy(x->buf + offset, trailing, chunk_len);
-        x->recd += chunk_len;
-        do_ack = true;
-        ack_off = x->recd;
+        if (now != 0)
+            x->last_activity_ns = now;
+        ack_iface = x->iface;
+        ack_port = x->port;
+        if (x->allocating) {
+            // START's buffer allocation is still in progress; report 0 received.
+            do_ack = true;
+            ack_off = x->recd;
+        } else if (offset != x->recd) {
+            // Duplicate or out-of-order: re-ACK what we actually have.
+            do_ack = true;
+            ack_off = x->recd;
+        } else if ((uint64_t)offset + chunk_len > x->total_len) {
+            // Would overrun the declared length: re-ACK current progress, no copy.
+            do_ack = true;
+            ack_off = x->recd;
+        } else if (chunk_len > 0 && x->buf == NULL) {
+            // Missing buffer (should not happen); report current progress.
+            do_ack = true;
+            ack_off = x->recd;
+        } else {
+            if (chunk_len > 0)
+                memcpy(x->buf + offset, trailing, chunk_len);
+            x->recd += chunk_len;
+            do_ack = true;
+            ack_off = x->recd;
 
-        if (x->recd == x->total_len) {
-            complete = true;
-            fin = true;
-            cbuf = x->buf;
-            clen = x->total_len;
-            memcpy(cname, x->name, sizeof(cname));
-            cb = x->listener->on_complete;
-            cb_ctx = x->listener->ctx;
-            rdt_memo_add(src_ip, src_port, xfer_id, x->total_len);
-            x->used = false;
-            x->buf = NULL;
+            if (x->recd == x->total_len) {
+                complete = true;
+                fin = true;
+                cbuf = x->buf;
+                clen = x->total_len;
+                memcpy(cname, x->name, sizeof(cname));
+                cb = x->listener->on_complete;
+                cb_ctx = x->listener->ctx;
+                rdt_memo_add(x->iface, x->port, src_ip, src_port, xfer_id,
+                             x->total_len);
+                x->used = false;
+                x->buf = NULL;
+            }
         }
     }
     local_spinlock_unlock(&rdt_lock);
+    rdt_free_list_drain(&fl);
 
     if (complete && cb != NULL)
-        cb(cb_ctx, iface, src_ip, src_mac, src_port, cname, cbuf, (int)clen);
+        cb(cb_ctx, ack_iface, src_ip, src_mac, src_port, cname, cbuf, (int)clen);
     if (complete && cbuf != NULL)
         free(cbuf);
 
     if (do_ack)
-        rdt_send_ack(iface, src_ip, src_mac, l->port, src_port, xfer_id, ack_off, fin);
+        rdt_send_ack(ack_iface, src_ip, src_mac, ack_port, src_port, xfer_id,
+                     ack_off, fin);
 }
 
 // UDP handler bound to an RDT listener port. ctx is the rdt_listener_t.

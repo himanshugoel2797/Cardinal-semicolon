@@ -71,9 +71,10 @@ int vmem_active_apic(vmem_t *vm);
 
 // Complete a cross-core TLB invalidation for a range just unmapped or downgraded
 // by vmem_unmap (which already flushed the local core). Kernel ranges (virt < 0)
-// are broadcast to all other cores; user ranges are sent only to target_apic (from
-// vmem_active_apic) when it is a different core. Must be called with interrupts
-// enabled and holding no page-table or task lock.
+// are broadcast to all other online cores; user ranges are sent only to
+// target_apic (from vmem_active_apic) when it is a different online core. Parked
+// APs that have not joined the scheduler yet are skipped (they load cr3 on entry).
+// Must be called with interrupts enabled and holding no page-table or task lock.
 void vmem_shootdown(intptr_t virt, size_t size, int target_apic);
 
 #endif

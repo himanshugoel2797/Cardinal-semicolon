@@ -265,6 +265,301 @@ static void test_nested_reentry(test_ctx_t *ctx)
 }
 
 
+// ---- Lifetime, exhaustion and diagnostics tests -----------------------------
+
+#define TEST_MAX_ENDPOINTS 64
+#define TEST_MAX_CAPS 64
+#define TEST_INVALID_SENTINEL ((ipc_cap_t)0x123456789abcdef0ull)
+
+static void make_test_name(char *buf, const char *prefix, uint32_t idx)
+{
+    size_t n = strlen(prefix);
+    memcpy(buf, prefix, n);
+    char digits[12];
+    uint32_t d = 0;
+    if (idx == 0) {
+        digits[d++] = '0';
+    } else {
+        while (idx > 0) {
+            digits[d++] = (char)('0' + (idx % 10));
+            idx /= 10;
+        }
+    }
+    while (d > 0)
+        buf[n++] = digits[--d];
+    buf[n] = '\0';
+}
+
+static void test_stale_generation(test_ctx_t *ctx)
+{
+    uint32_t base_live = ipc_live_endpoint_count();
+    uint32_t base_caps = ipc_current_task_cap_count();
+    ipc_cap_t owner = IPC_CAP_INVALID;
+    ipc_cap_t old_client = IPC_CAP_INVALID;
+    int ping_count = 0;
+
+    cs_error err = ipc_endpoint_create("ipc_test_stale_gen", test_dispatch,
+                                       (uint32_t)(sizeof(test_dispatch) / sizeof(test_dispatch[0])),
+                                       &ping_count, &owner);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err != CS_OK)
+        return;
+
+    err = ipc_endpoint_lookup("ipc_test_stale_gen", &old_client);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err != CS_OK) {
+        ipc_cap_release(owner);
+        return;
+    }
+
+    uint64_t v = 0x55aa55aaull;
+    uint64_t out = 0;
+    TEST_CHECK_EQ_U(ctx, ipc_call(old_client, 1, &v, sizeof(v), &out, sizeof(out)), CS_OK);
+
+    // Releasing the owner destroys the endpoint and bumps its generation.
+    TEST_CHECK_EQ_U(ctx, ipc_cap_release(owner), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_call(old_client, 1, &v, sizeof(v), &out, sizeof(out)), CS_DNE);
+
+    // Recreate the same endpoint name; the still-held old client cap must stay
+    // stale even if the endpoint slot/name is reused.
+    ipc_cap_t new_owner = IPC_CAP_INVALID;
+    ipc_cap_t new_client = IPC_CAP_INVALID;
+    err = ipc_endpoint_create("ipc_test_stale_gen", test_dispatch,
+                              (uint32_t)(sizeof(test_dispatch) / sizeof(test_dispatch[0])),
+                              &ping_count, &new_owner);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err != CS_OK) {
+        ipc_cap_release(old_client);
+        return;
+    }
+
+    TEST_CHECK_EQ_U(ctx, ipc_call(old_client, 1, &v, sizeof(v), &out, sizeof(out)), CS_DNE);
+    // old_client + new_owner are both held in the task table.
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), base_caps + 2);
+
+    err = ipc_endpoint_lookup("ipc_test_stale_gen", &new_client);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err != CS_OK) {
+        ipc_cap_release(old_client);
+        ipc_cap_release(new_owner);
+        return;
+    }
+    TEST_CHECK_EQ_U(ctx, ipc_call(new_client, 1, &v, sizeof(v), &out, sizeof(out)), CS_OK);
+    TEST_CHECK_EQ_U(ctx, out, v);
+
+    // The stale client cap can still be released independently.
+    TEST_CHECK_EQ_U(ctx, ipc_cap_release(old_client), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_cap_release(new_client), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_cap_release(new_owner), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_live_endpoint_count(), base_live);
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), base_caps);
+}
+
+static void test_cap_exhaustion(test_ctx_t *ctx)
+{
+    uint32_t base_caps = ipc_current_task_cap_count();
+    ipc_cap_t owner = IPC_CAP_INVALID;
+
+    cs_error err = ipc_endpoint_create("ipc_test_cap_exhaust", test_dispatch, 1, NULL, &owner);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err != CS_OK)
+        return;
+
+    ipc_cap_t clients[TEST_MAX_CAPS];
+    uint32_t n = 0;
+    ipc_cap_t extra = TEST_INVALID_SENTINEL;
+    while (n < TEST_MAX_CAPS) {
+        err = ipc_endpoint_lookup("ipc_test_cap_exhaust", &extra);
+        if (err != CS_OK)
+            break;
+        TEST_CHECK_NE_U(ctx, extra, IPC_CAP_INVALID);
+        clients[n++] = extra;
+        extra = TEST_INVALID_SENTINEL;
+    }
+
+    // The task capability table is full; the failed lookup must leave out_cap
+    // invalid and must not consume a slot.
+    TEST_CHECK_EQ_U(ctx, err, CS_OUTOFMEM);
+    TEST_CHECK_EQ_U(ctx, extra, IPC_CAP_INVALID);
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), TEST_MAX_CAPS);
+
+    for (uint32_t i = 0; i < n; i++)
+        TEST_CHECK_EQ_U(ctx, ipc_cap_release(clients[i]), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_cap_release(owner), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), base_caps);
+}
+
+static void test_endpoint_exhaustion(test_ctx_t *ctx)
+{
+    uint32_t base_live = ipc_live_endpoint_count();
+    uint32_t base_caps = ipc_current_task_cap_count();
+    ipc_cap_t owners[TEST_MAX_ENDPOINTS];
+    uint32_t n = 0;
+    char name[IPC_MAX_NAME];
+    cs_error err = CS_OK;
+
+    for (uint32_t i = 0; i < TEST_MAX_ENDPOINTS; i++) {
+        make_test_name(name, "ipc_test_epfill_", i);
+        ipc_cap_t cap = TEST_INVALID_SENTINEL;
+        err = ipc_endpoint_create(name, test_dispatch, 1, NULL, &cap);
+        if (err != CS_OK) {
+            // Failed create must not leave a stale handle in out_cap.
+            TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+            break;
+        }
+        TEST_CHECK_NE_U(ctx, cap, IPC_CAP_INVALID);
+        owners[n++] = cap;
+    }
+
+    TEST_CHECK_EQ_U(ctx, err, CS_OUTOFMEM);
+    // In the normal case the endpoint table fills; if this task already held
+    // caps, its cap table may fill first, but either limit reports OUTOFMEM.
+    TEST_CHECK(ctx, ipc_live_endpoint_count() == TEST_MAX_ENDPOINTS ||
+                     ipc_current_task_cap_count() == TEST_MAX_CAPS);
+
+    for (uint32_t i = 0; i < n; i++)
+        TEST_CHECK_EQ_U(ctx, ipc_cap_release(owners[i]), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_live_endpoint_count(), base_live);
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), base_caps);
+}
+
+static void test_out_cap_invalid(test_ctx_t *ctx)
+{
+    ipc_cap_t cap = TEST_INVALID_SENTINEL;
+
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_create(NULL, test_dispatch, 1, NULL, &cap), CS_INVALIDARG);
+    TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+
+    cap = TEST_INVALID_SENTINEL;
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_create("ipc_test_outcap", NULL, 1, NULL, &cap), CS_INVALIDARG);
+    TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+
+    cap = TEST_INVALID_SENTINEL;
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_create("ipc_test_outcap", test_dispatch, 0, NULL, &cap), CS_INVALIDARG);
+    TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+
+    cap = TEST_INVALID_SENTINEL;
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_create("ipc_test_outcap", test_dispatch, IPC_MAX_OPS + 1, NULL, &cap),
+                    CS_INVALIDARG);
+    TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+
+    char longname[IPC_MAX_NAME + 2];
+    memset(longname, 'a', sizeof(longname) - 1);
+    longname[sizeof(longname) - 1] = '\0';
+    cap = TEST_INVALID_SENTINEL;
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_create(longname, test_dispatch, 1, NULL, &cap), CS_INVALIDARG);
+    TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+
+    static const ipc_dispatch_entry_t dup_ops[] = {
+        { .op = 7, .req_size = 0, .rep_size = 0, .handler = ping_handler },
+        { .op = 7, .req_size = 0, .rep_size = 0, .handler = ping_handler },
+    };
+    cap = TEST_INVALID_SENTINEL;
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_create("ipc_test_outcap", dup_ops, 2, NULL, &cap), CS_EXISTS);
+    TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+
+    static const ipc_dispatch_entry_t null_handler_ops[] = {
+        { .op = 8, .req_size = 0, .rep_size = 0, .handler = NULL },
+    };
+    cap = TEST_INVALID_SENTINEL;
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_create("ipc_test_outcap", null_handler_ops, 1, NULL, &cap),
+                    CS_INVALIDARG);
+    TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+
+    // Duplicate endpoint name: create the first one, then fail the second.
+    ipc_cap_t owner = IPC_CAP_INVALID;
+    cs_error err = ipc_endpoint_create("ipc_test_outcap", test_dispatch, 1, NULL, &owner);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err == CS_OK) {
+        cap = TEST_INVALID_SENTINEL;
+        TEST_CHECK_EQ_U(ctx, ipc_endpoint_create("ipc_test_outcap", test_dispatch, 1, NULL, &cap), CS_EXISTS);
+        TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+        TEST_CHECK_EQ_U(ctx, ipc_cap_release(owner), CS_OK);
+    }
+
+    cap = TEST_INVALID_SENTINEL;
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_lookup("ipc_test_missing_outcap", &cap), CS_DNE);
+    TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+
+    cap = TEST_INVALID_SENTINEL;
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_lookup(longname, &cap), CS_DNE);
+    TEST_CHECK_EQ_U(ctx, cap, IPC_CAP_INVALID);
+}
+
+static void test_diagnostics(test_ctx_t *ctx)
+{
+    uint32_t base_live = ipc_live_endpoint_count();
+    uint32_t base_caps = ipc_current_task_cap_count();
+    ipc_cap_t owner = IPC_CAP_INVALID;
+    ipc_cap_t client = IPC_CAP_INVALID;
+
+    cs_error err = ipc_endpoint_create("ipc_test_diag", test_dispatch, 1, NULL, &owner);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err != CS_OK)
+        return;
+
+    TEST_CHECK_EQ_U(ctx, ipc_live_endpoint_count(), base_live + 1);
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), base_caps + 1);
+
+    err = ipc_endpoint_lookup("ipc_test_diag", &client);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err != CS_OK) {
+        ipc_cap_release(owner);
+        return;
+    }
+    TEST_CHECK_EQ_U(ctx, ipc_live_endpoint_count(), base_live + 1);
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), base_caps + 2);
+
+    TEST_CHECK_EQ_U(ctx, ipc_cap_release(client), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_live_endpoint_count(), base_live + 1);
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), base_caps + 1);
+
+    TEST_CHECK_EQ_U(ctx, ipc_cap_release(owner), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_live_endpoint_count(), base_live);
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), base_caps);
+}
+
+static ipc_cap_t g_self_release_owner = IPC_CAP_INVALID;
+
+static cs_error self_release_handler(void *ctx, const void *req, uint32_t req_len, void *rep, uint32_t rep_len)
+{
+    (void)ctx;
+    (void)req;
+    (void)rep;
+    if (req_len != 0 || rep_len != 0)
+        return CS_INVALIDARG;
+    // Releasing the endpoint's own owner cap from inside its handler must not
+    // deadlock waiting for itself; cleanup is deferred to the call epilogue.
+    return ipc_cap_release(g_self_release_owner);
+}
+
+static const ipc_dispatch_entry_t self_release_dispatch[] = {
+    { .op = 1, .req_size = 0, .rep_size = 0, .handler = self_release_handler },
+};
+
+static void test_self_release(test_ctx_t *ctx)
+{
+    uint32_t base_live = ipc_live_endpoint_count();
+    uint32_t base_caps = ipc_current_task_cap_count();
+
+    cs_error err = ipc_endpoint_create("ipc_test_self_release", self_release_dispatch, 1, NULL,
+                                       &g_self_release_owner);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err != CS_OK)
+        return;
+
+    err = ipc_call(g_self_release_owner, 1, NULL, 0, NULL, 0);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_live_endpoint_count(), base_live);
+    TEST_CHECK_EQ_U(ctx, ipc_current_task_cap_count(), base_caps);
+
+    ipc_cap_t stale = TEST_INVALID_SENTINEL;
+    TEST_CHECK_EQ_U(ctx, ipc_endpoint_lookup("ipc_test_self_release", &stale), CS_DNE);
+    TEST_CHECK_EQ_U(ctx, stale, IPC_CAP_INVALID);
+    g_self_release_owner = IPC_CAP_INVALID;
+}
+
+
 // ---- Generated dispatchgen interface test -----------------------------------
 //
 // Exercises the real generated header/source: server handlers are referenced
@@ -342,5 +637,11 @@ void sysipc_register_tests(void)
     REGISTER("roundtrip", test_roundtrip);
     REGISTER("rejections", test_rejections);
     REGISTER("nested_reentry", test_nested_reentry);
+    REGISTER("stale_generation", test_stale_generation);
+    REGISTER("cap_exhaustion", test_cap_exhaustion);
+    REGISTER("endpoint_exhaustion", test_endpoint_exhaustion);
+    REGISTER("out_cap_invalid", test_out_cap_invalid);
+    REGISTER("diagnostics", test_diagnostics);
+    REGISTER("self_release", test_self_release);
     REGISTER("generated_dispatch", test_generated_dispatch);
 }

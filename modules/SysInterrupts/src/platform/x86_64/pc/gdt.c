@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stddef.h>
+#include <string.h>
 #include <types.h>
 
 #include "elf.h"
@@ -89,8 +90,16 @@ int gdt_init()
 
     if (gdt == NULL)
         gdt = (TLS tls_gdt_t *)intr_tls_alloc(sizeof(tls_gdt_t));
+    if (gdt == NULL)
+        PANIC("[SysInterrupts] Failed to allocate per-core GDT state.");
     gdt->gdt = malloc(GDT_ENTRY_COUNT * sizeof(gdt_t));
     gdt->tss = malloc(sizeof(tss_struct_t));
+    if (gdt->gdt == NULL || gdt->tss == NULL)
+        PANIC("[SysInterrupts] Failed to allocate GDT/TSS.");
+    memset(gdt->gdt, 0, GDT_ENTRY_COUNT * sizeof(gdt_t));
+    memset((void *)(uintptr_t)gdt->tss, 0, sizeof(tss_struct_t));
+    // Put the I/O map base past the TSS limit so ring3 has no I/O bitmap.
+    gdt->tss->iomap = (uint16_t)sizeof(tss_struct_t);
 
     //Dedicated per-core fault stacks (Interrupt Stack Table). The IDT routes
     //fatal CPU exceptions here so the handler runs on a known-good stack even
@@ -102,10 +111,12 @@ int gdt_init()
     //        clean, separate stack and can report "DOUBLE FAULT" instead of
     //        clobbering its own frame.
 #define IST_STACK_LEN 16384
-    gdt->tss->ist1 = (uint64_t)malloc(IST_STACK_LEN) + IST_STACK_LEN;
-    gdt->tss->ist2 = (uint64_t)malloc(IST_STACK_LEN) + IST_STACK_LEN;
-    if (gdt->tss->ist1 == IST_STACK_LEN || gdt->tss->ist2 == IST_STACK_LEN)
+    uint8_t *ist1 = malloc(IST_STACK_LEN);
+    uint8_t *ist2 = malloc(IST_STACK_LEN);
+    if (ist1 == NULL || ist2 == NULL)
         PANIC("[SysInterrupts] Failed to allocate IST fault stacks.");
+    gdt->tss->ist1 = (uint64_t)ist1 + IST_STACK_LEN;
+    gdt->tss->ist2 = (uint64_t)ist2 + IST_STACK_LEN;
 
     gdt_t *gdt_lcl = gdt->gdt;
     gdt_setentry(&gdt_lcl[0], 0, 0, 0, 0);

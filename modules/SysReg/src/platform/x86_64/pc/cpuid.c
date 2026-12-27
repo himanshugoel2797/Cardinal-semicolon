@@ -91,12 +91,13 @@ static uint32_t cache_line_size = 0;
 static void CPUID_RequestInfo(uint32_t page, uint32_t idx, uint32_t *eax,
                               uint32_t *ebx, uint32_t *ecx, uint32_t *edx)
 {
+    // EAX/ECX are inputs and outputs; EBX/EDX are pure outputs.  Do not read
+    // the caller's *ebx/*edx (they may be uninitialised) and declare all four
+    // as outputs explicitly.
+    uint32_t ax = page, bx = 0, cx = idx, dx = 0;
 
-    uint32_t ax = page, bx = *ebx, cx = idx, dx = *edx;
-
-    __asm__ volatile("cpuid\n\t"
-                     : "=a"(ax), "=b"(bx), "=c"(cx), "=d"(dx)
-                     : "a"(ax), "c"(cx));
+    __asm__ volatile("cpuid"
+                     : "+a"(ax), "=b"(bx), "+c"(cx), "=d"(dx));
 
     *eax = ax;
     *ebx = bx;
@@ -111,10 +112,12 @@ int add_cpuid()
 #define MANUFACT_AMD 1
 #define MANUFACT_INTEL 2
     int cpu_manufacturer = 0;
+    uint32_t max_basic = 0, max_ext = 0;
 
     // Processor manufacturer identification string
     {
         CPUID_RequestInfo(0, 0, &eax, &ebx, &ecx, &edx);
+        max_basic = eax;
 
         char proc_str[13];
         proc_str[12] = 0;
@@ -127,6 +130,12 @@ int add_cpuid()
         else if (strcmp(proc_str, "AuthenticAMD") == 0)
             cpu_manufacturer = MANUFACT_AMD;
 
+        // Highest extended leaf (only meaningful if it reports the extended
+        // range; otherwise unsupported extended queries return leaf-0 data).
+        CPUID_RequestInfo(0x80000000, 0, &eax, &ebx, &ecx, &edx);
+        if (eax >= 0x80000000)
+            max_ext = eax;
+
         if (registry_addkey_str("HW/PROC", "IDENT_STR", proc_str) !=
             CS_OK)
             return -1;
@@ -138,17 +147,22 @@ int add_cpuid()
 
     // Processor model identification
     {
-        CPUID_RequestInfo(1, 0, &eax, &ebx, &ecx, &edx);
+        eax = ebx = ecx = edx = 0;
+        if (max_basic >= 1)
+            CPUID_RequestInfo(1, 0, &eax, &ebx, &ecx, &edx);
         uint32_t stepping = eax & 0x0F;
-        uint32_t model = (eax & 0xF0) >> 4;
-        uint32_t family = (eax & 0xF00) >> 8;
-        uint32_t processor_type = (eax & 0xF000) >> 12;
+        uint32_t base_model = (eax >> 4) & 0x0F;
+        uint32_t base_family = (eax >> 8) & 0x0F;
+        uint32_t processor_type = (eax >> 12) & 0x0F;
+        uint32_t ext_model = (eax >> 16) & 0x0F;
+        uint32_t ext_family = (eax >> 20) & 0xFF;
+        uint32_t family = base_family;
+        uint32_t model = base_model;
 
-        if (family == 15)
-        {
-            family += (eax & 0xFF00000) >> 20;
-            model = model | ((eax & 0xF0000) >> 12);
-        }
+        if (base_family == 0x0F)
+            family += ext_family;
+        if (base_family == 0x06 || base_family == 0x0F)
+            model |= (ext_model << 4);
 
         if (registry_addkey_uint("HW/PROC", "STEPPING", stepping) !=
             CS_OK)
@@ -176,16 +190,22 @@ int add_cpuid()
         {
 
             //APIC frequency is the Bus frequency by default
-            CPUID_RequestInfo(0x16, 0, &eax, &ebx, &ecx, &edx);
-            uint32_t apic_rate = ecx & 0xFFFF;
+            uint32_t apic_rate = 0;
+            if (max_basic >= 0x16) {
+                CPUID_RequestInfo(0x16, 0, &eax, &ebx, &ecx, &edx);
+                apic_rate = ecx & 0xFFFF;
+            }
 
-            CPUID_RequestInfo(0x15, 0, &eax, &ebx, &ecx, &edx);
-            uint32_t ratio_denom = eax;
-            uint32_t ratio_numer = ebx;
-            uint32_t clock_freq = ecx;
-            uint32_t tsc_rate = 0;
+            uint32_t ratio_denom = 0, ratio_numer = 0, clock_freq = 0;
+            if (max_basic >= 0x15) {
+                CPUID_RequestInfo(0x15, 0, &eax, &ebx, &ecx, &edx);
+                ratio_denom = eax;
+                ratio_numer = ebx;
+                clock_freq = ecx;
+            }
+            uint64_t tsc_rate = 0;
             if (ratio_denom != 0)
-                tsc_rate = (clock_freq * ratio_numer) / ratio_denom;
+                tsc_rate = ((uint64_t)clock_freq * ratio_numer) / ratio_denom;
 
             //Use the processor identification to configure special information, like APIC clock rates
             switch (cpu_manufacturer)
@@ -204,7 +224,7 @@ int add_cpuid()
                 if (apic_rate == 0)
                     apic_rate = 100;
 
-                if (registry_addkey_uint("HW/PROC", "APIC_FREQ", apic_rate * 1000 * 1000) != CS_OK)
+                if (registry_addkey_uint("HW/PROC", "APIC_FREQ", (uint64_t)apic_rate * 1000 * 1000) != CS_OK)
                     return -1;
             }
             break;
@@ -253,7 +273,7 @@ int add_cpuid()
                         apic_rate = 24;
                         break;
                     }
-                if (registry_addkey_uint("HW/PROC", "APIC_FREQ", apic_rate * 1000 * 1000) != CS_OK)
+                if (registry_addkey_uint("HW/PROC", "APIC_FREQ", (uint64_t)apic_rate * 1000 * 1000) != CS_OK)
                     return -1;
             }
             break;
@@ -269,7 +289,9 @@ int add_cpuid()
 
     // Memory information
     {
-        CPUID_RequestInfo(2, 0, &eax, &ebx, &ecx, &edx);
+        eax = ebx = ecx = edx = 0;
+        if (max_basic >= 2)
+            CPUID_RequestInfo(2, 0, &eax, &ebx, &ecx, &edx);
         uint32_t phys_bits = (eax & 0xFF);
         uint32_t virt_bits = (eax >> 8) & 0xFF;
 
@@ -283,7 +305,7 @@ int add_cpuid()
     }
 
     // Determine initial cache parameters to configure the page allocator
-    {
+    if (max_basic >= 4) {
         uint32_t cache_idx = 0, cache_type, cache_level, apic_id_cnt, thread_cnt,
                  line_size, associativity, partition_cnt, set_cnt;
         bool fully_associative;
@@ -333,12 +355,16 @@ int add_cpuid()
 
     {
         //Get descriptors
-        CPUID_RequestInfo(2, 0, &eax, &ebx, &ecx, &edx);
+        eax = ebx = ecx = edx = 0;
+        if (max_basic >= 2)
+            CPUID_RequestInfo(2, 0, &eax, &ebx, &ecx, &edx);
         //__asm__("hlt" :: "a"(eax), "b"(ebx), "c"(ecx), "d"(edx));
     }
 
     {
-        CPUID_RequestInfo(7, 0, &eax, &ebx, &ecx, &edx);
+        eax = ebx = ecx = edx = 0;
+        if (max_basic >= 7)
+            CPUID_RequestInfo(7, 0, &eax, &ebx, &ecx, &edx);
 
         //SMEP
         bool smep = (ebx >> 7) & 1;
@@ -354,7 +380,9 @@ int add_cpuid()
     }
 
     {
-        CPUID_RequestInfo(0x80000001, 0, &eax, &ebx, &ecx, &edx);
+        eax = ebx = ecx = edx = 0;
+        if (max_ext >= 0x80000001)
+            CPUID_RequestInfo(0x80000001, 0, &eax, &ebx, &ecx, &edx);
 
         //1GB pages
         bool gibibyte_pages = (edx >> 26) & 1;
@@ -364,7 +392,9 @@ int add_cpuid()
     }
 
     {
-        CPUID_RequestInfo(0x80000007, 0, &eax, &ebx, &ecx, &edx);
+        eax = ebx = ecx = edx = 0;
+        if (max_ext >= 0x80000007)
+            CPUID_RequestInfo(0x80000007, 0, &eax, &ebx, &ecx, &edx);
 
         bool tsc_invar = (edx & (1 << 8));
         if (registry_addkey_bool("HW/PROC", "TSC_INVARIANT", tsc_invar) != CS_OK)
@@ -372,7 +402,9 @@ int add_cpuid()
     }
 
     {
-        CPUID_RequestInfo(0x1, 0, &eax, &ebx, &ecx, &edx);
+        eax = ebx = ecx = edx = 0;
+        if (max_basic >= 1)
+            CPUID_RequestInfo(0x1, 0, &eax, &ebx, &ecx, &edx);
 
         //x2APIC
         bool x2apic = (ecx >> 21) & 1;
@@ -388,7 +420,9 @@ int add_cpuid()
     }
 
     {
-        CPUID_RequestInfo(0x0d, 0, &eax, &ebx, &ecx, &edx);
+        eax = ebx = ecx = edx = 0;
+        if (max_basic >= 0x0d)
+            CPUID_RequestInfo(0x0d, 0, &eax, &ebx, &ecx, &edx);
 
         if (registry_addkey_uint("HW/PROC", "XSAVE_SZ", ecx) != CS_OK)
             return -1;

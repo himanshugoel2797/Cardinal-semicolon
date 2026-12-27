@@ -11,6 +11,7 @@
 #include "boot_information.h"
 
 #include <cardinal/boot_info.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
@@ -36,6 +37,9 @@ void ParseAndSaveBootInformation(void *boot_info, uint32_t magic) {
     if (magic != MULTIBOOT2_BOOTLOADER_MAGIC)
         PANIC("Multiboot2 magic number check failed.");
 
+    if (boot_info == NULL)
+        PANIC("Multiboot2 boot information is NULL.");
+
     kernel_start_phys = (uint64_t)(&_region_kernel_start_);
     kernel_end_phys = (uint64_t)(&_region_kernel_end_);
 
@@ -44,66 +48,103 @@ void ParseAndSaveBootInformation(void *boot_info, uint32_t magic) {
 
     memset(&bootInfo, 0, sizeof(CardinalBootInfo));
 
-    uint32_t s = 0;
+    if (total_size < sizeof(struct multiboot_tag)) {
+        return;
+    }
 
-    for (uint32_t i = 8; i < total_size;) {
-        //DEBUG_PRINT("Hello World00\r\n");
-        uint32_t val = *(uint32_t *)&hdr_8[i];
-        //print_uint64(val);
-        //DEBUG_PRINT("Hello World0\r\n");
+    for (uint32_t i = sizeof(uint32_t) * 2; i < total_size;) {
+        if (total_size - i < sizeof(struct multiboot_tag))
+            break;
+
+        struct multiboot_tag *tag = (struct multiboot_tag *)&hdr_8[i];
+        uint32_t val = tag->type;
+        uint32_t tag_size = tag->size;
+
+        if (tag_size < sizeof(struct multiboot_tag) ||
+            tag_size > total_size - i)
+            break;
+
         switch (val) {
         case MULTIBOOT_TAG_TYPE_MMAP: {
             DEBUG_PRINT("MMap Found!\r\n");
+
+            if (tag_size < sizeof(multiboot_tag_mmap))
+                break;
+
             multiboot_tag_mmap *mmap = (multiboot_tag_mmap *)&hdr_8[i];
-            int entryCount = (mmap->size - 16) / mmap->entry_size;
-            CardinalMemMap *map =
-                malloc(sizeof(CardinalMemMap) * (entryCount) );
+            if (mmap->entry_size < sizeof(multiboot_memory_map_t))
+                break;
+
+            uint32_t data_size =
+                tag_size - (uint32_t)sizeof(multiboot_tag_mmap);
+            uint32_t entryCount = data_size / mmap->entry_size;
+
+            CardinalMemMap *map = NULL;
+            if (entryCount > 0) {
+                if ((size_t)entryCount >
+                    (size_t)-1 / sizeof(CardinalMemMap))
+                    PANIC("Multiboot memory map too large.");
+                map = malloc(sizeof(CardinalMemMap) * (size_t)entryCount);
+                if (map == NULL)
+                    PANIC("Failed to allocate multiboot memory map.");
+                memset(map, 0, sizeof(CardinalMemMap) * (size_t)entryCount);
+            }
 
             uint32_t mmap_entry = 0;
-            for (uint32_t j = 0; j < (mmap->size - 16); j += mmap->entry_size) {
+            for (uint32_t e = 0; e < entryCount; e++) {
                 multiboot_memory_map_t *mmap_e =
-                    (multiboot_memory_map_t *)((uint8_t *)mmap->entries + j);
+                    (multiboot_memory_map_t *)((uint8_t *)mmap->entries +
+                                               (size_t)e * mmap->entry_size);
 
-                if(mmap_e->type == MULTIBOOT_MEMORY_AVAILABLE)
-                    bootInfo.MemorySize += mmap_e->len;
+                uint64_t addr = mmap_e->addr;
+                uint64_t len = mmap_e->len;
+                uint32_t type = mmap_e->type;
 
                 //Check the address range and insert a split if necessary
                 //Reserve everything below 2M
-                if (mmap_e->addr < MiB(2)) {
-                    uint64_t diff = MiB(2) - mmap_e->addr;
-                    if(diff >= mmap_e->len) {
+                if (addr < MiB(2)) {
+                    uint64_t diff = MiB(2) - addr;
+                    if (diff >= len) {
                         //skip this entry
                         continue;
                     }
 
-                    mmap_e->addr += diff;
-                    mmap_e->len -= diff;
+                    addr += diff;
+                    len -= diff;
                 }
 
                 //Reserve kernel memory
-                if (mmap_e->addr >= kernel_start_phys) {
-                    uint64_t diff = kernel_end_phys - mmap_e->addr;
-                    if (mmap_e->addr + mmap_e->len < kernel_end_phys)
-                        continue;   //Skip this entry
+                if (addr >= kernel_start_phys && addr < kernel_end_phys) {
+                    uint64_t diff = kernel_end_phys - addr;
+                    if (len <= diff)
+                        continue; //Skip this entry
 
-                    if(mmap_e->addr < kernel_end_phys) {
-                        mmap_e->addr += diff;
-                        mmap_e->len -= diff;
-                    }
+                    addr += diff;
+                    len -= diff;
                 }
 
-                map[mmap_entry].addr = mmap_e->addr;
-                map[mmap_entry].len = mmap_e->len;
-                map[mmap_entry].type = (CardinalMemoryRegionType)mmap_e->type;
+                if (len == 0)
+                    continue;
+
+                if (type == MULTIBOOT_MEMORY_AVAILABLE)
+                    bootInfo.MemorySize += len;
+
+                map[mmap_entry].addr = addr;
+                map[mmap_entry].len = len;
+                map[mmap_entry].type = (CardinalMemoryRegionType)type;
                 mmap_entry++;
             }
 
             bootInfo.CardinalMemoryMap = map;
-            bootInfo.CardinalMemoryMapCount = entryCount;
+            bootInfo.CardinalMemoryMapCount = mmap_entry;
         }
         break;
         case MULTIBOOT_TAG_TYPE_FRAMEBUFFER: {
             DEBUG_PRINT("Framebuffer Found!\r\n");
+
+            if (tag_size < sizeof(struct multiboot_tag_framebuffer_common))
+                break;
+
             multiboot_tag_framebuffer *framebuffer =
                 (multiboot_tag_framebuffer *)&hdr_8[i];
             bootInfo.FramebufferAddress = framebuffer->common.framebuffer_addr;
@@ -112,20 +153,41 @@ void ParseAndSaveBootInformation(void *boot_info, uint32_t magic) {
             bootInfo.FramebufferHeight = framebuffer->common.framebuffer_height;
             bootInfo.FramebufferBPP = framebuffer->common.framebuffer_bpp;
 
-            bootInfo.FramebufferRedFieldPosition =
-                framebuffer->framebuffer_red_field_position;
-            bootInfo.FramebufferRedMaskSize = framebuffer->framebuffer_red_mask_size;
-            bootInfo.FramebufferGreenFieldPosition =
-                framebuffer->framebuffer_green_field_position;
-            bootInfo.FramebufferGreenMaskSize = framebuffer->framebuffer_green_mask_size;
-            bootInfo.FramebufferBlueFieldPosition =
-                framebuffer->framebuffer_blue_field_position;
-            bootInfo.FramebufferBlueMaskSize = framebuffer->framebuffer_blue_mask_size;
+            // RGB colour field descriptors follow the common header.
+            if (tag_size >=
+                sizeof(struct multiboot_tag_framebuffer_common) + 6) {
+                bootInfo.FramebufferRedFieldPosition =
+                    framebuffer->framebuffer_red_field_position;
+                bootInfo.FramebufferRedMaskSize =
+                    framebuffer->framebuffer_red_mask_size;
+                bootInfo.FramebufferGreenFieldPosition =
+                    framebuffer->framebuffer_green_field_position;
+                bootInfo.FramebufferGreenMaskSize =
+                    framebuffer->framebuffer_green_mask_size;
+                bootInfo.FramebufferBlueFieldPosition =
+                    framebuffer->framebuffer_blue_field_position;
+                bootInfo.FramebufferBlueMaskSize =
+                    framebuffer->framebuffer_blue_mask_size;
+            }
         }
         break;
         case MULTIBOOT_TAG_TYPE_ELF_SECTIONS: {
             DEBUG_PRINT("Elf Info Found!\r\n");
-            multiboot_tag_elf_sections *elf = (multiboot_tag_elf_sections *)&hdr_8[i];
+
+            if (tag_size < sizeof(multiboot_tag_elf_sections))
+                break;
+
+            multiboot_tag_elf_sections *elf =
+                (multiboot_tag_elf_sections *)&hdr_8[i];
+            if (elf->num > 0) {
+                uint32_t remaining =
+                    tag_size - (uint32_t)sizeof(multiboot_tag_elf_sections);
+                if (elf->entsize == 0 ||
+                    (uint64_t)elf->num >
+                        (uint64_t)remaining / elf->entsize)
+                    break;
+            }
+
             bootInfo.elf_shdr_type = elf->type;
             bootInfo.elf_shdr_size = elf->size;
             bootInfo.elf_shdr_num = elf->num;
@@ -137,23 +199,50 @@ void ParseAndSaveBootInformation(void *boot_info, uint32_t magic) {
         case MULTIBOOT_TAG_TYPE_ACPI_OLD:
         case MULTIBOOT_TAG_TYPE_ACPI_NEW: {
             DEBUG_PRINT("RSDP Found!\r\n");
-            multiboot_tag_new_acpi *acpi = (multiboot_tag_new_acpi *)&hdr_8[i];
+
+            if (tag_size < sizeof(multiboot_tag_new_acpi))
+                break;
+
+            multiboot_tag_new_acpi *acpi =
+                (multiboot_tag_new_acpi *)&hdr_8[i];
             bootInfo.RSDPAddress = (uint64_t)acpi->rsdp;
         }
         break;
         case MULTIBOOT_TAG_TYPE_MODULE: {
             DEBUG_PRINT("Module Found!\r\n");
-            multiboot_tag_module *module = (multiboot_tag_module *)&hdr_8[i];
+
+            if (tag_size < sizeof(multiboot_tag_module))
+                break;
+
+            multiboot_tag_module *module =
+                (multiboot_tag_module *)&hdr_8[i];
+            if (module->mod_end < module->mod_start)
+                break;
+
             bootInfo.InitrdStartAddress = (uint64_t)module->mod_start;
             bootInfo.InitrdPhysStartAddress = (uint64_t)module->mod_start;
-            bootInfo.InitrdLength = (uint64_t)(module->mod_end - module->mod_start);
+            bootInfo.InitrdLength =
+                (uint64_t)(module->mod_end - module->mod_start);
         }
         break;
         case MULTIBOOT_TAG_TYPE_CMDLINE: {
             DEBUG_PRINT("CMDLINE Found!\r\n");
-            struct multiboot_tag_string *cmd = (struct multiboot_tag_string *)&hdr_8[i];
-            // bootInfo was memset to 0, so Cmdline starts NUL-terminated/empty.
-            strncpy(bootInfo.Cmdline, cmd->string, sizeof(bootInfo.Cmdline) - 1);
+
+            if (tag_size < sizeof(struct multiboot_tag_string))
+                break;
+
+            struct multiboot_tag_string *cmd =
+                (struct multiboot_tag_string *)&hdr_8[i];
+            size_t max_len =
+                tag_size - (uint32_t)sizeof(struct multiboot_tag_string);
+            size_t copy_len = 0;
+            while (copy_len < max_len && cmd->string[copy_len] != '\0')
+                copy_len++;
+            if (copy_len >= sizeof(bootInfo.Cmdline))
+                copy_len = sizeof(bootInfo.Cmdline) - 1;
+            if (copy_len > 0)
+                memcpy(bootInfo.Cmdline, cmd->string, copy_len);
+            bootInfo.Cmdline[copy_len] = '\0';
         }
         break;
         case MULTIBOOT_TAG_TYPE_BOOT_LOADER_NAME:
@@ -161,8 +250,7 @@ void ParseAndSaveBootInformation(void *boot_info, uint32_t magic) {
             break;
         case MULTIBOOT_TAG_TYPE_END:
             DEBUG_PRINT("End Found!\r\n");
-            i += total_size;   //We're done, exit the loop
-            break;
+            return;
         default:{
             char c_[5];
             c_[0] = "0123456789ABCDEF"[(val >> 12) & 0xf];
@@ -176,10 +264,11 @@ void ParseAndSaveBootInformation(void *boot_info, uint32_t magic) {
         }
             break;
         }
-        s = *(uint32_t *)(&hdr_8[i + 4]);
-        if (s % 8)
-            s += 8 - (s % 8);
-        i += s;
+
+        uint64_t next = ((uint64_t)i + tag_size + 7u) & ~(uint64_t)7u;
+        if (next > total_size)
+            break;
+        i = (uint32_t)next;
     }
 }
 

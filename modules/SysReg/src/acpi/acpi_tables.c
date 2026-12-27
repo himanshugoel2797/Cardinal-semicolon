@@ -22,30 +22,48 @@
 
 #include "elf.h"
 
+#define ACPI_MAP_SIZE MiB(2)
+
 static intptr_t (*vmem_phystovirt_ptr)(intptr_t, size_t, int);
 static RSDPDescriptor20 *rsdp;
 
+static void *acpi_map_phys(uint64_t phys)
+{
+    if (phys == 0 || vmem_phystovirt_ptr == NULL)
+        return NULL;
+    intptr_t v = vmem_phystovirt_ptr((intptr_t)phys, ACPI_MAP_SIZE, vmem_flags_cachewriteback);
+    if (v == 0 || v == (intptr_t)-1)
+        return NULL;
+    return (void *)v;
+}
+
 bool ACPITables_ValidateChecksum(ACPISDTHeader *header)
 {
+    if (header == NULL)
+        return false;
+    if (header->Length < (uint32_t)sizeof(ACPISDTHeader) || header->Length > (uint32_t)ACPI_MAP_SIZE)
+        return false;
+
     uint8_t sum = 0;
     for (uint32_t i = 0; i < header->Length; i++)
-    {
         sum += ((char *)header)[i];
-    }
 
     return sum == 0;
 }
 
 void *ACPITables_FindTable(const char *table_name)
 {
-    if (rsdp == NULL)
+    if (rsdp == NULL || table_name == NULL || vmem_phystovirt_ptr == NULL)
         return NULL;
 
     if (rsdp->firstPart.Revision != ACPI_VERSION_1 && rsdp->XsdtAddress)
     {
-        XSDT *xsdt = (XSDT *)vmem_phystovirt_ptr((intptr_t)rsdp->XsdtAddress, MiB(2), vmem_flags_cachewriteback);
-        if (!ACPITables_ValidateChecksum((ACPISDTHeader *)xsdt))
-            return (void *)-1;
+        XSDT *xsdt = (XSDT *)acpi_map_phys(rsdp->XsdtAddress);
+        if (xsdt == NULL)
+            return NULL;
+        if (memcmp(xsdt->h.Signature, "XSDT", 4) != 0 ||
+            !ACPITables_ValidateChecksum(&xsdt->h))
+            return NULL;
 
         int entries = XSDT_GET_POINTER_COUNT((xsdt->h));
 
@@ -53,41 +71,46 @@ void *ACPITables_FindTable(const char *table_name)
         {
             if (xsdt->PointerToOtherSDT[i] == 0)
                 continue;
-            ACPISDTHeader *h = (ACPISDTHeader *)vmem_phystovirt_ptr((intptr_t)xsdt->PointerToOtherSDT[i], MiB(2), vmem_flags_cachewriteback);
-            char tmp_table_name[5];
-            tmp_table_name[4] = 0;
-            tmp_table_name[0] = h->Signature[0];
-            tmp_table_name[1] = h->Signature[1];
-            tmp_table_name[2] = h->Signature[2];
-            tmp_table_name[3] = h->Signature[3];
-            if (!memcmp(h->Signature, table_name, 4) && ACPITables_ValidateChecksum(h))
-            {
+            ACPISDTHeader *h = (ACPISDTHeader *)acpi_map_phys(xsdt->PointerToOtherSDT[i]);
+            if (h == NULL)
+                continue;
+            if (!ACPITables_ValidateChecksum(h))
+                continue;
+            if (!memcmp(h->Signature, table_name, 4))
                 return (void *)h;
-            }
         }
     }
-    else if ((rsdp->firstPart.Revision == ACPI_VERSION_1) | (!rsdp->XsdtAddress))
+    else
     {
-        RSDT *rsdt = (RSDT *)vmem_phystovirt_ptr((intptr_t)rsdp->firstPart.RsdtAddress, MiB(2), vmem_flags_cachewriteback);
-        if (!ACPITables_ValidateChecksum((ACPISDTHeader *)rsdt))
+        if (rsdp->firstPart.RsdtAddress == 0)
+            return NULL;
+        RSDT *rsdt = (RSDT *)acpi_map_phys(rsdp->firstPart.RsdtAddress);
+        if (rsdt == NULL)
+            return NULL;
+        if (memcmp(rsdt->h.Signature, "RSDT", 4) != 0 ||
+            !ACPITables_ValidateChecksum(&rsdt->h))
             return NULL;
 
         int entries = RSDT_GET_POINTER_COUNT((rsdt->h));
 
         for (int i = 0; i < entries; i++)
         {
-            ACPISDTHeader *h = (ACPISDTHeader *)vmem_phystovirt_ptr((intptr_t)rsdt->PointerToOtherSDT[i], MiB(2), vmem_flags_cachewriteback);
-            if (!memcmp(h->Signature, table_name, 4) && ACPITables_ValidateChecksum(h))
-            {
+            if (rsdt->PointerToOtherSDT[i] == 0)
+                continue;
+            ACPISDTHeader *h = (ACPISDTHeader *)acpi_map_phys(rsdt->PointerToOtherSDT[i]);
+            if (h == NULL)
+                continue;
+            if (!ACPITables_ValidateChecksum(h))
+                continue;
+            if (!memcmp(h->Signature, table_name, 4))
                 return (void *)h;
-            }
         }
     }
 
     return NULL;
 }
 
-static int save_lapic(uint32_t idx, MADT_EntryLAPIC *lapic)
+static int save_lapic(uint32_t idx, uint32_t processor_id, uint32_t apic_id)
 {
     char idx_str[10] = "";
     char key_str[256] = "HW/LAPIC/";
@@ -96,10 +119,10 @@ static int save_lapic(uint32_t idx, MADT_EntryLAPIC *lapic)
     if (registry_createdirectory("HW/LAPIC", idx_str) != CS_OK)
         return -26;
 
-    if (registry_addkey_uint(key_idx, "PROCESSOR ID", lapic->processor_id) != CS_OK)
+    if (registry_addkey_uint(key_idx, "PROCESSOR ID", processor_id) != CS_OK)
         return -27;
 
-    if (registry_addkey_uint(key_idx, "APIC ID", lapic->apic_id) != CS_OK)
+    if (registry_addkey_uint(key_idx, "APIC ID", apic_id) != CS_OK)
         return -28;
 
     return 0;
@@ -128,28 +151,42 @@ static int save_ioapic(uint32_t idx, MADT_EntryIOAPIC *ioapic)
 
 static int save_isaovr(uint32_t ioapic_cnt, MADT_EntryISAOVR *isaovr)
 {
-    //Find the appropriate IOAPIC entry and add it to its overrides
-    uint64_t prev_closest_idx = 0;
+    // Find the IOAPIC with the largest GSI base <= the override's GSI.  (The
+    // old code compared the offset against the IOAPIC index and defaulted to
+    // index 0, so multi-IOAPIC systems attached overrides to the wrong chip.)
+    int chosen = -1;
+    uint64_t chosen_base = 0;
+    for (uint32_t i = 0; i < ioapic_cnt; i++)
     {
-        for (uint32_t i = 0; i < ioapic_cnt; i++)
+        char idx_str[10] = "";
+        char key_str[256] = "HW/IOAPIC/";
+        char *key_idx = strncat(key_str, itoa(i, idx_str, 16), 255);
+
+        uint64_t intr_base = 0;
+        if (registry_readkey_uint(key_idx, "GLOBAL_INTR_BASE", &intr_base) != CS_OK)
+            return -15;
+
+        if (intr_base <= isaovr->global_sys_int &&
+            (chosen < 0 || intr_base > chosen_base))
         {
-            char idx_str[10] = "";
-            char key_str[256] = "HW/IOAPIC/";
-            char *key_idx = strncat(key_str, itoa(i, idx_str, 16), 255);
-
-            uint64_t intr_base = 0;
-            if (registry_readkey_uint(key_idx, "GLOBAL_INTR_BASE", &intr_base) != CS_OK)
-                return -15;
-
-            if (isaovr->global_sys_int >= intr_base && (isaovr->global_sys_int - intr_base) <= prev_closest_idx)
-                prev_closest_idx = i;
+            chosen = (int)i;
+            chosen_base = intr_base;
         }
     }
+
+    if (chosen < 0)
+        return -15;
+
+    // Verify the GSI maps to a valid IOAPIC pin (standard IOAPICs expose at
+    // most 24 redirection entries).
+    uint64_t pin = isaovr->global_sys_int - chosen_base;
+    if (pin >= 24)
+        return -15;
 
     char idx_str[10] = "";
     char idx2_str[10] = "";
     char key_str[256] = "HW/IOAPIC/";
-    char *key_idx = strncat(key_str, itoa(prev_closest_idx, idx_str, 16), 255);
+    char *key_idx = strncat(key_str, itoa((uint32_t)chosen, idx_str, 16), 255);
 
     int err = registry_createdirectory(key_idx, "OVERRIDE");
     if (err != CS_OK && err != CS_EXISTS)
@@ -183,28 +220,74 @@ int WEAK print_uint64(uint64_t v, uint8_t base);
 int preinit_acpi()
 {
     intptr_t rsdp_addr = 0;
-    registry_readkey_uint("HW/BOOTINFO", "RSDPADDR", (uint64_t *)&rsdp_addr);
-    RSDPDescriptor20 *l_rsdp = (RSDPDescriptor20 *)rsdp_addr;
+    if (registry_readkey_uint("HW/BOOTINFO", "RSDPADDR", (uint64_t *)&rsdp_addr) != CS_OK ||
+        rsdp_addr == 0)
+        return -1;
 
-    //Copy the rsdp
+    const uint8_t *p = (const uint8_t *)(uintptr_t)rsdp_addr;
+    if (memcmp(p, RSDP_EXPECTED_SIG, 8) != 0)
+        return -1;
+
+    uint8_t sum = 0;
+    for (int i = 0; i < 20; i++)
+        sum = (uint8_t)(sum + p[i]);
+    if (sum != 0)
+        return -1;
+
+    uint8_t revision = p[15];
+    size_t copy_len = 20;
+    if (revision >= ACPI_VERSION_2) {
+        uint32_t len = 0;
+        memcpy(&len, p + 20, sizeof(len));
+        if (len < (uint32_t)sizeof(RSDPDescriptor20) || len > 4096)
+            return -1;
+        sum = 0;
+        for (uint32_t i = 0; i < len; i++)
+            sum = (uint8_t)(sum + p[i]);
+        if (sum != 0)
+            return -1;
+        copy_len = sizeof(RSDPDescriptor20);
+    }
+
+    // Copy only the revision-appropriate prefix; an ACPI 1.0 RSDP is 20 bytes
+    // and must not be read/copied as a 36-byte 2.0 structure.
     rsdp = malloc(sizeof(RSDPDescriptor20));
-    memcpy(rsdp, l_rsdp, sizeof(RSDPDescriptor20));
+    if (rsdp == NULL)
+        return -1;
+    memset(rsdp, 0, sizeof(RSDPDescriptor20));
+    memcpy(rsdp, p, copy_len);
 
     DEBUG_PRINT("RSDP at: ");
-    print_uint64((uint64_t)l_rsdp, 16);
+    print_uint64((uint64_t)(uintptr_t)p, 16);
 
-    DEBUG_PRINT("XSDT at: ");
-    print_uint64((uint64_t)l_rsdp->XsdtAddress, 16);
+    if (revision >= ACPI_VERSION_2) {
+        DEBUG_PRINT("XSDT at: ");
+        print_uint64((uint64_t)rsdp->XsdtAddress, 16);
+    }
 
-    print_hexdump((uint8_t*)l_rsdp, 128);
-    print_hexdump((uint8_t*)rsdp, 128);
+    print_hexdump((uint8_t *)p, (int)copy_len);
+    print_hexdump((uint8_t *)rsdp, (int)copy_len);
 
     return 0;
+}
+
+static bool madt_entry_ok(uint32_t i, uint32_t len, const MADT_EntryHeader *hdr)
+{
+    if (i + (uint32_t)sizeof(MADT_EntryHeader) > len)
+        return false;
+    uint32_t esz = hdr->entry_size;
+    if (esz < (uint32_t)sizeof(MADT_EntryHeader))
+        return false;
+    if (i + esz > len)
+        return false;
+    return true;
 }
 
 int acpi_init()
 {
     vmem_phystovirt_ptr = elf_resolvefunction("vmem_phystovirt");
+    if (vmem_phystovirt_ptr == NULL)
+        return -1;
 
     if (registry_createdirectory("HW", "ACPI") != CS_OK)
         return -1;
@@ -219,8 +302,10 @@ int acpi_init()
         MADT *madt = ACPITables_FindTable(MADT_SIG);
         if (madt == NULL)
             return -4;
+        if (madt->h.Length < (uint32_t)offsetof(MADT, entries))
+            return -4;
 
-        uint32_t len = madt->h.Length - 8 - sizeof(ACPISDTHeader);
+        uint32_t len = madt->h.Length - (uint32_t)offsetof(MADT, entries);
         uint32_t lapic_cnt = 0;
         uint32_t ioapic_cnt = 0;
 
@@ -228,18 +313,46 @@ int acpi_init()
         for (uint32_t i = 0; i < len;)
         {
             MADT_EntryHeader *hdr = (MADT_EntryHeader *)&madt->entries[i];
+            if (!madt_entry_ok(i, len, hdr))
+                return -30;
 
             switch (hdr->type)
             {
             case MADT_LAPIC_ENTRY_TYPE:
             {
-                int err = save_lapic(lapic_cnt++, (MADT_EntryLAPIC *)hdr);
-                if (err != 0)
-                    return err;
+                if ((uint32_t)hdr->entry_size < (uint32_t)sizeof(MADT_EntryLAPIC))
+                    return -30;
+                MADT_EntryLAPIC *lapic = (MADT_EntryLAPIC *)hdr;
+                // Bit 0 is Processor Enabled: disabled LAPICs must not be
+                // recorded, or mp_init will send INIT/SIPI to an absent CPU
+                // and wait forever.
+                if (lapic->flags & 1)
+                {
+                    int err = save_lapic(lapic_cnt++, lapic->processor_id,
+                                         lapic->apic_id);
+                    if (err != 0)
+                        return err;
+                }
+            }
+            break;
+            case MADT_X2APIC_ENTRY_TYPE:
+            {
+                if ((uint32_t)hdr->entry_size < (uint32_t)sizeof(MADT_EntryX2APIC))
+                    return -30;
+                MADT_EntryX2APIC *x2 = (MADT_EntryX2APIC *)hdr;
+                if (x2->flags & 1)
+                {
+                    int err = save_lapic(lapic_cnt++, x2->processor_id,
+                                         x2->x2apic_id);
+                    if (err != 0)
+                        return err;
+                }
             }
             break;
             case MADT_IOAPIC_ENTRY_TYPE:
             {
+                if ((uint32_t)hdr->entry_size < (uint32_t)sizeof(MADT_EntryIOAPIC))
+                    return -30;
                 int err = save_ioapic(ioapic_cnt++, (MADT_EntryIOAPIC *)hdr);
                 if (err != 0)
                     return err;
@@ -248,25 +361,25 @@ int acpi_init()
             }
 
             i += hdr->entry_size;
-            if (hdr->entry_size == 0)
-                i += 8;
         }
 
         //Apply ISA overrides
         for (uint32_t i = 0; i < len;)
         {
             MADT_EntryHeader *hdr = (MADT_EntryHeader *)&madt->entries[i];
+            if (!madt_entry_ok(i, len, hdr))
+                return -30;
 
             if (hdr->type == MADT_ISAOVER_ENTRY_TYPE)
             {
+                if ((uint32_t)hdr->entry_size < (uint32_t)sizeof(MADT_EntryISAOVR))
+                    return -30;
                 int err = save_isaovr(ioapic_cnt, (MADT_EntryISAOVR *)hdr);
                 if (err != 0)
                     return err;
             }
 
             i += hdr->entry_size;
-            if (hdr->entry_size == 0)
-                i += 8;
         }
 
         if (registry_addkey_uint("HW/IOAPIC", "COUNT", ioapic_cnt) != CS_OK)
@@ -278,23 +391,23 @@ int acpi_init()
 
     {
         FADT *fadt = ACPITables_FindTable(FADT_SIG);
+        bool has_8042 = true;
+        if (fadt != NULL && fadt->h.Revision > 1 &&
+            fadt->h.Length >= (uint32_t)(offsetof(FADT, BootArchitectureFlags) +
+                                  sizeof(fadt->BootArchitectureFlags)))
+            has_8042 = (fadt->BootArchitectureFlags & 2) != 0;
 
         if (registry_createdirectory("HW", "FADT") != CS_OK)
             return -7;
 
-        if (fadt->h.Revision > 1) {
-            if (registry_addkey_bool("HW/FADT", "8042", (fadt->BootArchitectureFlags & 2) >> 1) != CS_OK)
-                return -8;
-        } else {
-            if (registry_addkey_bool("HW/FADT", "8042", true) != CS_OK)
-                return -8;
-        }
+        if (registry_addkey_bool("HW/FADT", "8042", has_8042) != CS_OK)
+            return -8;
     }
 
     {
         HPET *hpet = ACPITables_FindTable(HPET_SIG);
 
-        if (hpet != NULL)
+        if (hpet != NULL && hpet->h.Length >= (uint32_t)sizeof(HPET))
         {
             if (registry_createdirectory("HW", "HPET") != CS_OK)
                 return -9;

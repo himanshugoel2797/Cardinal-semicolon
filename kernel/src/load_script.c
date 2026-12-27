@@ -20,7 +20,13 @@ int module_load(char *name)
     if (!Initrd_GetFile(name, &mod_loc, &len))
         PANIC("[Kernel] Failed to find module!");
 
+    if (mod_loc == NULL || len < sizeof(ModuleHeader))
+        PANIC("[Kernel] Invalid module header.");
+
     ModuleHeader *hdr = (ModuleHeader *)mod_loc;
+    if (hdr->uncompressed_len == 0 ||
+        (size_t)hdr->uncompressed_len > len - sizeof(ModuleHeader))
+        PANIC("[Kernel] Invalid module size.");
 
     // elf_load places each section in-place at base + sh_offset and relies on it
     // landing at the alignment the linker assumed -- e.g. .rodata is 16-aligned so
@@ -37,7 +43,7 @@ int module_load(char *name)
     memcpy(elf, hdr->data, hdr->uncompressed_len);
 
     int (*entry_pt)() = NULL;
-    if (elf_load(elf, hdr->uncompressed_len, &entry_pt))
+    if (elf_load(elf, hdr->uncompressed_len, &entry_pt) != 0 || entry_pt == NULL)
         PANIC("[Kernel] Elf load failed.");
 
     char tmp_entry_addr[20];
@@ -60,94 +66,157 @@ void module_user_load(char *name)
     if (!Initrd_GetFile(name, &mod_loc, &len))
         PANIC("[Kernel] Failed to find module!");
 
+    if (mod_loc == NULL || len < sizeof(ModuleHeader))
+        PANIC("[Kernel] Invalid module header.");
+
     // decompress celf's elf section
     ModuleHeader *hdr = (ModuleHeader *)mod_loc;
+    if (hdr->uncompressed_len == 0 ||
+        (size_t)hdr->uncompressed_len > len - sizeof(ModuleHeader))
+        PANIC("[Kernel] Invalid module size.");
+
     void (*task_startnew_user)(void *, size_t) = (void (*)(void *, size_t))elf_resolvefunction("task_startnew_user");
+    if (task_startnew_user == NULL)
+        PANIC("[Kernel] Failed to resolve task_startnew_user.");
     task_startnew_user(hdr->data, hdr->uncompressed_len);
 }
 
 int script_execute(char *load_script, size_t load_len)
 {
+    if (load_script == NULL)
+        return -1;
+    if (load_len > (size_t)((uintptr_t)-1 - (uintptr_t)load_script))
+        return -1;
+
     char name[1024];
-    bool isCRLF = false;
+    const char *cur = load_script;
+    const char *end = load_script + load_len;
 
-    uintptr_t load_script_end = (uintptr_t)(load_script + load_len);
-    while ((uintptr_t)load_script < load_script_end)
+    while (cur < end)
     {
+        const char *line_end = cur;
+        while (line_end < end && *line_end != '\n')
+            line_end++;
 
+        const char *content_end = line_end;
+        if (content_end > cur && *(content_end - 1) == '\r')
+            content_end--;
+
+        size_t line_len = (size_t)(content_end - cur);
         int mode = -1;
+        const char *arg = NULL;
+        size_t arg_len = 0;
 
-        if (strncmp(load_script, "LOAD:", 5) == 0)
+        if (line_len == 0)
+        {
+            mode = -2; // blank line
+        }
+        else if (line_len >= 5 && strncmp(cur, "LOAD:", 5) == 0)
+        {
             mode = 0;
-        else if (strncmp(load_script, "CALL:", 5) == 0)
+            arg = cur + 5;
+            arg_len = line_len - 5;
+        }
+        else if (line_len >= 5 && strncmp(cur, "CALL:", 5) == 0)
+        {
             mode = 1;
-        else if (strncmp(load_script, "USER:", 5) == 0)
+            arg = cur + 5;
+            arg_len = line_len - 5;
+        }
+        else if (line_len >= 5 && strncmp(cur, "USER:", 5) == 0)
+        {
             mode = 2;
-        else if (strncmp(load_script, "#", 1) == 0)
-            mode = -2;
-
-        load_script += 5;
-        const char *end_of_line = strstr(load_script, "\n");
-        memset(name, 0, 1024);
-
-        //handle both line endings to avoid annoying issues during development
-        if (*(end_of_line - 1) == '\r')
+            arg = cur + 5;
+            arg_len = line_len - 5;
+        }
+        else if (cur[0] == '#')
         {
-            isCRLF = true;
-            end_of_line--;
+            mode = -2; // comment
+        }
+        else
+        {
+            bool blank = true;
+            for (size_t i = 0; i < line_len; i++)
+            {
+                if (cur[i] != ' ' && cur[i] != '\t')
+                {
+                    blank = false;
+                    break;
+                }
+            }
+            if (blank)
+                mode = -2;
         }
 
-        strncpy(name, load_script, (size_t)(end_of_line - load_script));
-        load_script += end_of_line - load_script + 1;
-        if (isCRLF)
-            load_script++;
-
-        if (mode == 0)
+        if (mode != -2)
         {
-
-            int err = module_load(name);
-            if (err != 0)
+            if (mode == -1)
             {
-                char idx_str[10];
-                print_str("[Kernel] Return value:");
-                print_str(itoa(err, idx_str, 16));
+                arg = cur;
+                arg_len = line_len;
+            }
+
+            memset(name, 0, sizeof(name));
+            size_t copy_len = arg_len;
+            if (copy_len >= sizeof(name))
+                copy_len = sizeof(name) - 1;
+            memcpy(name, arg, copy_len);
+            name[copy_len] = '\0';
+
+            if (arg_len >= sizeof(name))
+            {
+                print_str("[Kernel] Script line too long\r\n");
+                return -1;
+            }
+
+            if (mode == 0)
+            {
+                int err = module_load(name);
+                if (err != 0)
+                {
+                    char idx_str[10];
+                    print_str("[Kernel] Return value:");
+                    print_str(itoa(err, idx_str, 16));
+                    print_str("\r\n");
+                    PANIC("[Kernel] module_init failed");
+                }
+            }
+            else if (mode == 1)
+            {
+                print_str("[Kernel] Call function:");
+                print_str(name);
                 print_str("\r\n");
-                PANIC("[Kernel] module_init failed");
+
+                int (*entry_pt)() = (int (*)())elf_resolvefunction(name);
+                if (entry_pt == NULL)
+                    PANIC("[Kernel] Failed to resolve function!");
+
+                int err = entry_pt();
+                if (err != 0)
+                {
+                    char idx_str[10];
+                    print_str("[Kernel] Return value:");
+                    print_str(itoa(err, idx_str, 16));
+                    print_str("\r\n");
+                    PANIC("[Kernel] Call failed");
+                }
+            }
+            else if (mode == 2)
+            {
+                module_user_load(name);
+            }
+            else if (mode == -1)
+            {
+                print_str("[Kernel] Name:");
+                print_str(name);
+                print_str("\r\n");
+                PANIC("[Kernel] Unknown Command");
             }
         }
-        else if (mode == 1)
-        {
-            print_str("[Kernel] Call function:");
-            print_str(name);
-            print_str("\r\n");
 
-            int (*entry_pt)() = (int (*)())elf_resolvefunction(name);
-            if (entry_pt == NULL)
-                PANIC("[Kernel] Failed to resolve function!");
-
-            int err = entry_pt();
-            if (err != 0)
-            {
-                char idx_str[10];
-                print_str("[Kernel] Return value:");
-                print_str(itoa(err, idx_str, 16));
-                print_str("\r\n");
-                PANIC("[Kernel] Call failed");
-            }
-        }
-        else if (mode == 2)
-        {
-            module_user_load(name);
-        }
-        else if (mode == -1)
-        {
-            print_str("[Kernel] Name:");
-            print_str(name);
-
-            print_str("\r\n[Kernel] Load script:");
-            print_str(load_script);
-            PANIC("[Kernel] Unknown Command");
-        }
+        cur = line_end;
+        if (cur < end && *cur == '\n')
+            cur++;
     }
     return 0;
 }

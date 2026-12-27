@@ -19,6 +19,7 @@
 typedef struct {
     uint32_t id;
     uint32_t global_intr_base;
+    uint32_t pin_count;
     uint32_t volatile *base_addr;
 } ioapic_t;
 
@@ -90,30 +91,40 @@ static void ioapic_setmask(uint32_t idx, uint32_t irq_pin, bool mask) {
 }
 
 
+static bool ioapic_find_line(uint32_t line, int *idx_out, uint32_t *pin_out) {
+    if(ioapics == NULL || ioapic_cnt <= 0)
+        return false;
+
+    for(int i = 0; i < ioapic_cnt; i++) {
+        uint32_t base = ioapics[i].global_intr_base;
+        uint32_t pins = ioapics[i].pin_count;
+        if(line >= base && (line - base) < pins) {
+            *idx_out = i;
+            *pin_out = line - base;
+            return true;
+        }
+    }
+    return false;
+}
+
 void interrupt_mapinterrupt(uint32_t line, int irq, bool active_low, bool level_trig) {
     int ioapic_idx = 0;
-    uint32_t ioapic_close_intr_base = 0;
+    uint32_t irq_pin = 0;
 
-    for(int i = 0; i < ioapic_cnt; i++)
-        if(ioapics[i].global_intr_base < line && ioapics[i].global_intr_base > ioapic_close_intr_base) {
-            ioapic_close_intr_base = ioapics[i].global_intr_base;
-            ioapic_idx = i;
-        }
+    if(!ioapic_find_line(line, &ioapic_idx, &irq_pin))
+        return;
 
-    ioapic_map(ioapic_idx, line, irq, active_low, level_trig);
+    ioapic_map(ioapic_idx, irq_pin, irq, active_low, level_trig);
 }
 
 void interrupt_setmask(uint32_t line, bool mask) {
     int ioapic_idx = 0;
-    uint32_t ioapic_close_intr_base = 0;
+    uint32_t irq_pin = 0;
 
-    for(int i = 0; i < ioapic_cnt; i++)
-        if(ioapics[i].global_intr_base < line && ioapics[i].global_intr_base > ioapic_close_intr_base) {
-            ioapic_close_intr_base = ioapics[i].global_intr_base;
-            ioapic_idx = i;
-        }
+    if(!ioapic_find_line(line, &ioapic_idx, &irq_pin))
+        return;
 
-    ioapic_setmask(ioapic_idx, line, mask);
+    ioapic_setmask(ioapic_idx, irq_pin, mask);
 }
 
 int ioapic_init() {
@@ -122,7 +133,12 @@ int ioapic_init() {
     if(registry_readkey_uint("HW/IOAPIC", "COUNT", &count) != CS_OK)
         return -1;
 
+    if(count == 0)
+        return -1;
+
     ioapics = malloc(sizeof(ioapic_t) * count);
+    if(ioapics == NULL)
+        return -1;
     ioapic_cnt = (int)count;
 
     for(int i = 0; i < ioapic_cnt; i++) {
@@ -145,10 +161,13 @@ int ioapic_init() {
 
         ioapics[i].id = (uint32_t)id;
         ioapics[i].base_addr = (uint32_t volatile *)vmem_phystovirt(base_addr, KiB(8), vmem_flags_uncached);
+        if(ioapics[i].base_addr == NULL)
+            return -1;
         ioapics[i].global_intr_base = (uint32_t)intr_base;
 
         //Configure the detected overrides
         uint64_t available_redirs = ((ioapic_read(i, 0x01) >> 16) & 0xff) + 1;
+        ioapics[i].pin_count = (uint32_t)available_redirs;
 
         for(uint64_t j = 0; j < available_redirs; j++) {
             char idx2_str[10] = "";

@@ -58,11 +58,12 @@ CELF module loaded into ring 0:
   `SysInterrupts`, `SysMP`, `SysGdb`, `SysFP`, `SysTimer`, `SysObj`, `SysUser`,
   `SysTaskMgr`) and calls their init functions (`acpi_init`, `pci_reg_init`,
   `intr_init`, `mp_init`, `mem_init`, etc.).
-- `servicescript.txt` loads the service/driver stack (`CorePower`,
-  `CoreStorage`, `tarfs`, `cardfs`, `CoreDisplay`, `CoreAudio`, `CoreInput`,
-  `ps2`, `CoreNetwork`, `CoreNetDebug`, `CoreUsb`, USB class drivers,
-  `CoreDriver`) and calls `coredisplay_postinit`, `task_release_aps`,
-  `test_run_all`, `task_end_syscall`. `#USER:./mana.celf` is commented out.
+- `servicescript.txt` loads `SysIPC` first (so servers/clients resolve the IPC
+  symbols), then the service/driver stack (`CorePower`, `CoreStorage`, `tarfs`,
+  `cardfs`, `CoreDisplay`, `CoreAudio`, `CoreInput`, `ps2`, `CoreNetwork`,
+  `CoreNetDebug`, `CoreUsb`, USB class drivers, `CoreDriver`) and calls
+  `coredisplay_postinit`, `task_release_aps`, `test_run_all`,
+  `task_end_syscall`. `#USER:./mana.celf` is commented out.
 - `CoreDriver` (`servers/CoreDriver/src/main.c`) reads `devices.txt`, matches
   PCI IDs/classes against `HW/PCI/<idx>` keys from `modules/SysReg/src/pci.c`,
   loads the matching `.celf` via `elf_load()`, and calls its entry point with
@@ -124,7 +125,9 @@ callbacks and global lists:
   `udp_send_to` in `udp.c`; `rdt_listen` in `rdt.c`. Public headers are
   `servers/inc/CoreNetwork/{driver,udp,rdt,net}.h`.
 - `servers/CoreNetDebug/src/main.c` calls `udp_bind(1337, ...)` and
-  `rdt_listen(1338, ...)` directly; it is cmdline-gated by `cardinal.netdbg`.
+  `rdt_listen(1338, ...)` directly (echo replies go through the generated
+  `corenetwork_udp_send` client stub, see Phase 2); it is cmdline-gated by
+  `cardinal.netdbg`.
 - `CoreDisplay` (`display_register`), `CoreInput` (`input_device_register`),
   `CoreStorage` (`storage_register_blockdev`/`storage_register_fsprovider`),
   `CorePower` (`pwr_register`/`pwr_sendevent_g`/`_d`), and `CoreUsb`
@@ -327,8 +330,9 @@ syscalls in `SysUser` + `libs/syscalls/cs_syscall.h` (and fix the existing
 `nanosleep`/`endtask` numbering mismatch), and add rights enforcement.
 
 Acceptance criteria met for the kernel-resident stage: generator host tests and
-`scripts/run-tests.sh` pass; in-OS SysTest reports `110 tests, 0 failed` on
-KVM/SMP=2 including `SysIPC.roundtrip`, `SysIPC.rejections`,
+`scripts/run-tests.sh` pass; in-OS SysTest reports `121 tests, 0 failed` on
+KVM/SMP=2 (118 normal tests plus 3 death tests listed as SKIP without the
+harness), including `SysIPC.roundtrip`, `SysIPC.rejections`,
 `SysIPC.nested_reentry`, `SysIPC.generated_dispatch`; malformed opcode/size or
 bad capability returns an error, never a panic.
 
@@ -344,8 +348,9 @@ Implemented on this branch:
   the generated wrapper validates request/reply sizes before invoking
   `udp_send_to`.
 - `scripts/run-net-qemu.sh` boots `net-image` with virtio-net/QEMU user
-  networking and verifies UDP echo 1337 + RDT upload 1338 with matching guest
-  digest.
+  networking, waits for NIC registration + CoreNetDebug, sends the UDP echo 1337
+  probe from inline Python, and verifies RDT upload 1338 via
+  `scripts/cardinal-net.py` with a numeric host/guest digest comparison.
 
 Still to do: `udp_bind`/`rdt_listen` remain direct callbacks (they need the
 event/capability delivery model), and no driver has moved out of ring 0 yet.
@@ -457,10 +462,13 @@ removed, not just deprecated.
   faults. Keep existing per-module suites green.
 - **QEMU smoke/network**: `scripts/run-qemu.sh` for boot smoke; build
   `net-image` and run `scripts/run-net-qemu.sh` (virtio-net-pci, QEMU user
-  networking, `cardinal.ip=10.0.2.15 cardinal.netdbg`, UDP echo 1337 via
-  `scripts/cardinal-net.py`, RDT upload 1338 with digest check). Slirp has
-  limited host→guest ICMP, so use UDP/RDT or a TAP/filter-dump capture for
-  packet-level checks. Phase 2–4 must keep this exact regression green.
+  networking, `cardinal.ip=10.0.2.15 cardinal.netdbg`, UDP echo 1337 from
+  inline Python in the script, RDT upload 1338 via `scripts/cardinal-net.py`
+  with a numeric digest check). `scripts/run-drivers-qemu.sh` covers the
+  driver-port regression (`drivers-image`) including the e1000e network path.
+  Slirp has limited host→guest ICMP, so use UDP/RDT or a TAP/filter-dump
+  capture for packet-level checks. Phase 2–4 must keep this exact regression
+  green.
 - **Acceleration/SMP**: CI uses TCG (`ACCEL=tcg`, generous timeout, SMP=2);
   local runs use KVM when available. Per-CPU tests require SMP>1. Keep the
   shared-nothing per-core run-queue assumptions in mind when adding IPC

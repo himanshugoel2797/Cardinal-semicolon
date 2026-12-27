@@ -73,6 +73,12 @@ typedef struct
     idt_t *idt;
     regs_t *reg_state;
     regs_t *reg_ref;
+    // Separate copy of the interrupted kernel RSP/SS for ring0 traps. In long
+    // mode the CPU pushes SS:RSP even on a same-privilege interrupt; keeping
+    // these out of the useresp/ss names avoids ever treating a ring0 frame's
+    // kernel stack pointer as a user stack pointer.
+    uint64_t kernel_rsp;
+    uint64_t kernel_ss;
 } tls_idt_t;
 
 static TLS tls_idt_t *idt = NULL;
@@ -94,6 +100,9 @@ void interrupt_set_death_hook(void (*hook)(int vector)) { g_death_hook = hook; }
 
 void interrupt_register_handler(int irq, InterruptHandler handler)
 {
+    if (irq < 0 || irq >= IDT_ENTRY_COUNT)
+        PANIC("Invalid interrupt vector!");
+
     int state = cli();
     local_spinlock_lock(&interrupt_alloc_lock);
     for (int i = 0; i < IDT_HANDLER_CNT; i++)
@@ -112,6 +121,9 @@ void interrupt_register_handler(int irq, InterruptHandler handler)
 
 void interrupt_unregister_handler(int irq, InterruptHandler handler)
 {
+    if (irq < 0 || irq >= IDT_ENTRY_COUNT)
+        return;
+
     int state = cli();
     local_spinlock_lock(&interrupt_alloc_lock);
     for (int i = 0; i < IDT_HANDLER_CNT; i++)
@@ -126,14 +138,21 @@ void interrupt_unregister_handler(int irq, InterruptHandler handler)
 
 cs_error interrupt_allocate(int cnt, interrupt_flags_t flags, int *base)
 {
+    if (base == NULL || cnt <= 0 || cnt > IDT_ENTRY_COUNT)
+        return CS_UNKN;
+
     if (flags & interrupt_flags_fixed)
     {
+        int start = *base;
+        if (start < 0 || start >= IDT_ENTRY_COUNT || cnt > IDT_ENTRY_COUNT - start)
+            return CS_UNKN;
+
         int state = cli();
         local_spinlock_lock(&interrupt_alloc_lock);
 
         for (int c = 0; c < cnt; c++)
         {
-            if (interrupt_blocked[*base + c])
+            if (interrupt_blocked[start + c])
             {
                 local_spinlock_unlock(&interrupt_alloc_lock);
                 sti(state);
@@ -143,7 +162,7 @@ cs_error interrupt_allocate(int cnt, interrupt_flags_t flags, int *base)
 
         if (flags & interrupt_flags_exclusive)
             for (int c = 0; c < cnt; c++)
-                interrupt_blocked[*base + c] = true;
+                interrupt_blocked[start + c] = true;
 
         local_spinlock_unlock(&interrupt_alloc_lock);
         sti(state);
@@ -159,6 +178,9 @@ cs_error interrupt_allocate(int cnt, interrupt_flags_t flags, int *base)
                 return CS_OK;
         }
 
+        if (cnt > IDT_ENTRY_COUNT - 32)
+            return CS_UNKN;
+
         //find a block that does work
         int state = cli();
         local_spinlock_lock(&interrupt_alloc_lock);
@@ -167,25 +189,31 @@ cs_error interrupt_allocate(int cnt, interrupt_flags_t flags, int *base)
         int run_len = 0;
         for (int i = 32; i < IDT_ENTRY_COUNT; i++)
         {
-            if (run_len >= cnt)
-            {
-                if (flags & interrupt_flags_exclusive)
-                    for (int c = 0; c < cnt; c++)
-                        interrupt_blocked[run_off + c] = true;
-
-                *base = run_off;
-                local_spinlock_unlock(&interrupt_alloc_lock);
-                sti(state);
-                return CS_OK;
-            }
-
             if (interrupt_blocked[i])
             {
                 run_len = 0;
                 run_off = i + 1;
             }
             else
+            {
+                if (run_len == 0)
+                    run_off = i;
                 run_len++;
+
+                // Check as soon as the run reaches cnt, so a free block ending
+                // exactly at vector 255 is found too.
+                if (run_len >= cnt)
+                {
+                    if (flags & interrupt_flags_exclusive)
+                        for (int c = 0; c < cnt; c++)
+                            interrupt_blocked[run_off + c] = true;
+
+                    *base = run_off;
+                    local_spinlock_unlock(&interrupt_alloc_lock);
+                    sti(state);
+                    return CS_OK;
+                }
+            }
         }
 
         local_spinlock_unlock(&interrupt_alloc_lock);
@@ -251,11 +279,16 @@ static void dump_u64(const char *label, uint64_t v)
 }
 
 //Dump the full trap frame for a CPU exception. Uses only `regs` (the on-stack
-//frame) and CPUID, never the per-core TLS dispatch state, so it stays valid
-//even when that state is the thing that is broken.
-static void dump_trap_frame(regs_t *regs)
+//frame), the separate kernel rsp/ss passed by the dispatcher, and CPUID, never
+//the per-core TLS dispatch state, so it stays valid even when that state is the
+//thing that is broken.
+static void dump_trap_frame(regs_t *regs, uint64_t kernel_rsp, uint64_t kernel_ss)
 {
     char tmp[20];
+    bool from_user = (regs->cs & 3) != 0;
+    uint64_t rsp = from_user ? regs->useresp : kernel_rsp;
+    uint64_t ss = from_user ? regs->ss : kernel_ss;
+
     DEBUG_PRINT("\r\n==== CPU EXCEPTION ====\r\n");
     DEBUG_PRINT("vector : 0x");
     DEBUG_PRINT(ltoa(regs->int_no, tmp, 16));
@@ -279,8 +312,8 @@ static void dump_trap_frame(regs_t *regs)
         dump_u64("kgsbase: 0x", ((uint64_t)hi << 32) | lo);
     }
     dump_u64("rflags : 0x", regs->rflags);
-    dump_u64("rsp    : 0x", regs->useresp);
-    dump_u64("ss     : 0x", regs->ss);
+    dump_u64("rsp    : 0x", rsp);
+    dump_u64("ss     : 0x", ss);
     dump_u64("rax    : 0x", regs->rax);
     dump_u64("rbx    : 0x", regs->rbx);
     dump_u64("rcx    : 0x", regs->rcx);
@@ -299,14 +332,19 @@ static void dump_trap_frame(regs_t *regs)
     // Stack scan: a wild jump (a CALL through a corrupted code pointer) leaves the
     // caller's return address near the top of stack -- print every kernel/module
     // high-half word from rsp so the call chain that reached the bad pointer can be
-    // resolved offline (addr2line against build/kernel/kernel.bin). Guarded on a
-    // sane, aligned rsp so a smashed stack pointer can't cascade into a double fault.
-    uint64_t sp = regs->useresp;
-    if (sp >= 0xffffffff80000000ull && (sp & 7) == 0)
+    // resolved offline (addr2line against build/kernel/kernel.bin). This runs in
+    // an exception handler, so it must never touch an unmapped page: only scan a
+    // high-half, aligned rsp that lies in the same already-mapped page as the trap
+    // frame, and never cross that page boundary.
+    uint64_t sp = rsp;
+    uint64_t frame_page = ((uint64_t)regs) & ~0xfffULL;
+    if (sp >= 0xffffffff80000000ull && (sp & 7) == 0 &&
+        (sp & ~0xfffULL) == frame_page)
     {
+        uint64_t page_end = frame_page + 0x1000ULL;
         DEBUG_PRINT("stack  :\r\n");
         uint64_t *s = (uint64_t *)sp;
-        for (int i = 0; i < 64; i++)
+        for (int i = 0; i < 64 && ((uint64_t)(s + i + 1) <= page_end); i++)
         {
             uint64_t w = s[i];
             if (w >= 0xffffffff80000000ull)
@@ -318,8 +356,21 @@ static void dump_trap_frame(regs_t *regs)
 
 void idt_mainhandler(regs_t *regs)
 {
-    if ((regs->cs & 3) != 0)
+    bool from_user = (regs->cs & 3) != 0;
+    if (from_user)
         __asm__ volatile("swapgs");
+
+    // Capture the kernel-mode return stack separately from the useresp/ss
+    // fields. (In long mode the CPU pushes SS:RSP on every interrupt, including
+    // ring0; for a ring0 trap they hold the interrupted kernel stack.)
+    uint64_t kernel_rsp = 0;
+    uint64_t kernel_ss = 0;
+    if (!from_user)
+    {
+        kernel_rsp = regs->useresp;
+        kernel_ss = regs->ss;
+    }
+
     //Store the registers in the processor interrupt state
     regs->int_no = (uint8_t)regs->int_no;
 
@@ -329,9 +380,12 @@ void idt_mainhandler(regs_t *regs)
     //fault. This is the failure mode that blocks live AP scheduling.
     if (idt == NULL || idt->reg_state == NULL)
     {
-        dump_trap_frame(regs);
+        dump_trap_frame(regs, kernel_rsp, kernel_ss);
         PANIC("SysInterrupts: interrupt on core with uninitialised dispatch state (idt/reg_state NULL)");
     }
+
+    idt->kernel_rsp = kernel_rsp;
+    idt->kernel_ss = kernel_ss;
 
     memcpy(idt->reg_state, regs, sizeof(regs_t));
     idt->reg_ref = regs;
@@ -353,7 +407,6 @@ void idt_mainhandler(regs_t *regs)
             handled = true;
         }
     }
-    sti(state);
 
     if (!handled)
     {
@@ -368,7 +421,7 @@ void idt_mainhandler(regs_t *regs)
             //Unhandled CPU exception: dump the full trap frame (named vector,
             //CR2 for #PF, error code, all GPRs, core APIC id) before panicking
             //so the failure is actually diagnosable.
-            dump_trap_frame(regs);
+            dump_trap_frame(regs, kernel_rsp, kernel_ss);
             PANIC("Unhandled CPU exception");
         }
 
@@ -382,6 +435,8 @@ void idt_mainhandler(regs_t *regs)
         DEBUG_PRINT("\r\n");
     }
 
+    // Keep interrupts disabled through all cleanup (reg_ref, EOI, swapgs) so a
+    // nested interrupt cannot overwrite reg_state/reg_ref or the IST frame.
     idt->reg_ref = NULL;
 
     if (regs->int_no >= 32)
@@ -392,6 +447,8 @@ void idt_mainhandler(regs_t *regs)
         regs->ss |= 3;
         __asm__ volatile("swapgs");
     }
+
+    sti(state);
 }
 
 void interrupt_set_register_state(const interrupt_register_state_t *state)
@@ -420,10 +477,24 @@ void interrupt_set_register_state(const interrupt_register_state_t *state)
         idt->reg_ref->rip = state->rip;
 
         idt->reg_ref->cs = state->cs;
-        idt->reg_ref->ss = state->ss;
-
         idt->reg_ref->rbp = state->rbp;
-        idt->reg_ref->useresp = state->rsp;
+
+        if ((state->cs & 3) != 0)
+        {
+            // Return to user mode: user RSP/SS.
+            idt->reg_ref->ss = state->ss;
+            idt->reg_ref->useresp = state->rsp;
+        }
+        else
+        {
+            // Return to ring0: keep the kernel RSP/SS in the separate TLS copy
+            // and place them in the long-mode IRET frame slots (the CPU pushes
+            // and IRETQ consumes SS:RSP even for same-privilege returns).
+            idt->kernel_ss = state->ss;
+            idt->kernel_rsp = state->rsp;
+            idt->reg_ref->ss = state->ss;
+            idt->reg_ref->useresp = state->rsp;
+        }
     }
 }
 
@@ -453,10 +524,18 @@ void interrupt_get_register_state(interrupt_register_state_t *state)
         state->rip = idt->reg_ref->rip;
 
         state->cs = idt->reg_ref->cs;
-        state->ss = idt->reg_ref->ss;
-
         state->rbp = idt->reg_ref->rbp;
-        state->rsp = idt->reg_ref->useresp;
+
+        if ((idt->reg_ref->cs & 3) != 0)
+        {
+            state->ss = idt->reg_ref->ss;
+            state->rsp = idt->reg_ref->useresp;
+        }
+        else
+        {
+            state->ss = idt->kernel_ss;
+            state->rsp = idt->kernel_rsp;
+        }
     }
 }
 

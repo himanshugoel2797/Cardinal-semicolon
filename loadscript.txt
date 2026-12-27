@@ -15,6 +15,7 @@ CALL:intr_init
 LOAD:./SysGdb.celf
 LOAD:./SysFP.celf
 LOAD:./SysTimer.celf
+LOAD:./SysUser.celf
 CALL:mp_init
 CALL:sysdebug_install_lfb
 CALL:mem_init
@@ -22,5 +23,4 @@ CALL:vmem_smp_init
 CALL:kernel_free_avl_bootstrap
 CALL:fp_mp_init
 LOAD:./SysObj.celf
-LOAD:./SysUser.celf
 LOAD:./SysTaskMgr.celf

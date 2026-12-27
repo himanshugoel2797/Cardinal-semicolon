@@ -10,10 +10,12 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <types.h>
 
 #include "elf.h"
+#include "boot_information.h"
 #include "SysDebug/csmux.h" // direct: SysDebug loads before SysTest
 #include "priv_test.h"
 
@@ -187,6 +189,61 @@ static void wait_for_heavy_transport(uint32_t timeout_ms) {
     }
 }
 
+static bool pci_has_xhci(void) {
+    cs_error (*read_uint)(const char *, const char *, uint64_t *) =
+        (cs_error(*)(const char *, const char *, uint64_t *))
+            elf_resolvefunction("registry_readkey_uint");
+    if (read_uint == NULL)
+        return false;
+    uint64_t count = 0;
+    if (read_uint("HW/PCI", "COUNT", &count) != CS_OK)
+        return false;
+    for (uint64_t i = 0; i < count && i < 64; i++) {
+        char idx_str[16] = "";
+        char key_str[256] = "HW/PCI/";
+        char *key = strncat(key_str, itoa((int)i, idx_str, 16), 255);
+        uint64_t cls = 0, sub = 0, pif = 0;
+        if (read_uint(key, "CLASS", &cls) != CS_OK)
+            continue;
+        (void)read_uint(key, "SUBCLASS", &sub);
+        (void)read_uint(key, "INTERFACE", &pif);
+        if (cls == 0x0c && sub == 0x03 && pif == 0x30)
+            return true;
+    }
+    return false;
+}
+
+static bool cpu_is_hypervisor(void) {
+    uint32_t a = 1, b = 0, c = 0, d = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    return (c & (1u << 31)) != 0;
+}
+
+// The FTDI wait is configurable via "cardinal.ftdiwait=<ms>" (or disabled with
+// "cardinal.noftdiwait").  On a QEMU/COM1-only harness run there is no xHCI
+// controller and no USB-serial adapter to wait for, so skip the 3s delay.
+static uint32_t heavy_transport_wait_ms(void) {
+    CardinalBootInfo *bi = GetBootInfo();
+    const char *cmd = (bi != NULL) ? bi->Cmdline : "";
+    const char *p = strstr(cmd, "cardinal.ftdiwait=");
+    if (p != NULL) {
+        p += strlen("cardinal.ftdiwait=");
+        uint32_t ms = 0;
+        while (*p >= '0' && *p <= '9') {
+            ms = ms * 10u + (uint32_t)(*p - '0');
+            if (ms > 30000u)
+                return 30000u;
+            p++;
+        }
+        return ms;
+    }
+    if (strstr(cmd, "cardinal.noftdiwait") != NULL)
+        return 0;
+    if (cpu_is_hypervisor() && !pci_has_xhci())
+        return 0;
+    return 3000;
+}
+
 bool systest_death_handshake(int death_count, int *cursor) {
     // Resolve a wall-clock source so the handshake timeout is real-time bounded
     // regardless of the link (COM1 polls are cheap; FTDI polls are USB round-trips).
@@ -194,8 +251,10 @@ bool systest_death_handshake(int death_count, int *cursor) {
         g_now_ns = (uint64_t (*)(void))elf_resolvefunction("timer_timestamp_ns");
 
     // Let an FTDI link enumerate so we mux over it instead of COM1 (real HW path).
-    // Bounded; harmless when no USB-serial is present (COM1-only runs).
-    wait_for_heavy_transport(3000 /* ms */);
+    // Skipped/configurable on COM1-only runs so they do not pay a fixed delay.
+    uint32_t wait_ms = heavy_transport_wait_ms();
+    if (wait_ms != 0)
+        wait_for_heavy_transport(wait_ms);
 
     csmux_activate();
 
@@ -243,8 +302,11 @@ static void death_report_and_reset(int vector) {
     p = append_int(p, e, g_death.cursor);
     p = append_str(p, e, " vec=");
     p = append_int(p, e, vector);
+    p = append_str(p, e, "\n");
     *p = '\0';
-    systest_ctrl_send(msg);
+    // Trap-safe/lock-bypassing send: the fault may have occurred while this or
+    // another core held the normal CSMUX TX lock.
+    csmux_send_trapsafe(CSMUX_CH_CTRL, msg, (uint32_t)(p - msg));
 
     system_reset(); // never returns
 }

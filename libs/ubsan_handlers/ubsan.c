@@ -105,36 +105,31 @@ static const char *ubsan_type_strs[] = {
     "nonnull_arg:", "pointer_overflow:"
 };
 
-#define ubsan_str_buf_len 1024
-static char temp_ubsan_str_buf[ubsan_str_buf_len];
-
 static void handle_lhs_rhs_funcs(struct source_location *loc, uintptr_t lhs,
                                  uintptr_t rhs, ubsan_type_names t) {
-    lhs = 0;
-    rhs = 0;
-
-    char conv_str[11];
-
-    //memset(temp_ubsan_str_buf, 0, ubsan_str_buf_len);
-    //strncpy(temp_ubsan_str_buf, ubsan_type_strs[t], ubsan_str_buf_len);
-    //strncat(temp_ubsan_str_buf, loc->filename, ubsan_str_buf_len);
+    char conv_str[32];
 
     DEBUG_PRINT(ubsan_type_strs[t]);
-    DEBUG_PRINT(loc->filename);
-    DEBUG_PRINT(":");
-    DEBUG_PRINT(itoa(loc->line, conv_str, 10));
-    DEBUG_PRINT(":");
-    DEBUG_PRINT(itoa(loc->column, conv_str, 10));
-
-    if(t == out_of_bounds) {
-        DEBUG_PRINT("\r\nOut of bounds value:");
-        DEBUG_PRINT(itoa(lhs >> 32, conv_str, 16));
-        DEBUG_PRINT(itoa(lhs, conv_str, 16));
-    } else if(t == type_mismatch_v1) {
-        DEBUG_PRINT("\r\nType mismatch value:");
-        DEBUG_PRINT(itoa(lhs >> 32, conv_str, 16));
-        DEBUG_PRINT(itoa(lhs, conv_str, 16));
+    if (loc != NULL) {
+        DEBUG_PRINT(loc->filename != NULL ? loc->filename : "<unknown>");
+        DEBUG_PRINT(":");
+        DEBUG_PRINT(ltoa((long long)loc->line, conv_str, 10));
+        DEBUG_PRINT(":");
+        DEBUG_PRINT(ltoa((long long)loc->column, conv_str, 10));
+    } else {
+        DEBUG_PRINT("<unknown>");
     }
+
+    if (t == out_of_bounds) {
+        DEBUG_PRINT("\r\nOut of bounds value:0x");
+    } else if (t == type_mismatch_v1) {
+        DEBUG_PRINT("\r\nType mismatch value:0x");
+    } else {
+        DEBUG_PRINT("\r\nlhs:0x");
+    }
+    DEBUG_PRINT(ltoa((long long)(uint64_t)lhs, conv_str, 16));
+    DEBUG_PRINT(" rhs:0x");
+    DEBUG_PRINT(ltoa((long long)(uint64_t)rhs, conv_str, 16));
 
     DEBUG_PRINT("\r\n");
     PANIC("ubsan_triggered");
@@ -142,69 +137,82 @@ static void handle_lhs_rhs_funcs(struct source_location *loc, uintptr_t lhs,
 
 void WEAK __ubsan_handle_add_overflow(struct overflow_data *data, uintptr_t lhs,
                                       uintptr_t rhs) {
-    handle_lhs_rhs_funcs(&data->loc, lhs, rhs, add_overflow);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, lhs, rhs,
+                         add_overflow);
 }
 
 void WEAK __ubsan_handle_sub_overflow(struct overflow_data *data, uintptr_t lhs,
                                       uintptr_t rhs) {
-    handle_lhs_rhs_funcs(&data->loc, lhs, rhs, sub_overflow);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, lhs, rhs,
+                         sub_overflow);
 }
 
 void WEAK __ubsan_handle_pointer_overflow(struct overflow_data *data, uintptr_t lhs,
         uintptr_t rhs) {
-    handle_lhs_rhs_funcs(&data->loc, lhs, rhs, pointer_overflow);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, lhs, rhs,
+                         pointer_overflow);
 }
 
 void WEAK __ubsan_handle_mul_overflow(struct overflow_data *data, uintptr_t lhs,
                                       uintptr_t rhs) {
-    handle_lhs_rhs_funcs(&data->loc, lhs, rhs, mul_overflow);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, lhs, rhs,
+                         mul_overflow);
 }
 
 void WEAK __ubsan_handle_divrem_overflow(struct overflow_data *data,
         uintptr_t lhs, uintptr_t rhs) {
-    handle_lhs_rhs_funcs(&data->loc, lhs, rhs, divrem_overflow);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, lhs, rhs,
+                         divrem_overflow);
 }
 
 void WEAK __ubsan_handle_negate_overflow(struct overflow_data *data,
         uintptr_t old) {
-    handle_lhs_rhs_funcs(&data->loc, old, 0, negate_overflow);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, old, 0,
+                         negate_overflow);
 }
 
 void WEAK __ubsan_handle_shift_out_of_bounds(
     struct shift_out_of_bounds_data *data, uintptr_t lhs, uintptr_t rhs) {
-    handle_lhs_rhs_funcs(&data->loc, lhs, rhs, shift_out_of_bounds);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, lhs, rhs,
+                         shift_out_of_bounds);
 }
 
 void WEAK __ubsan_handle_out_of_bounds(struct out_of_bounds_data *data,
                                        uintptr_t index) {
-    handle_lhs_rhs_funcs(&data->loc, index, 0, out_of_bounds);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, index, 0,
+                         out_of_bounds);
 }
 
 void WEAK __ubsan_handle_nonnull_return(struct non_null_return_data *data,
                                         struct source_location *loc) {
-    data = NULL;
+    if (loc == NULL && data != NULL)
+        loc = &data->attr_loc;
     handle_lhs_rhs_funcs(loc, 0, 0, nonnull_return);
 }
 
 void WEAK __ubsan_handle_type_mismatch_v1(struct type_mismatch_data *data,
         uintptr_t ptr) {
-    handle_lhs_rhs_funcs(&data->loc, ptr, 0, type_mismatch_v1);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, ptr, 0,
+                         type_mismatch_v1);
 }
 
 void WEAK __ubsan_handle_vla_bound_not_positive(struct vla_bound_data *data,
         uintptr_t bound) {
-    handle_lhs_rhs_funcs(&data->loc, bound, 0, vla_bound_not_positive);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, bound, 0,
+                         vla_bound_not_positive);
 }
 
 void WEAK __ubsan_handle_load_invalid_value(struct invalid_value_data *data,
         uintptr_t val) {
-    handle_lhs_rhs_funcs(&data->loc, val, 0, load_invalid_value);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, val, 0,
+                         load_invalid_value);
 }
 
 void WEAK __ubsan_handle_builtin_unreachable(struct unreachable_data *data) {
-    handle_lhs_rhs_funcs(&data->loc, 0, 0, builtin_unreachable);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, 0, 0,
+                         builtin_unreachable);
 }
 
 void WEAK __ubsan_handle_nonnull_arg(struct nonnull_arg_data *data) {
-    handle_lhs_rhs_funcs(&data->loc, 0, 0, nonnull_arg);
+    handle_lhs_rhs_funcs(data != NULL ? &data->loc : NULL, 0, 0, nonnull_arg);
 }

@@ -123,10 +123,10 @@ jobs:
           test -f build/ISO/os-test.iso
 
       # No /dev/kvm on GitHub runners, so force TCG and allow a generous timeout.
-      # The whole service stack plus the full in-OS test suite (~110 tests across
+      # The whole service stack plus the full in-OS test suite (~121 tests across
       # every Sys*/Core* module) is slow under TCG, so budget accordingly.
       - name: Run in-OS test suite
-        run: ACCEL=tcg TIMEOUT=900 ./scripts/run-tests-qemu.sh
+        run: ACCEL=tcg TIMEOUT=900 LOG=build/systest-serial.log ./scripts/run-tests-qemu.sh
 
       - name: Build network-test ISO
         run: |
@@ -134,7 +134,7 @@ jobs:
           test -f build/ISO/os-net.iso
 
       - name: Run QEMU network echo/RDT test
-        run: ACCEL=tcg BOOT_WAIT=180 ./scripts/run-net-qemu.sh
+        run: ACCEL=tcg BOOT_WAIT=180 LOG=build/net-serial.log ./scripts/run-net-qemu.sh
 
       - name: Build DHCP-test ISO
         run: |
@@ -144,7 +144,8 @@ jobs:
       - name: Run QEMU DHCP network test
         run: |
           ACCEL=tcg BOOT_WAIT=180 WAIT_PATTERN='\[CoreNetwork\] DHCP bound' \
-            ISO=build/ISO/os-dhcp.iso ./scripts/run-net-qemu.sh
+            ISO=build/ISO/os-dhcp.iso LOG=build/dhcp-serial.log \
+            ./scripts/run-net-qemu.sh
 
       - name: Build driver-test ISO
         run: |
@@ -152,12 +153,17 @@ jobs:
           test -f build/ISO/os-drivers.iso
 
       - name: Run QEMU driver-port test
-        run: ACCEL=tcg BOOT_WAIT=180 ./scripts/run-drivers-qemu.sh
+        run: |
+          ACCEL=tcg BOOT_WAIT=180 LOG=build/drivers-serial.log \
+            CONSOLE_OUT=build/virtio-console.out ./scripts/run-drivers-qemu.sh
 
-      - name: Upload serial log on failure
+      - name: Upload serial logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: systest-serial-log
-          path: build/systest-serial.log
+          name: qemu-serial-logs
+          path: |
+            build/*serial.log
+            build/*serial.log.qemu
+            build/virtio-console.out
           if-no-files-found: warn

@@ -26,6 +26,9 @@
 #include "ilk_display.h"
 
 #define IGFX_ILK_MAX_PLANES 2
+//Upper bound for the Ironlake graphics memory aperture (GMADR); used to sanity
+//check firmware-provided framebuffer offsets before mapping BAR2.
+#define IGFX_ILK_APERTURE_MAX MiB(256)
 
 static int igfx_ilk_getframebuffer(void *state, uintptr_t *addr)
 {
@@ -147,15 +150,36 @@ void igfx_ilk_init(igfx_dev_state_t *driver)
         return;
     }
 
+    //Validate the firmware-programmed geometry before trusting it for a map:
+    //stride must cover at least width * 4 bytes/pixel and the whole framebuffer
+    //must lie inside the graphics aperture without overflowing.
+    uint64_t min_stride = (uint64_t)width * 4u;
+    uint64_t fb_end = (uint64_t)surf + (uint64_t)height * (uint64_t)stride;
+    if ((uint64_t)stride < min_stride || fb_end <= (uint64_t)surf ||
+        fb_end > (uint64_t)IGFX_ILK_APERTURE_MAX)
+    {
+        DEBUG_PRINT("[intel_gfx] Ironlake: framebuffer outside aperture; skipping.\r\n");
+        return;
+    }
+
     // Map the portion of the graphics aperture (BAR2) that backs the existing
     // framebuffer. Writes through the aperture go via the GTT to the pages the
     // firmware is already scanning out.
-    size_t map_sz = (size_t)surf + (size_t)height * stride;
-    map_sz = (map_sz + 0xFFF) & ~(size_t)0xFFF;
+    size_t map_sz = (size_t)((fb_end + 0xFFF) & ~(uint64_t)0xFFF);
+    if (map_sz == 0 || map_sz > (size_t)IGFX_ILK_APERTURE_MAX)
+    {
+        DEBUG_PRINT("[intel_gfx] Ironlake: invalid framebuffer map size; skipping.\r\n");
+        return;
+    }
 
     uint8_t *aperture = (uint8_t *)vmem_phystovirt(
         (intptr_t)driver->aperture_phys, map_sz,
         vmem_flags_rw | vmem_flags_uncached | vmem_flags_kernel);
+    if (aperture == NULL)
+    {
+        DEBUG_PRINT("[intel_gfx] Ironlake: failed to map framebuffer aperture.\r\n");
+        return;
+    }
 
     driver->fb_plane = (uint32_t)plane;
     driver->fb_pipe = pipe;

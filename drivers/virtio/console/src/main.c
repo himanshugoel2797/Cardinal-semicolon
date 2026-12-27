@@ -21,7 +21,9 @@
 typedef struct
 {
     virtio_state_t *common;
-    int qlen;
+    uint16_t rx_qlen;
+    uint16_t tx_qlen;
+    uint16_t rx_count;
 
     virtq_desc_t *rx_desc;
     virtq_avail_t *rx_avail;
@@ -41,12 +43,14 @@ typedef struct
 
     bool tx_inflight;
     uint16_t tx_inflight_before;
+    bool tx_failed;
 
     bool ready;
     uint16_t cols;
     uint16_t rows;
 
-    int lock;
+    int lock;     // RX ring
+    int tx_lock;  // TX submission state
 } virtio_console_state_t;
 
 static virtio_console_state_t console_dev;
@@ -90,7 +94,7 @@ static void console_log_rx(const uint8_t *buf, uint32_t len)
 // Drain newly-used RX descriptors, log their bytes, recycle them, and notify.
 static void console_drain_rx(void)
 {
-    if (!console_dev.ready)
+    if (!console_dev.ready || console_dev.rx_qlen == 0)
         return;
 
     local_spinlock_lock(&console_dev.lock);
@@ -99,11 +103,11 @@ static void console_drain_rx(void)
     __sync_synchronize();
     while (console_dev.rx_last != console_dev.rx_used->idx)
     {
-        uint16_t slot = (uint16_t)(console_dev.rx_last % console_dev.qlen);
+        uint16_t slot = (uint16_t)(console_dev.rx_last % console_dev.rx_qlen);
         uint32_t id = console_dev.rx_used->ring[slot].id;
         uint32_t len = console_dev.rx_used->ring[slot].len;
 
-        if (id < VIRTIO_CONSOLE_RX_BUFS)
+        if (id < console_dev.rx_count)
         {
             if (len > VIRTIO_CONSOLE_RX_BUF_SIZE)
                 len = VIRTIO_CONSOLE_RX_BUF_SIZE;
@@ -113,7 +117,7 @@ static void console_drain_rx(void)
                                len);
 
             uint16_t aidx = console_dev.rx_avail->idx;
-            console_dev.rx_avail->ring[aidx % console_dev.qlen] =
+            console_dev.rx_avail->ring[aidx % console_dev.rx_qlen] =
                 (uint16_t)id;
             __sync_synchronize();
             console_dev.rx_avail->idx = (uint16_t)(aidx + 1);
@@ -144,9 +148,7 @@ static void console_task_handler(void *arg)
 
 static void console_populate_rx(void)
 {
-    int n = VIRTIO_CONSOLE_RX_BUFS;
-    if (n > console_dev.qlen)
-        n = console_dev.qlen;
+    int n = (int)console_dev.rx_count;
 
     for (int i = 0; i < n; i++)
     {
@@ -158,7 +160,7 @@ static void console_populate_rx(void)
         console_dev.rx_desc[i].next = 0;
 
         uint16_t aidx = console_dev.rx_avail->idx;
-        console_dev.rx_avail->ring[aidx % console_dev.qlen] = (uint16_t)i;
+        console_dev.rx_avail->ring[aidx % console_dev.rx_qlen] = (uint16_t)i;
         __sync_synchronize();
         console_dev.rx_avail->idx = (uint16_t)(aidx + 1);
     }
@@ -167,7 +169,8 @@ static void console_populate_rx(void)
 }
 
 // Wait for the used-ring entry corresponding to `before` (queue 1) to appear.
-// Must be called with console_dev.lock held.
+// Called WITHOUT console_dev.tx_lock held; the wait yields/sleeps while a task
+// scheduler is active and never blocks RX draining.
 static int console_wait_tx(uint16_t before)
 {
     timer_timeout_t to;
@@ -176,69 +179,101 @@ static int console_wait_tx(uint16_t before)
     {
         if (timer_timeout_expired(&to))
             return -1;
+        if (console_poll_state.inited)
+            task_yield();
+        else
+            __asm__ volatile("pause");
     }
     __sync_synchronize();
 
-    uint16_t slot = (uint16_t)(before % console_dev.qlen);
+    uint16_t slot = (uint16_t)(before % console_dev.tx_qlen);
     uint32_t id = console_dev.tx_used->ring[slot].id;
-    return (id == 0) ? 0 : -1;
-}
-
-// If a previous TX timed out, try once more to reclaim descriptor 0 before
-// posting it again; double-posting an unconsumed descriptor desyncs the ring.
-static int console_reclaim_tx(void)
-{
-    if (!console_dev.tx_inflight)
-        return 0;
-    if (console_wait_tx(console_dev.tx_inflight_before) != 0)
+    uint32_t len = console_dev.tx_used->ring[slot].len;
+    if (id != 0 || len > VIRTIO_CONSOLE_TX_BUF_SIZE)
         return -1;
-    console_dev.tx_inflight = false;
     return 0;
 }
 
 static int console_tx_chunk(const char *data, int len)
 {
-    if (!console_dev.ready)
+    if (!console_dev.ready || console_dev.tx_qlen == 0)
         return -1;
     if (len <= 0)
         return 0;
     if (len > VIRTIO_CONSOLE_TX_BUF_SIZE)
         len = VIRTIO_CONSOLE_TX_BUF_SIZE;
 
-    local_spinlock_lock(&console_dev.lock);
-    if (console_reclaim_tx() != 0)
+    for (;;)
     {
-        local_spinlock_unlock(&console_dev.lock);
-        return -1;
+        local_spinlock_lock(&console_dev.tx_lock);
+        if (console_dev.tx_failed)
+        {
+            local_spinlock_unlock(&console_dev.tx_lock);
+            return -1;
+        }
+
+        if (!console_dev.tx_inflight)
+        {
+            memcpy(console_dev.tx_buf_virt, data, (size_t)len);
+            console_dev.tx_desc[0].addr = (uint64_t)console_dev.tx_buf_phys;
+            console_dev.tx_desc[0].len = (uint32_t)len;
+            console_dev.tx_desc[0].flags = 0;
+            console_dev.tx_desc[0].next = 0;
+
+            uint16_t before = console_dev.tx_used->idx;
+            uint16_t aidx = console_dev.tx_avail->idx;
+            console_dev.tx_avail->ring[aidx % console_dev.tx_qlen] = 0;
+            __sync_synchronize();
+            console_dev.tx_avail->idx = (uint16_t)(aidx + 1);
+            __sync_synchronize();
+            virtio_notify(console_dev.common, 1);
+
+            console_dev.tx_inflight = true;
+            console_dev.tx_inflight_before = before;
+            local_spinlock_unlock(&console_dev.tx_lock);
+
+            if (console_wait_tx(before) != 0)
+            {
+                local_spinlock_lock(&console_dev.tx_lock);
+                if (console_dev.tx_inflight &&
+                    console_dev.tx_inflight_before == before)
+                    console_dev.tx_inflight = false;
+                console_dev.tx_failed = true;
+                local_spinlock_unlock(&console_dev.tx_lock);
+                return -1;
+            }
+
+            local_spinlock_lock(&console_dev.tx_lock);
+            if (console_dev.tx_inflight &&
+                console_dev.tx_inflight_before == before)
+                console_dev.tx_inflight = false;
+            bool failed = console_dev.tx_failed;
+            local_spinlock_unlock(&console_dev.tx_lock);
+            return failed ? -1 : len;
+        }
+
+        // Another writer has descriptor 0 in flight: wait for its completion
+        // outside the lock, then try to claim the queue for ourselves.
+        uint16_t prev = console_dev.tx_inflight_before;
+        local_spinlock_unlock(&console_dev.tx_lock);
+
+        if (console_wait_tx(prev) != 0)
+        {
+            local_spinlock_lock(&console_dev.tx_lock);
+            if (console_dev.tx_inflight &&
+                console_dev.tx_inflight_before == prev)
+                console_dev.tx_inflight = false;
+            console_dev.tx_failed = true;
+            local_spinlock_unlock(&console_dev.tx_lock);
+            return -1;
+        }
+
+        local_spinlock_lock(&console_dev.tx_lock);
+        if (console_dev.tx_inflight &&
+            console_dev.tx_inflight_before == prev)
+            console_dev.tx_inflight = false;
+        local_spinlock_unlock(&console_dev.tx_lock);
     }
-
-    memcpy(console_dev.tx_buf_virt, data, (size_t)len);
-    console_dev.tx_desc[0].addr = (uint64_t)console_dev.tx_buf_phys;
-    console_dev.tx_desc[0].len = (uint32_t)len;
-    console_dev.tx_desc[0].flags = 0;
-    console_dev.tx_desc[0].next = 0;
-
-    uint16_t before = console_dev.tx_used->idx;
-    uint16_t aidx = console_dev.tx_avail->idx;
-    console_dev.tx_avail->ring[aidx % console_dev.qlen] = 0;
-    __sync_synchronize();
-    console_dev.tx_avail->idx = (uint16_t)(aidx + 1);
-    __sync_synchronize();
-    virtio_notify(console_dev.common, 1);
-
-    console_dev.tx_inflight = true;
-    console_dev.tx_inflight_before = before;
-
-    if (console_wait_tx(before) != 0)
-    {
-        // Leave tx_inflight set so the next write reclaims before reusing
-        // descriptor 0, or fails rather than desyncing the queue.
-        local_spinlock_unlock(&console_dev.lock);
-        return -1;
-    }
-    console_dev.tx_inflight = false;
-    local_spinlock_unlock(&console_dev.lock);
-    return len;
 }
 
 int virtio_console_write(const char *data, int len)
@@ -270,6 +305,29 @@ void virtio_console_get_size(uint16_t *cols, uint16_t *rows)
         *cols = console_dev.cols;
     if (rows != NULL)
         *rows = console_dev.rows;
+}
+
+static void console_cleanup(virtio_state_t *common)
+{
+    console_dev.ready = false;
+    if (console_dev.rx_buf_phys != 0)
+    {
+        physmem_free(console_dev.rx_buf_phys,
+                     (size_t)console_dev.rx_count * VIRTIO_CONSOLE_RX_BUF_SIZE);
+        console_dev.rx_buf_phys = 0;
+    }
+    if (console_dev.tx_buf_phys != 0)
+    {
+        physmem_free(console_dev.tx_buf_phys, VIRTIO_CONSOLE_TX_BUF_SIZE);
+        console_dev.tx_buf_phys = 0;
+    }
+    console_dev.rx_buf_virt = NULL;
+    console_dev.tx_buf_virt = NULL;
+    console_dev.common = NULL;
+    console_poll_state.inited = false;
+    console_poll_state.signalled = false;
+    if (common != NULL)
+        virtio_shutdown(common);
 }
 
 int module_init(void *ecam_addr)
@@ -306,41 +364,53 @@ int module_init(void *ecam_addr)
     if ((features1 & 1u) == 0)
     {
         DEBUG_PRINT("[VirtioConsole] VIRTIO_F_VERSION_1 not offered\r\n");
-        return 0;
+        goto fail;
     }
     virtio_setfeatures(common, 1, 1u);
     virtio_setfeatures(common, 0, 0);
     if (!virtio_features_ok(common))
     {
         DEBUG_PRINT("[VirtioConsole] FEATURES_OK rejected\r\n");
-        return 0;
+        goto fail;
     }
 
     void *rxq = virtio_setupqueue(common, 0, VIRTIO_CONSOLE_QUEUE_LEN);
-    void *txq = virtio_setupqueue(common, 1, VIRTIO_CONSOLE_QUEUE_LEN);
-    if (rxq == NULL || txq == NULL)
+    if (rxq == NULL)
     {
-        DEBUG_PRINT("[VirtioConsole] queue setup failed\r\n");
-        return 0;
+        DEBUG_PRINT("[VirtioConsole] rx queue setup failed\r\n");
+        goto fail;
     }
-
-    console_dev.qlen = VIRTIO_CONSOLE_QUEUE_LEN;
+    common->common_cfg->queue_select = 0;
+    uint16_t rx_qlen = common->common_cfg->queue_size;
+    void *txq = virtio_setupqueue(common, 1, VIRTIO_CONSOLE_QUEUE_LEN);
+    if (txq == NULL)
+    {
+        DEBUG_PRINT("[VirtioConsole] tx queue setup failed\r\n");
+        goto fail;
+    }
+    common->common_cfg->queue_select = 1;
+    uint16_t tx_qlen = common->common_cfg->queue_size;
+    if (rx_qlen == 0 || tx_qlen == 0)
+    {
+        DEBUG_PRINT("[VirtioConsole] invalid queue size\r\n");
+        goto fail;
+    }
+    console_dev.rx_qlen = rx_qlen;
+    console_dev.tx_qlen = tx_qlen;
 
     uint8_t *rxbase = (uint8_t *)rxq;
     console_dev.rx_desc = (virtq_desc_t *)rxbase;
     console_dev.rx_avail = (virtq_avail_t *)(rxbase +
-                                             16 * VIRTIO_CONSOLE_QUEUE_LEN);
+                                             virtio_queue_avail_offset(rx_qlen));
     console_dev.rx_used = (virtq_used_t *)(rxbase +
-                                           16 * VIRTIO_CONSOLE_QUEUE_LEN +
-                                           6 + 2 * VIRTIO_CONSOLE_QUEUE_LEN);
+                                           virtio_queue_used_offset(rx_qlen));
 
     uint8_t *txbase = (uint8_t *)txq;
     console_dev.tx_desc = (virtq_desc_t *)txbase;
     console_dev.tx_avail = (virtq_avail_t *)(txbase +
-                                             16 * VIRTIO_CONSOLE_QUEUE_LEN);
+                                             virtio_queue_avail_offset(tx_qlen));
     console_dev.tx_used = (virtq_used_t *)(txbase +
-                                           16 * VIRTIO_CONSOLE_QUEUE_LEN +
-                                           6 + 2 * VIRTIO_CONSOLE_QUEUE_LEN);
+                                           virtio_queue_used_offset(tx_qlen));
 
     if (common->dev_cfg != NULL)
     {
@@ -349,15 +419,20 @@ int module_init(void *ecam_addr)
         console_dev.rows = cfg[1];
     }
 
+    uint16_t rx_n = VIRTIO_CONSOLE_RX_BUFS;
+    if (rx_n > rx_qlen)
+        rx_n = rx_qlen;
+    console_dev.rx_count = rx_n;
+
     virtio_driver_ok(common);
 
-    size_t rx_bytes = VIRTIO_CONSOLE_RX_BUFS * VIRTIO_CONSOLE_RX_BUF_SIZE;
+    size_t rx_bytes = (size_t)console_dev.rx_count * VIRTIO_CONSOLE_RX_BUF_SIZE;
     console_dev.rx_buf_phys = physmem_alloc(
         0, 0, physmem_alloc_flags_data | physmem_alloc_flags_zero, rx_bytes);
     if (console_dev.rx_buf_phys == PHYSMEM_NO_ALLOC)
     {
         DEBUG_PRINT("[VirtioConsole] out of memory allocating RX buffer\r\n");
-        return 0;
+        goto fail;
     }
     console_dev.rx_buf_virt = (uint8_t *)vmem_phystovirt(
         (intptr_t)console_dev.rx_buf_phys, rx_bytes,
@@ -365,9 +440,7 @@ int module_init(void *ecam_addr)
     if (console_dev.rx_buf_virt == NULL)
     {
         DEBUG_PRINT("[VirtioConsole] RX buffer map failed\r\n");
-        physmem_free(console_dev.rx_buf_phys, rx_bytes);
-        console_dev.rx_buf_phys = 0;
-        return 0;
+        goto fail;
     }
 
     console_dev.tx_buf_phys = physmem_alloc(
@@ -376,9 +449,7 @@ int module_init(void *ecam_addr)
     if (console_dev.tx_buf_phys == PHYSMEM_NO_ALLOC)
     {
         DEBUG_PRINT("[VirtioConsole] out of memory allocating TX buffer\r\n");
-        physmem_free(console_dev.rx_buf_phys, rx_bytes);
-        console_dev.rx_buf_phys = 0;
-        return 0;
+        goto fail;
     }
     console_dev.tx_buf_virt = (uint8_t *)vmem_phystovirt(
         (intptr_t)console_dev.tx_buf_phys, VIRTIO_CONSOLE_TX_BUF_SIZE,
@@ -386,11 +457,7 @@ int module_init(void *ecam_addr)
     if (console_dev.tx_buf_virt == NULL)
     {
         DEBUG_PRINT("[VirtioConsole] TX buffer map failed\r\n");
-        physmem_free(console_dev.rx_buf_phys, rx_bytes);
-        physmem_free(console_dev.tx_buf_phys, VIRTIO_CONSOLE_TX_BUF_SIZE);
-        console_dev.rx_buf_phys = 0;
-        console_dev.tx_buf_phys = 0;
-        return 0;
+        goto fail;
     }
 
     console_dev.ready = true;
@@ -409,17 +476,22 @@ int module_init(void *ecam_addr)
 
     cs_id task_id = 0;
     if (task_create_kernel("virtio_console_0", task_permissions_kernel,
-                           &task_id) == CS_OK)
-    {
-        if (task_start_kernel(task_id, console_task_handler, NULL) == CS_OK)
-            console_poll_state.inited = true;
-        else
-            DEBUG_PRINT("[VirtioConsole] RX task start failed\r\n");
-    }
-    else
+                           &task_id) != CS_OK)
     {
         DEBUG_PRINT("[VirtioConsole] RX task create failed\r\n");
+        goto fail;
     }
+    if (task_start_kernel(task_id, console_task_handler, NULL) != CS_OK)
+    {
+        DEBUG_PRINT("[VirtioConsole] RX task start failed\r\n");
+        task_end_kernel(task_id);
+        goto fail;
+    }
+    console_poll_state.inited = true;
 
+    return 0;
+
+fail:
+    console_cleanup(common);
     return 0;
 }

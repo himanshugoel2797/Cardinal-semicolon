@@ -187,6 +187,118 @@ class InvalidInputTests(unittest.TestCase):
         )
         self.assertEqual(len(iface.operations), 2)
 
+    def test_generated_symbol_collisions(self):
+        # op dispatch collides with the generated <prefix>_dispatch table.
+        self.assertRejected(
+            "interface foo version 1 { op dispatch(); }", "collision"
+        )
+        # op ping + op handle_ping both generate foo_handle_ping.
+        self.assertRejected(
+            "interface foo version 1 { op ping(); op handle_ping(); }", "collision"
+        )
+        # op ping + op ping_req_t both generate foo_ping_req_t.
+        self.assertRejected(
+            "interface foo version 1 { op ping(); op ping_req_t(); }", "collision"
+        )
+        # op ping + op wrap_ping both generate foo_wrap_ping.
+        self.assertRejected(
+            "interface foo version 1 { op ping(); op wrap_ping(); }", "collision"
+        )
+        # Reverse declaration order must be rejected as well.
+        self.assertRejected(
+            "interface foo version 1 { op handle_ping(); op ping(); }", "collision"
+        )
+        self.assertRejected(
+            "interface foo version 1 { op ping_req_t(); op ping(); }", "collision"
+        )
+        # interface ipc + op call generates ipc_call, colliding with the runtime.
+        self.assertRejected(
+            "interface ipc version 1 { op call(); }", "collision"
+        )
+        self.assertRejected(
+            "interface ipc version 1 { op cap_t(); }", "collision"
+        )
+        self.assertRejected(
+            "interface ipc version 1 { op endpoint_create(); }", "collision"
+        )
+
+    def test_field_names_colliding_with_includes(self):
+        for name in (
+            "bool",
+            "true",
+            "false",
+            "NULL",
+            "uint8_t",
+            "uint32_t",
+            "int64_t",
+            "cs_error",
+            "CS_OK",
+            "ipc_cap_t",
+            "ipc_handler_fn",
+            "ipc_dispatch_entry_t",
+            "ipc_call",
+            "IPC_CAP_INVALID",
+            "IPC_MAX_OPS",
+        ):
+            with self.subTest(name=name):
+                self.assertRejected(
+                    f"interface foo version 1 {{ op x(in u32 {name}); }}",
+                    "reserved",
+                )
+        self.assertRejected(
+            "interface foo version 1 { op x(in bytes NULL[4]); }", "reserved"
+        )
+
+    def test_field_name_colliding_with_generated_identifier(self):
+        self.assertRejected(
+            "interface blk version 1 { op read(in u32 BLK_OP_READ); }",
+            "collides",
+        )
+        self.assertRejected(
+            "interface blk version 1 { op read(in u32 blk_dispatch); }",
+            "collides",
+        )
+
+    def test_operation_limit(self):
+        ops256 = "\n".join(f"op op{i}();" for i in range(256))
+        iface = dispatchgen.parse_idl(
+            f"interface big version 1 {{ {ops256} }}"
+        )
+        self.assertEqual(len(iface.operations), 256)
+
+        ops257 = "\n".join(f"op op{i}();" for i in range(257))
+        self.assertRejected(
+            f"interface big version 1 {{ {ops257} }}",
+            "more than 256 operations",
+        )
+
+    def test_wire_size_overflow(self):
+        # Byte array length does not fit in uint32_t.
+        self.assertRejected(
+            "interface foo version 1 { op x(in bytes b[4294967296]); }",
+            "uint32_t",
+        )
+        # Two byte arrays whose combined request size exceeds uint32_t.
+        self.assertRejected(
+            "interface foo version 1 { op x(in bytes a[4294967295], in bytes b[1]); }",
+            "uint32_t",
+        )
+        # Padding/alignment pushes the request struct over uint32_t.
+        self.assertRejected(
+            "interface foo version 1 { op x(in bytes a[4294967295], in u64 b); }",
+            "uint32_t",
+        )
+        # Reply-side overflow is checked independently.
+        self.assertRejected(
+            "interface foo version 1 { op x(out bytes a[4294967295], out bytes b[1]); }",
+            "uint32_t",
+        )
+        # The maximum uint32_t struct size is still accepted.
+        iface = dispatchgen.parse_idl(
+            "interface foo version 1 { op x(in bytes a[4294967295]); }"
+        )
+        self.assertEqual(iface.operations[0].fields[0].array_len, 4294967295)
+
     def test_bad_array_length(self):
         self.assertRejected(
             "interface foo version 1 { op x(in bytes b[0]); }", ">= 1"

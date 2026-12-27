@@ -29,8 +29,11 @@ static uint64_t tsc_calibrate_pit(void) {
     __asm__ volatile("rdtsc" : "=d"(e_edx), "=a"(e_eax));
     uint64_t end = (e_edx << 32) | (e_eax & 0xffffffff);
 
+    uint64_t elapsed = end - start;
+    if(elapsed == 0)
+        return 0;
     // (cycles elapsed in calib_ms) scaled up to cycles per second.
-    return (end - start) * (1000 / calib_ms);
+    return elapsed * (1000 / calib_ms);
 }
 
 PRIVATE bool use_tsc() {
@@ -38,24 +41,14 @@ PRIVATE bool use_tsc() {
     if(registry_readkey_bool("HW/PROC", "TSC_AVAIL", &tsc_valid) != CS_OK)
         return false;
 
-    bool tsc_deadline = false;
-    if(registry_readkey_bool("HW/PROC", "TSC_DEADLINE", &tsc_deadline) != CS_OK)
-        return false;
-
     bool tsc_invar = false;
     if(registry_readkey_bool("HW/PROC", "TSC_INVARIANT", &tsc_invar) != CS_OK)
         return false;
 
-    uint64_t tsc_freq = 0;
-    if(registry_readkey_uint("HW/PROC", "TSC_FREQ", &tsc_freq) != CS_OK)
-        return false;
-
-    uint64_t apic_freq = 0;
-    if(registry_readkey_uint("HW/PROC", "APIC_FREQ", &apic_freq) != CS_OK)
-        return false;
-
-    return true;
-    //return (tsc_valid && tsc_deadline && tsc_invar && tsc_freq != 0 && apic_freq != 0);
+    // TSC_FREQ may be 0 under QEMU/KVM and is calibrated in tsc_init(); the
+    // TSC-deadline mode is not used (we run the local APIC timer in periodic
+    // mode), so only require that the TSC exists and is invariant.
+    return tsc_valid && tsc_invar;
 }
 
 PRIVATE uint64_t tsc_read(timer_handlers_t *handlers) {
@@ -70,7 +63,7 @@ PRIVATE int tsc_init() {
     //Setup the tsc
     uint64_t cr4 = 0;
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4) :: );
-    cr4 |= (1 << 2);
+    cr4 &= ~(1ULL << 2); // clear CR4.TSD so ring3 can execute RDTSC
     __asm__ volatile("mov %0, %%cr4" :: "r"(cr4));
 
     //Add the tsc as a counter
@@ -109,7 +102,7 @@ PRIVATE int tsc_mp_init() {
     //Setup the tsc
     uint64_t cr4 = 0;
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4) :: );
-    cr4 |= (1 << 2);
+    cr4 &= ~(1ULL << 2); // clear CR4.TSD so ring3 can execute RDTSC
     __asm__ volatile("mov %0, %%cr4" :: "r"(cr4));
 
     //Initialize the apic timer

@@ -237,6 +237,36 @@ static bool hda_verb_noreply(hdaudio_instance_t *instance, uint8_t addr,
     return hda_send_verb(instance, addr, node, payload, &dummy);
 }
 
+// --- amplifier helpers ------------------------------------------------------
+static int hda_apply_node_amp(hdaudio_instance_t *instance,
+                              hdaudio_endpoint_t *ep, uint8_t node,
+                              uint32_t gain, bool mute)
+{
+    if (instance == NULL || ep == NULL || instance->nodes == NULL ||
+        ep->addr >= HDAUDIO_MAX_CODECS || instance->nodes[ep->addr] == NULL)
+        return -1;
+    hdaudio_node_t *n = &instance->nodes[ep->addr][node];
+    bool has_amp = ep->is_input ? HDA_WIDGET_HAS_IN_AMP(n->caps)
+                                : HDA_WIDGET_HAS_OUT_AMP(n->caps);
+    if (!has_amp)
+        return -1;
+    uint32_t payload = ep->is_input
+                           ? HDA_AMP_IN_PAYLOAD(gain, mute)
+                           : HDA_AMP_OUT_PAYLOAD(gain, mute);
+    if (!hda_send_verb(instance, ep->addr, node,
+                       HDA_V4(HDA_VERB_SET_AMP_GAIN_MUTE, payload), NULL))
+        return -1;
+    return 0;
+}
+
+static int hda_apply_amp(hdaudio_instance_t *instance,
+                         hdaudio_endpoint_t *ep, uint32_t gain, bool mute)
+{
+    if (instance == NULL || ep == NULL || !ep->amp_valid)
+        return -1;
+    return hda_apply_node_amp(instance, ep, ep->amp_node, gain, mute);
+}
+
 // --- controller reset + CORB/RIRB setup -------------------------------------
 static bool hda_reset_controller(hdaudio_instance_t *instance)
 {
@@ -338,7 +368,6 @@ static void hda_scan_node_params(hdaudio_instance_t *instance, uint8_t addr,
                        GET_PARAM(hdaudio_param_node_cnt), &v))
         return; // node does not exist / no response
 
-    n->isValid = true;
     n->starting_sub_node = (uint8_t)((v >> 16) & 0xFF);
     n->sub_node_cnt = (uint8_t)(v & 0xFF);
 
@@ -357,11 +386,32 @@ static void hda_scan_node_params(hdaudio_instance_t *instance, uint8_t addr,
         n->output_delay = (uint8_t)(v & 0x0F);
     }
 
+    if (node_id == 0)
+    {
+        // Root node carries the function-group topology but has no widget
+        // capabilities of its own.
+        n->isValid = true;
+        return;
+    }
+
+    if ((n->grp_type & 0x7F) == 1)
+    {
+        // Audio function group node, not a widget.
+        n->isValid = true;
+        return;
+    }
+
     if (!hda_send_verb(instance, addr, node_id,
                        GET_PARAM(hdaudio_param_audio_widget_caps), &v))
         return;
+    if (v == 0)
+        return;
+    uint32_t wtype = (v >> 20) & 0xF;
+    if (wtype > (uint32_t)hdaudio_widget_volume_knob)
+        return;
     n->caps = v;
-    n->widgetType = (hdaudio_widget_type_t)((v >> 20) & 0xF);
+    n->widgetType = (hdaudio_widget_type_t)wtype;
+    n->isValid = true;
 
     if (hda_send_verb(instance, addr, node_id,
                       GET_PARAM(hdaudio_param_pin_caps), &v))
@@ -393,16 +443,16 @@ static void hda_read_conn_list(hdaudio_instance_t *instance, uint8_t addr,
                                uint8_t node_id)
 {
     hdaudio_node_t *n = &instance->nodes[addr][node_id];
+    if (n->conn_list != NULL)
+    {
+        free(n->conn_list);
+        n->conn_list = NULL;
+    }
     uint32_t raw = n->conn_list_len;
     uint32_t len = raw & 0x7F;
     if (len == 0)
         return;
-    if (raw & 0x80)
-    {
-        DEBUG_PRINT("[HDAudio] warning: long-form connection list unsupported\r\n");
-        n->conn_list_len = 0;
-        return;
-    }
+    bool long_form = (raw & 0x80) != 0;
     n->conn_list = (uint8_t *)malloc(len);
     if (n->conn_list == NULL)
     {
@@ -410,13 +460,33 @@ static void hda_read_conn_list(hdaudio_instance_t *instance, uint8_t addr,
         return;
     }
     memset(n->conn_list, 0, len);
-    for (uint32_t off = 0; off < len; off += 4)
+    if (long_form)
     {
-        uint32_t resp = 0;
-        if (!hda_send_verb(instance, addr, node_id, GET_CONN_LIST(off), &resp))
-            continue;
-        for (uint32_t k = 0; k < 4 && off + k < len; k++)
-            n->conn_list[off + k] = (uint8_t)((resp >> (8 * k)) & 0xFF);
+        // Long-form entries are 16-bit; two entries are returned per verb.
+        for (uint32_t off = 0; off < len; off += 2)
+        {
+            uint32_t resp = 0;
+            if (!hda_send_verb(instance, addr, node_id, GET_CONN_LIST(off),
+                               &resp))
+                continue;
+            for (uint32_t k = 0; k < 2 && off + k < len; k++)
+            {
+                uint32_t entry = (resp >> (16u * k)) & 0xFFFFu;
+                n->conn_list[off + k] = (uint8_t)(entry & 0xFFu);
+            }
+        }
+    }
+    else
+    {
+        for (uint32_t off = 0; off < len; off += 4)
+        {
+            uint32_t resp = 0;
+            if (!hda_send_verb(instance, addr, node_id, GET_CONN_LIST(off),
+                               &resp))
+                continue;
+            for (uint32_t k = 0; k < 4 && off + k < len; k++)
+                n->conn_list[off + k] = (uint8_t)((resp >> (8u * k)) & 0xFFu);
+        }
     }
 }
 
@@ -428,6 +498,17 @@ static void hda_enumerate_codec(hdaudio_instance_t *instance, uint8_t addr)
             (hdaudio_node_t *)malloc(sizeof(hdaudio_node_t) * HDAUDIO_MAX_NODES);
         if (instance->nodes[addr] == NULL)
             return;
+    }
+    else
+    {
+        for (uint32_t j = 0; j < HDAUDIO_MAX_NODES; j++)
+        {
+            if (instance->nodes[addr][j].conn_list != NULL)
+            {
+                free(instance->nodes[addr][j].conn_list);
+                instance->nodes[addr][j].conn_list = NULL;
+            }
+        }
     }
     memset(instance->nodes[addr], 0,
            sizeof(hdaudio_node_t) * HDAUDIO_MAX_NODES);
@@ -549,15 +630,24 @@ static int hda_resolve_input_conv(hdaudio_instance_t *instance, uint8_t addr,
 
 static uint32_t hda_amp_gain_steps(uint32_t amp_caps)
 {
-    uint32_t steps = (amp_caps >> 8) & 0x7F;
-    return steps != 0 ? steps : 0x4B;
+    return (amp_caps >> 8) & 0x7F;
+}
+
+static uint32_t hda_volume_to_gain(uint32_t volume, uint32_t steps)
+{
+    if (volume > 100)
+        volume = 100;
+    uint32_t gain = (volume * steps) / 100u;
+    if (gain > 127u)
+        gain = 127u;
+    return gain;
 }
 
 static hdaudio_endpoint_t *hda_add_endpoint(hdaudio_instance_t *instance,
                                             uint8_t addr, uint8_t afg,
                                             uint8_t pin, uint8_t conv,
                                             bool is_input, uint8_t dev_code,
-                                            bool present)
+                                            bool present, bool presence_detect)
 {
     if (instance->endpoint_count >= HDAUDIO_MAX_ENDPOINTS)
         return NULL;
@@ -571,18 +661,36 @@ static hdaudio_endpoint_t *hda_add_endpoint(hdaudio_instance_t *instance,
     ep->is_input = is_input;
     ep->dev_code = dev_code;
     ep->present = present;
+    ep->presence_detect = presence_detect;
     ep->volume = 100;
     ep->muted = false;
 
     hdaudio_node_t *pin_node = &instance->nodes[addr][pin];
+    hdaudio_node_t *conv_node = &instance->nodes[addr][conv];
     bool pin_has_amp = is_input ? HDA_WIDGET_HAS_IN_AMP(pin_node->caps)
                                 : HDA_WIDGET_HAS_OUT_AMP(pin_node->caps);
-    uint8_t amp_node = pin_has_amp ? pin : conv;
-    hdaudio_node_t *amp = &instance->nodes[addr][amp_node];
-    uint32_t amp_caps = is_input ? amp->input_amp_cap : amp->output_amp_cap;
+    bool conv_has_amp = is_input ? HDA_WIDGET_HAS_IN_AMP(conv_node->caps)
+                                 : HDA_WIDGET_HAS_OUT_AMP(conv_node->caps);
+    uint8_t amp_node = 0;
+    uint32_t amp_caps = 0;
+    bool amp_valid = false;
+    if (pin_has_amp)
+    {
+        amp_node = pin;
+        amp_caps = is_input ? pin_node->input_amp_cap
+                            : pin_node->output_amp_cap;
+        amp_valid = true;
+    }
+    else if (conv_has_amp)
+    {
+        amp_node = conv;
+        amp_caps = is_input ? conv_node->input_amp_cap
+                            : conv_node->output_amp_cap;
+        amp_valid = true;
+    }
     ep->amp_node = amp_node;
-    ep->amp_steps = (uint8_t)hda_amp_gain_steps(amp_caps);
-    ep->amp_valid = true;
+    ep->amp_valid = amp_valid;
+    ep->amp_steps = amp_valid ? (uint8_t)hda_amp_gain_steps(amp_caps) : 0;
     return ep;
 }
 
@@ -609,11 +717,20 @@ static void hda_scan_endpoints(hdaudio_instance_t *instance, uint8_t addr)
             if (conn == 1) // port connectivity 1 = no physical connection
                 continue;
 
-            uint32_t sense = 0;
+            // Only jacks with presence-detect capability need polling.
+            // Fixed-function/internal pins (connectivity 2/3) and pins
+            // without presence detect are always present.
+            bool jack_detect =
+                (pin_node->pin_cap & HDA_PIN_CAP_PRESENT_DETECT) != 0;
+            bool presence_detect = (conn == 0) && jack_detect;
             bool present = true;
-            if (hda_send_verb(instance, addr, (uint8_t)w,
-                              HDA_V12(HDA_VERB_GET_PIN_SENSE, 0), &sense))
-                present = (sense & HDA_PIN_SENSE_PRESENT) != 0;
+            if (presence_detect)
+            {
+                uint32_t sense = 0;
+                if (hda_send_verb(instance, addr, (uint8_t)w,
+                                  HDA_V12(HDA_VERB_GET_PIN_SENSE, 0), &sense))
+                    present = (sense & HDA_PIN_SENSE_PRESENT) != 0;
+            }
 
             bool out_cap = (pin_node->pin_cap & HDA_PIN_CAP_OUTPUT) != 0;
             bool in_cap = (pin_node->pin_cap & HDA_PIN_CAP_INPUT) != 0;
@@ -626,7 +743,7 @@ static void hda_scan_endpoints(hdaudio_instance_t *instance, uint8_t addr)
                 if (dac >= 0)
                     hda_add_endpoint(instance, addr, (uint8_t)afg,
                                      (uint8_t)w, (uint8_t)dac, false, dev,
-                                     present);
+                                     present, presence_detect);
             }
             if (in_cap)
             {
@@ -636,7 +753,7 @@ static void hda_scan_endpoints(hdaudio_instance_t *instance, uint8_t addr)
                 if (adc >= 0)
                     hda_add_endpoint(instance, addr, (uint8_t)afg,
                                      (uint8_t)w, (uint8_t)adc, true, dev,
-                                     present);
+                                     present, presence_detect);
             }
         }
     }
@@ -666,14 +783,20 @@ int hdaudio_enumerate_endpoints(hdaudio_instance_t *instance, uint32_t start_id)
     instance->endpoint_count = 0;
     instance->next_endpoint_id = start_id;
 
+    uint16_t codec_mask = instance->codecs;
+    bool fallback_probe = (codec_mask == 0);
     for (uint8_t addr = 0; addr < 15; addr++)
     {
+        if (!fallback_probe && (codec_mask & (1u << addr)) == 0)
+            continue;
         uint32_t vid = 0;
         if (!hda_send_verb(instance, addr, 0,
                            GET_PARAM(hdaudio_param_vendor_device_id), &vid))
             continue;
         if (vid == 0)
             continue;
+        if (fallback_probe)
+            instance->codecs |= (uint16_t)(1u << addr);
 
         hda_enumerate_codec(instance, addr);
         hda_scan_endpoints(instance, addr);
@@ -703,12 +826,14 @@ hdaudio_endpoint_t *hdaudio_find_endpoint(hdaudio_instance_t *instance,
 }
 
 static hdaudio_endpoint_t *hda_find_ep_dev(hdaudio_instance_t *instance,
-                                           bool is_input, uint8_t dev)
+                                           bool is_input, uint8_t dev,
+                                           bool require_present)
 {
     for (uint32_t i = 0; i < instance->endpoint_count; i++)
     {
         hdaudio_endpoint_t *ep = &instance->endpoints[i];
-        if (ep->is_input == is_input && ep->dev_code == dev)
+        if (ep->is_input == is_input && ep->dev_code == dev &&
+            (!require_present || ep->present))
             return ep;
     }
     return NULL;
@@ -718,16 +843,20 @@ hdaudio_endpoint_t *hdaudio_primary_output(hdaudio_instance_t *instance)
 {
     if (instance == NULL)
         return NULL;
-    // Prefer internal speaker (dev 1), then line-out (0), then headphone (2).
-    hdaudio_endpoint_t *ep = hda_find_ep_dev(instance, false, 1);
+    // Prefer present internal speaker (dev 1), then line-out (0), then
+    // headphone (2); fall back to any present output, then any output.
+    hdaudio_endpoint_t *ep = hda_find_ep_dev(instance, false, 1, true);
     if (ep != NULL)
         return ep;
-    ep = hda_find_ep_dev(instance, false, 0);
+    ep = hda_find_ep_dev(instance, false, 0, true);
     if (ep != NULL)
         return ep;
-    ep = hda_find_ep_dev(instance, false, 2);
+    ep = hda_find_ep_dev(instance, false, 2, true);
     if (ep != NULL)
         return ep;
+    for (uint32_t i = 0; i < instance->endpoint_count; i++)
+        if (!instance->endpoints[i].is_input && instance->endpoints[i].present)
+            return &instance->endpoints[i];
     for (uint32_t i = 0; i < instance->endpoint_count; i++)
         if (!instance->endpoints[i].is_input)
             return &instance->endpoints[i];
@@ -744,10 +873,6 @@ int hdaudio_configure_output(hdaudio_instance_t *instance,
     uint8_t afg = ep->afg;
     uint8_t dac = ep->conv;
     uint8_t pin = ep->pin;
-    uint32_t dac_gain = hda_amp_gain_steps(
-        instance->nodes[addr][dac].output_amp_cap);
-    uint32_t pin_gain = hda_amp_gain_steps(
-        instance->nodes[addr][pin].output_amp_cap);
 
     hda_verb_noreply(instance, addr, afg,
                      HDA_V12(HDA_VERB_SET_POWER_STATE, 0));
@@ -756,28 +881,50 @@ int hdaudio_configure_output(hdaudio_instance_t *instance,
     hda_verb_noreply(instance, addr, pin,
                      HDA_V12(HDA_VERB_SET_POWER_STATE, 0));
 
-    // DAC: 48 kHz/16-bit/stereo, stream tag + channel 0, unmute output amp.
-    hda_verb_noreply(instance, addr, dac,
-                     HDA_V4(HDA_VERB_SET_CONVERTER_FORMAT,
-                            HDA_FMT_48K_16_STEREO));
-    hda_verb_noreply(instance, addr, dac,
-                     HDA_V12(HDA_VERB_SET_STREAM_CHANNEL,
-                             (uint32_t)(instance->stream_num & 0xF) << 4));
-    hda_verb_noreply(instance, addr, dac,
-                     HDA_V4(HDA_VERB_SET_AMP_GAIN_MUTE,
-                            HDA_AMP_OUT_PAYLOAD(dac_gain, false)));
+    // DAC: 48 kHz/16-bit/stereo, stream tag + channel 0. Amplifier state is
+    // applied below from the endpoint so playback never resets volume/mute.
+    if (!hda_verb_noreply(instance, addr, dac,
+                          HDA_V4(HDA_VERB_SET_CONVERTER_FORMAT,
+                                 HDA_FMT_48K_16_STEREO)))
+        return -1;
+    if (!hda_verb_noreply(instance, addr, dac,
+                          HDA_V12(HDA_VERB_SET_STREAM_CHANNEL,
+                                  (uint32_t)(instance->stream_num & 0xF) << 4)))
+        return -1;
 
     // Pin: route to DAC (if present in its connection list), enable output
-    // drive + headphone amp, unmute its own output amp, enable EAPD/BTL.
+    // drive + headphone amp, enable EAPD/BTL.
     int ci = hda_conn_find(instance, addr, pin, dac);
-    if (ci >= 0)
-        hda_verb_noreply(instance, addr, pin,
-                         HDA_V12(HDA_VERB_SET_CONN_SELECT, (uint32_t)ci));
-    hda_verb_noreply(instance, addr, pin,
-                     HDA_V12(HDA_VERB_SET_PIN_CONTROL, 0xC0));
-    hda_verb_noreply(instance, addr, pin,
-                     HDA_V4(HDA_VERB_SET_AMP_GAIN_MUTE,
-                            HDA_AMP_OUT_PAYLOAD(pin_gain, false)));
+    if (ci >= 0 &&
+        !hda_verb_noreply(instance, addr, pin,
+                          HDA_V12(HDA_VERB_SET_CONN_SELECT, (uint32_t)ci)))
+        return -1;
+    if (!hda_verb_noreply(instance, addr, pin,
+                          HDA_V12(HDA_VERB_SET_PIN_CONTROL, 0xC0)))
+        return -1;
+
+    if (ep->amp_valid)
+    {
+        uint32_t gain = hda_volume_to_gain(ep->volume, ep->amp_steps);
+        if (hda_apply_amp(instance, ep, gain, ep->muted) != 0)
+            return -1;
+    }
+    // Keep any secondary amp in the path at full gain, unmuted, without
+    // overwriting the endpoint's selected amplifier state.
+    if (dac != ep->amp_node &&
+        HDA_WIDGET_HAS_OUT_AMP(instance->nodes[addr][dac].caps))
+    {
+        uint32_t g = hda_amp_gain_steps(
+            instance->nodes[addr][dac].output_amp_cap);
+        hda_apply_node_amp(instance, ep, dac, g, false);
+    }
+    if (pin != ep->amp_node &&
+        HDA_WIDGET_HAS_OUT_AMP(instance->nodes[addr][pin].caps))
+    {
+        uint32_t g = hda_amp_gain_steps(
+            instance->nodes[addr][pin].output_amp_cap);
+        hda_apply_node_amp(instance, ep, pin, g, false);
+    }
     hda_verb_noreply(instance, addr, pin,
                      HDA_V12(HDA_VERB_SET_EAPD_BTL, 0x02));
     return 0;
@@ -792,8 +939,6 @@ int hdaudio_configure_input(hdaudio_instance_t *instance,
     uint8_t afg = ep->afg;
     uint8_t adc = ep->conv;
     uint8_t pin = ep->pin;
-    uint32_t gain = hda_amp_gain_steps(
-        instance->nodes[addr][adc].input_amp_cap);
 
     hda_verb_noreply(instance, addr, afg,
                      HDA_V12(HDA_VERB_SET_POWER_STATE, 0));
@@ -802,25 +947,44 @@ int hdaudio_configure_input(hdaudio_instance_t *instance,
     hda_verb_noreply(instance, addr, pin,
                      HDA_V12(HDA_VERB_SET_POWER_STATE, 0));
 
-    hda_verb_noreply(instance, addr, pin,
-                     HDA_V12(HDA_VERB_SET_PIN_CONTROL, 0x20));
-    hda_verb_noreply(instance, addr, pin,
-                     HDA_V4(HDA_VERB_SET_AMP_GAIN_MUTE,
-                            HDA_AMP_IN_PAYLOAD(gain, false)));
+    if (!hda_verb_noreply(instance, addr, pin,
+                          HDA_V12(HDA_VERB_SET_PIN_CONTROL, 0x20)))
+        return -1;
 
     int ci = hda_conn_find(instance, addr, adc, pin);
-    if (ci >= 0)
-        hda_verb_noreply(instance, addr, adc,
-                         HDA_V12(HDA_VERB_SET_CONN_SELECT, (uint32_t)ci));
-    hda_verb_noreply(instance, addr, adc,
-                     HDA_V4(HDA_VERB_SET_CONVERTER_FORMAT,
-                            HDA_FMT_48K_16_STEREO));
-    hda_verb_noreply(instance, addr, adc,
-                     HDA_V12(HDA_VERB_SET_STREAM_CHANNEL,
-                             (uint32_t)(stream_num & 0xF) << 4));
-    hda_verb_noreply(instance, addr, adc,
-                     HDA_V4(HDA_VERB_SET_AMP_GAIN_MUTE,
-                            HDA_AMP_IN_PAYLOAD(gain, false)));
+    if (ci >= 0 &&
+        !hda_verb_noreply(instance, addr, adc,
+                          HDA_V12(HDA_VERB_SET_CONN_SELECT, (uint32_t)ci)))
+        return -1;
+    if (!hda_verb_noreply(instance, addr, adc,
+                          HDA_V4(HDA_VERB_SET_CONVERTER_FORMAT,
+                                 HDA_FMT_48K_16_STEREO)))
+        return -1;
+    if (!hda_verb_noreply(instance, addr, adc,
+                          HDA_V12(HDA_VERB_SET_STREAM_CHANNEL,
+                                  (uint32_t)(stream_num & 0xF) << 4)))
+        return -1;
+
+    if (ep->amp_valid)
+    {
+        uint32_t gain = hda_volume_to_gain(ep->volume, ep->amp_steps);
+        if (hda_apply_amp(instance, ep, gain, ep->muted) != 0)
+            return -1;
+    }
+    if (pin != ep->amp_node &&
+        HDA_WIDGET_HAS_IN_AMP(instance->nodes[addr][pin].caps))
+    {
+        uint32_t g = hda_amp_gain_steps(
+            instance->nodes[addr][pin].input_amp_cap);
+        hda_apply_node_amp(instance, ep, pin, g, false);
+    }
+    if (adc != ep->amp_node &&
+        HDA_WIDGET_HAS_IN_AMP(instance->nodes[addr][adc].caps))
+    {
+        uint32_t g = hda_amp_gain_steps(
+            instance->nodes[addr][adc].input_amp_cap);
+        hda_apply_node_amp(instance, ep, adc, g, false);
+    }
     return 0;
 }
 
@@ -846,11 +1010,30 @@ static bool hda_stream_run(hdaudio_instance_t *instance, uint32_t sd,
                            uintptr_t buf_phys, uint32_t total_bytes,
                            uint8_t stream_num)
 {
-    if (total_bytes < 2)
+    if (total_bytes < 4 || (total_bytes & 3u) != 0)
         return false;
-    uint32_t half = total_bytes / 2;
-    hda_bdl_entry(bdl, 0, buf_phys, half);
-    hda_bdl_entry(bdl, 16, buf_phys + half, total_bytes - half);
+    // Split on a frame (4-byte) boundary; odd frame counts use one entry
+    // rather than a sub-frame second BDL entry.
+    uint32_t half = (total_bytes / 2u) & ~3u;
+    uint32_t entries = 1;
+    if (half != 0 && half < total_bytes)
+    {
+        hda_bdl_entry(bdl, 0, buf_phys, half);
+        hda_bdl_entry(bdl, 16, buf_phys + half, total_bytes - half);
+        entries = 2;
+    }
+    else
+    {
+        hda_bdl_entry(bdl, 0, buf_phys, total_bytes);
+    }
+
+    // Clear RUN and wait for the stream to stop before resetting it.
+    uint8_t ctl = hda_r8(instance, sd + HDA_SD_CTL);
+    if (ctl & HDA_SD_CTL_RUN)
+        hda_w8(instance, sd + HDA_SD_CTL, (uint8_t)(ctl & ~HDA_SD_CTL_RUN));
+    if (!hda_wait8(instance, sd + HDA_SD_CTL, HDA_SD_CTL_RUN, 0,
+                   HDA_STREAM_TIMEOUT_NS))
+        return false;
 
     // Reset the stream descriptor (SRST 1 -> wait -> 0 -> wait).
     hda_w8(instance, sd + HDA_SD_CTL, (uint8_t)HDA_SD_CTL_SRST);
@@ -866,7 +1049,7 @@ static bool hda_stream_run(hdaudio_instance_t *instance, uint32_t sd,
     hda_w32(instance, sd + HDA_SD_BDPL, (uint32_t)(bdl_phys & 0xFFFFFFFFu));
     hda_w32(instance, sd + HDA_SD_BDPU, (uint32_t)(bdl_phys >> 32));
     hda_w32(instance, sd + HDA_SD_CBL, total_bytes);
-    hda_w16(instance, sd + HDA_SD_LVI, 1);
+    hda_w16(instance, sd + HDA_SD_LVI, (uint16_t)(entries - 1u));
     hda_w16(instance, sd + HDA_SD_FMT, (uint16_t)HDA_FMT_48K_16_STEREO);
     hda_w8(instance, sd + HDA_SD_CTL2,
            (uint8_t)((stream_num & 0xF) << 4));
@@ -883,6 +1066,24 @@ static void hda_stream_stop(hdaudio_instance_t *instance, uint32_t sd)
            (uint8_t)(hda_r8(instance, sd + HDA_SD_CTL) & ~HDA_SD_CTL_RUN));
     hda_wait8(instance, sd + HDA_SD_CTL, HDA_SD_CTL_RUN, 0,
               HDA_STREAM_TIMEOUT_NS);
+    hda_w8(instance, sd + HDA_SD_STS, HDA_SD_STS_CLEAR);
+}
+
+static void hda_playback_check_done(hdaudio_instance_t *instance)
+{
+    if (instance == NULL || !instance->playback_running)
+        return;
+    uint32_t sd = hda_out_sd_base(instance);
+    uint8_t ctl = hda_r8(instance, sd + HDA_SD_CTL);
+    uint8_t sts = hda_r8(instance, sd + HDA_SD_STS);
+    if (!(ctl & HDA_SD_CTL_RUN) || (sts & HDA_SD_STS_BCIS))
+    {
+        if (sts & HDA_SD_STS_CLEAR)
+            hda_w8(instance, sd + HDA_SD_STS, HDA_SD_STS_CLEAR);
+        hda_stream_stop(instance, sd);
+        instance->playback_running = false;
+        DEBUG_PRINT("[HDAudio] playback done\r\n");
+    }
 }
 
 static void hda_fill_tone(uint8_t *buf, uint32_t frames, uint32_t freq,
@@ -922,10 +1123,15 @@ int hdaudio_play_tone(hdaudio_instance_t *instance, uint32_t freq_hz,
         DEBUG_PRINT("[HDAudio] play: no output endpoint\r\n");
         return -1;
     }
-    hdaudio_configure_output(instance, ep);
 
+    hda_playback_check_done(instance);
     if (instance->playback_running)
         hdaudio_stop_playback(instance);
+    if (hdaudio_configure_output(instance, ep) != 0)
+    {
+        DEBUG_PRINT("[HDAudio] play: output configure failed\r\n");
+        return -1;
+    }
     if (instance->play_buf != NULL)
     {
         physmem_free(instance->play_buf_phys,
@@ -1014,18 +1220,6 @@ int hdaudio_stop_playback(hdaudio_instance_t *instance)
 }
 
 // --- per-endpoint volume / mute --------------------------------------------
-static int hda_apply_amp(hdaudio_instance_t *instance, hdaudio_endpoint_t *ep,
-                         uint32_t gain, bool mute)
-{
-    uint32_t payload = ep->is_input
-                           ? HDA_AMP_IN_PAYLOAD(gain, mute)
-                           : HDA_AMP_OUT_PAYLOAD(gain, mute);
-    if (!hda_send_verb(instance, ep->addr, ep->amp_node,
-                       HDA_V4(HDA_VERB_SET_AMP_GAIN_MUTE, payload), NULL))
-        return -1;
-    return 0;
-}
-
 int hdaudio_set_endpoint_volume(hdaudio_instance_t *instance, uint32_t ep_id,
                                 uint32_t volume)
 {
@@ -1034,14 +1228,10 @@ int hdaudio_set_endpoint_volume(hdaudio_instance_t *instance, uint32_t ep_id,
         return -1;
     if (volume > 100)
         volume = 100;
-    uint32_t gain = (volume * ep->amp_steps) / 100u;
-    if (gain > 127u)
-        gain = 127u;
-    bool mute = (volume == 0);
-    if (hda_apply_amp(instance, ep, gain, mute) != 0)
+    uint32_t gain = hda_volume_to_gain(volume, ep->amp_steps);
+    if (hda_apply_amp(instance, ep, gain, ep->muted) != 0)
         return -1;
     ep->volume = (uint8_t)volume;
-    ep->muted = mute;
     return 0;
 }
 
@@ -1051,9 +1241,7 @@ int hdaudio_set_endpoint_mute(hdaudio_instance_t *instance, uint32_t ep_id,
     hdaudio_endpoint_t *ep = hdaudio_find_endpoint(instance, ep_id);
     if (ep == NULL || !ep->amp_valid)
         return -1;
-    uint32_t gain = ((uint32_t)ep->volume * ep->amp_steps) / 100u;
-    if (gain > 127u)
-        gain = 127u;
+    uint32_t gain = hda_volume_to_gain(ep->volume, ep->amp_steps);
     if (hda_apply_amp(instance, ep, gain, mute) != 0)
         return -1;
     ep->muted = mute;
@@ -1065,10 +1253,13 @@ int hdaudio_poll_jacks(hdaudio_instance_t *instance)
 {
     if (instance == NULL)
         return -1;
+    hda_playback_check_done(instance);
     int changes = 0;
     for (uint32_t i = 0; i < instance->endpoint_count; i++)
     {
         hdaudio_endpoint_t *ep = &instance->endpoints[i];
+        if (!ep->presence_detect)
+            continue;
         uint32_t sense = 0;
         if (!hda_send_verb(instance, ep->addr, ep->pin,
                            HDA_V12(HDA_VERB_GET_PIN_SENSE, 0), &sense))
@@ -1090,6 +1281,7 @@ uint16_t hdaudio_poll_state_change(hdaudio_instance_t *instance)
 {
     if (instance == NULL || instance->mmio == NULL)
         return 0;
+    hda_playback_check_done(instance);
     uint16_t sts = hda_r16(instance, HDA_REG_STATESTS);
     if (sts != 0)
     {
@@ -1108,6 +1300,13 @@ int hdaudio_initialize(hdaudio_instance_t *instance)
     if (instance == NULL || instance->mmio == NULL)
         return -1;
 
+    // Capture and clear boot codec presence before WAKEEN or enabling
+    // controller interrupts, otherwise an IRQ could consume STATESTS first.
+    uint16_t sts = hda_r16(instance, HDA_REG_STATESTS);
+    if (sts != 0)
+        hda_w16(instance, HDA_REG_STATESTS, sts); // W1C boot state-change bits
+    instance->codecs = sts;
+
     hda_w16(instance, HDA_REG_WAKEEN, 0xFFFF);
 
     if (!hda_corb_setup(instance))
@@ -1120,10 +1319,6 @@ int hdaudio_initialize(hdaudio_instance_t *instance)
         DEBUG_PRINT("[HDAudio] RIRB setup timeout\r\n");
         return -1;
     }
-
-    uint16_t sts = hda_r16(instance, HDA_REG_STATESTS);
-    hda_w16(instance, HDA_REG_STATESTS, sts); // W1C boot state-change bits
-    instance->codecs = sts;
 
     hda_log_hex("[HDAudio] controller ready: codecs=0x", sts);
     hda_log_dec(" corb_entries=", (uint32_t)instance->corb.entcnt);
@@ -1189,6 +1384,7 @@ static void hda_irq_handler(int int_num)
                     {
                         hda_w16(inst, HDA_REG_STATESTS, sts);
                         inst->codec_changed = true;
+                        inst->codecs |= sts;
                     }
                 }
             }
@@ -1209,13 +1405,82 @@ static int hda_setup_msi(hdaudio_instance_t *instance, pci_config_t *device)
     if (interrupt_allocate(1, interrupt_flags_none, &int_val) < 0)
         return -1;
 
-    instance->interrupt_vec = int_val;
     interrupt_register_handler(int_val, hda_irq_handler);
+    instance->interrupt_vec = int_val;
 
     uintptr_t msi_addr = (uintptr_t)interrupt_msi_register_addr(0);
     uint32_t msi_msg = interrupt_msi_register_data(int_val);
-    pci_setmsiinfo(device, msi_val, &msi_addr, &msi_msg, 1);
+    if (pci_setmsiinfo(device, msi_val, &msi_addr, &msi_msg, 1) < 0)
+    {
+        instance->interrupt_vec = -1;
+        interrupt_unregister_handler(int_val, hda_irq_handler);
+        return -1;
+    }
     return int_val;
+}
+
+static void hda_free_instance(hdaudio_instance_t *instance)
+{
+    if (instance == NULL)
+        return;
+
+    if (instance->interrupt_vec >= 0)
+    {
+        interrupt_unregister_handler(instance->interrupt_vec, hda_irq_handler);
+        instance->interrupt_vec = -1;
+    }
+    if (instance->mmio != NULL)
+    {
+        hda_w32(instance, HDA_REG_INTCTL, 0);
+        hda_w8(instance, HDA_REG_RIRBCTL, 0);
+        hda_w8(instance, HDA_REG_CORBCTL, 0);
+    }
+
+    int state = cli();
+    local_spinlock_lock(&device_init_lock);
+    hdaudio_instance_t **pp = &instances;
+    while (*pp != NULL)
+    {
+        if (*pp == instance)
+        {
+            *pp = instance->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    local_spinlock_unlock(&device_init_lock);
+    sti(state);
+
+    if (instance->corb.buffer != NULL)
+    {
+        size_t sz = ALIGN_UP((size_t)instance->corb.entcnt * sizeof(uint32_t),
+                             KiB(4));
+        if (sz == 0)
+            sz = KiB(4);
+        physmem_free(instance->corb.buffer_phys, sz);
+    }
+    if (instance->rirb.buffer != NULL)
+    {
+        size_t sz = ALIGN_UP((size_t)instance->rirb.entcnt * 2 * sizeof(uint32_t),
+                             KiB(4));
+        if (sz == 0)
+            sz = KiB(4);
+        physmem_free(instance->rirb.buffer_phys, sz);
+    }
+    if (instance->nodes != NULL)
+    {
+        for (int c = 0; c < HDAUDIO_MAX_CODECS; c++)
+        {
+            if (instance->nodes[c] == NULL)
+                continue;
+            for (int j = 0; j < HDAUDIO_MAX_NODES; j++)
+                if (instance->nodes[c][j].conn_list != NULL)
+                    free(instance->nodes[c][j].conn_list);
+            free(instance->nodes[c]);
+        }
+        free(instance->nodes);
+    }
+    free(instance);
 }
 
 // --- CoreAudio glue ---------------------------------------------------------
@@ -1356,7 +1621,7 @@ int module_init(void *ecam_addr)
     if (device == NULL)
     {
         DEBUG_PRINT("[HDAudio] config space map failed\r\n");
-        return 0;
+        return -1;
     }
 
     device->command.mem_space = 1;
@@ -1371,7 +1636,7 @@ int module_init(void *ecam_addr)
         if (bar == 0)
         {
             DEBUG_PRINT("[HDAudio] BAR assignment failed; controller unavailable\r\n");
-            return 0;
+            return -1;
         }
     }
 
@@ -1380,7 +1645,7 @@ int module_init(void *ecam_addr)
     if (instance == NULL)
     {
         DEBUG_PRINT("[HDAudio] OOM allocating instance\r\n");
-        return 0;
+        return -1;
     }
     memset(instance, 0, sizeof(*instance));
     instance->interrupt_vec = -1;
@@ -1391,8 +1656,8 @@ int module_init(void *ecam_addr)
     if (instance->mmio == NULL)
     {
         DEBUG_PRINT("[HDAudio] BAR0 map failed\r\n");
-        free(instance);
-        return 0;
+        hda_free_instance(instance);
+        return -1;
     }
     instance->cfg_regs = (hdaudio_regs_t *)instance->mmio;
 
@@ -1401,8 +1666,8 @@ int module_init(void *ecam_addr)
     if (instance->nodes == NULL)
     {
         DEBUG_PRINT("[HDAudio] OOM allocating node table\r\n");
-        free(instance);
-        return 0;
+        hda_free_instance(instance);
+        return -1;
     }
     memset(instance->nodes, 0,
            sizeof(hdaudio_node_t *) * HDAUDIO_MAX_CODECS);
@@ -1410,33 +1675,45 @@ int module_init(void *ecam_addr)
     if (!hda_reset_controller(instance))
     {
         DEBUG_PRINT("[HDAudio] controller reset timeout\r\n");
-        free(instance->nodes);
-        free(instance);
-        return 0;
+        hda_free_instance(instance);
+        return -1;
     }
 
     hdaudio_setupbuffersz(instance, false);
     hdaudio_setupbuffersz(instance, true);
 
-    size_t ring_bytes = (size_t)instance->corb.entcnt * sizeof(uint32_t) +
-                        (size_t)instance->rirb.entcnt * 2 * sizeof(uint32_t);
-    uintptr_t ring_phys = 0;
-    uint32_t *ring = (uint32_t *)hda_dma_alloc(ring_bytes, &ring_phys);
-    if (ring == NULL)
+    // CORB and RIRB bases must each be 128-byte aligned; allocate them
+    // separately (page-aligned DMA allocations satisfy that requirement).
+    size_t corb_bytes = (size_t)instance->corb.entcnt * sizeof(uint32_t);
+    uintptr_t corb_phys = 0;
+    uint32_t *corb = (uint32_t *)hda_dma_alloc(corb_bytes, &corb_phys);
+    if (corb == NULL)
     {
-        DEBUG_PRINT("[HDAudio] CORB/RIRB DMA alloc failed\r\n");
-        free(instance->nodes);
-        free(instance);
-        return 0;
+        DEBUG_PRINT("[HDAudio] CORB DMA alloc failed\r\n");
+        hda_free_instance(instance);
+        return -1;
     }
-    instance->corb.buffer = ring;
-    instance->corb.buffer_phys = ring_phys;
-    instance->rirb.buffer =
-        (uint32_t *)((uint8_t *)ring +
-                     (size_t)instance->corb.entcnt * sizeof(uint32_t));
-    instance->rirb.buffer_phys =
-        ring_phys + (uintptr_t)((size_t)instance->corb.entcnt *
-                                sizeof(uint32_t));
+    instance->corb.buffer = corb;
+    instance->corb.buffer_phys = corb_phys;
+
+    size_t rirb_bytes = (size_t)instance->rirb.entcnt * 2 * sizeof(uint32_t);
+    uintptr_t rirb_phys = 0;
+    uint32_t *rirb = (uint32_t *)hda_dma_alloc(rirb_bytes, &rirb_phys);
+    if (rirb == NULL)
+    {
+        DEBUG_PRINT("[HDAudio] RIRB DMA alloc failed\r\n");
+        hda_free_instance(instance);
+        return -1;
+    }
+    instance->rirb.buffer = rirb;
+    instance->rirb.buffer_phys = rirb_phys;
+
+    if (hdaudio_initialize(instance) != 0)
+    {
+        DEBUG_PRINT("[HDAudio] controller initialization failed\r\n");
+        hda_free_instance(instance);
+        return -1;
+    }
 
     // Register in the instance list before enabling MSI so the IRQ handler
     // can find this instance immediately.
@@ -1454,12 +1731,6 @@ int module_init(void *ecam_addr)
     {
         hda_log_dec("[HDAudio] MSI vector ", (uint32_t)vec);
         DEBUG_PRINT("\r\n");
-    }
-
-    if (hdaudio_initialize(instance) != 0)
-    {
-        DEBUG_PRINT("[HDAudio] controller initialization failed\r\n");
-        return 0;
     }
 
     hda_register_coreaudio(instance);

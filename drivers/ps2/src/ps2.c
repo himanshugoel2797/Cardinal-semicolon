@@ -20,8 +20,11 @@
 
 static int kbd_lock = 0;
 static queue_t kbd_q;
+static uint8_t kbd_break_pending = 0;
 static int mouse_lock = 0;
 static queue_t mouse_q;
+static uint8_t mouse_pkt[4];
+static uint8_t mouse_pkt_idx = 0;
 
 struct ss3_translation_tbl
 {
@@ -149,67 +152,41 @@ static void ps2_irq(int int_num)
 
     if (PS2_ReadStatus() & 0x20) //Mouse
     {
+        uint8_t byte = inb(DATA_PORT);
+        if (mouse_pkt_idx == 0 && !(byte & 0x08))
+            return; //First byte must have the sync bit; resync on garbage
+
+        mouse_pkt[mouse_pkt_idx++] = byte;
+        uint8_t pkt_len = (PS2Mouse_IsFiveButton() || PS2Mouse_HasScrollWheel()) ? 4 : 3;
+        if (mouse_pkt_idx < pkt_len)
+            return;
+        mouse_pkt_idx = 0;
+
         int x_off = 0, y_off = 0, scroll_off = 0;
         bool left_btn = false, right_btn = false, middle_btn = false, fwd_btn = false, bck_btn = false;
 
+        uint8_t b0 = mouse_pkt[0];
+        uint8_t b1 = mouse_pkt[1];
+        uint8_t b2 = mouse_pkt[2];
+        uint8_t b3 = (pkt_len == 4) ? mouse_pkt[3] : 0;
+
+        x_off += (int)b1 - (int)((b0 << 4) & 0x100);
+        y_off += (int)b2 - (int)((b0 << 3) & 0x100);
+        left_btn = b0 & 1;
+        right_btn = (b0 & 2) >> 1;
+        middle_btn = (b0 & 4) >> 2;
+
+        if (PS2Mouse_HasScrollWheel())
+        {
+            if ((b3 & 0xf) == 0x1)
+                scroll_off += 1;
+            else if ((b3 & 0xf) == 0xf)
+                scroll_off -= 1;
+        }
         if (PS2Mouse_IsFiveButton())
         {
-            //Expect 4 bytes
-            uint8_t b0 = inb(DATA_PORT);
-            uint8_t b1 = inb(DATA_PORT);
-            uint8_t b2 = inb(DATA_PORT);
-            uint8_t b3 = inb(DATA_PORT);
-
-            x_off += (int)b1 - (int)((b0 << 4) & 0x100);
-            y_off += (int)b2 - (int)((b0 << 3) & 0x100);
-            if ((b3 & 0xf) == 0x1)
-                scroll_off += 1;
-            else if ((b3 & 0xf) == 0xf)
-                scroll_off -= 1;
-
-            left_btn = b0 & 1;
-            right_btn = (b0 & 2) >> 1;
-            middle_btn = (b0 & 4) >> 2;
             fwd_btn = (b3 & 32) >> 5;
             bck_btn = (b3 & 16) >> 4;
-        }
-        else if (PS2Mouse_HasScrollWheel())
-        {
-            //Expect 4 bytes
-            uint8_t b0 = inb(DATA_PORT);
-            uint8_t b1 = inb(DATA_PORT);
-            uint8_t b2 = inb(DATA_PORT);
-            uint8_t b3 = inb(DATA_PORT);
-
-            x_off += (int)b1 - (int)((b0 << 4) & 0x100);
-            y_off += (int)b2 - (int)((b0 << 3) & 0x100);
-            if ((b3 & 0xf) == 0x1)
-                scroll_off += 1;
-            else if ((b3 & 0xf) == 0xf)
-                scroll_off -= 1;
-
-            left_btn = b0 & 1;
-            right_btn = (b0 & 2) >> 1;
-            middle_btn = (b0 & 4) >> 2;
-            fwd_btn = false;
-            bck_btn = false;
-        }
-        else
-        {
-            //Expect 3 bytes
-            uint8_t b0 = inb(DATA_PORT);
-            uint8_t b1 = inb(DATA_PORT);
-            uint8_t b2 = inb(DATA_PORT);
-
-            x_off += (int)b1 - (int)((b0 << 4) & 0x100);
-            y_off += (int)b2 - (int)((b0 << 3) & 0x100);
-            scroll_off = 0;
-
-            left_btn = b0 & 1;
-            right_btn = (b0 & 2) >> 1;
-            middle_btn = (b0 & 4) >> 2;
-            fwd_btn = false;
-            bck_btn = false;
         }
 
         local_spinlock_lock(&mouse_lock);
@@ -308,19 +285,24 @@ static void ps2_irq(int int_num)
     }
     else //Keyboard
     {
-        uint8_t c = 0;
-        //char tmp_buf[10];
-        c = inb(DATA_PORT);
+        uint8_t c = inb(DATA_PORT);
         if (c != 0xFA)
         {
             //Read scancodes; only forward to the Input manager when scancode set 3 is active
             if (PS2Keyboard_ActiveScancodeSet() == 3)
             {
                 bool break_code = false;
-                if (c == 0xf0)
+                if (kbd_break_pending)
                 {
                     break_code = true;
-                    c = inb(DATA_PORT);
+                    kbd_break_pending = 0;
+                }
+                else if (c == 0xF0)
+                {
+                    //Break prefix arrives as its own IRQ; remember it and
+                    //consume the following byte on the next interrupt.
+                    kbd_break_pending = 1;
+                    return;
                 }
 
                 local_spinlock_lock(&kbd_lock);
@@ -389,7 +371,8 @@ static void ps2_read(void *state, input_device_event_t *event)
             {
                 event->is_btn_event = true;
                 event->index = (uint32_t)ss3[idx].key;
-                event->state = (bool)(inpt >> 32);
+                //Bit 32 stores break_code: make (0) is pressed, break (1) released.
+                event->state = (bool)!(inpt >> 32);
                 break;
             }
         if (ss3[idx].code == 0)
@@ -459,8 +442,10 @@ uint8_t PS2_Initialize()
     outb(CMD_PORT, DISABLE_PORT2_CMD);
     WAIT_CMD_SENT;
 
-    //Flush the output buffer
-    while (PS2_ReadStatus() & 1)
+    //Flush the output buffer (bounded)
+    timer_timeout_t flush_to;
+    timer_timeout_start(&flush_to, MS(100));
+    while ((PS2_ReadStatus() & 1) && !timer_timeout_expired(&flush_to))
         inb(DATA_PORT);
 
     //Read the controller configuration byte

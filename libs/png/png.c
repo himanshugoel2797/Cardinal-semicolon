@@ -24,6 +24,12 @@
 
 #include "png.h"
 
+// Bound decoded geometry so a hostile header cannot drive multi-GiB
+// allocations/inflate ("zip bomb"). 16 MiB pixels -> 64 MiB BGRA output.
+#define PNG_MAX_PIXELS (16u * 1024u * 1024u)
+#define PNG_MAX_RAW_BYTES (128u * 1024u * 1024u)
+#define PNG_MAX_IDAT_BYTES (128u * 1024u * 1024u)
+
 static uint32_t be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -44,6 +50,14 @@ static int paeth(int a, int b, int c)
     return c;
 }
 
+static int chunk_crc_ok(const uint8_t *data, size_t pos, uint32_t clen)
+{
+    const uint8_t *type = data + pos + 4;
+    const uint8_t *crc_ptr = data + pos + 8 + (size_t)clen;
+    mz_ulong crc = mz_crc32(MZ_CRC32_INIT, type, (size_t)4 + (size_t)clen);
+    return (uint32_t)crc == be32(crc_ptr);
+}
+
 void *DecodePNGtoRGBA(const void *src, int len, int *img_w, int *img_h, int *img_p, int *res_len)
 {
     const uint8_t *data = (const uint8_t *)src;
@@ -55,23 +69,28 @@ void *DecodePNGtoRGBA(const void *src, int len, int *img_w, int *img_h, int *img
         if (data[i] != magic[i])
             return NULL;
 
+    size_t data_len = (size_t)len;
     uint32_t width = 0, height = 0;
     int bit_depth = 0, color_type = -1, interlace = 0;
-    int seen_ihdr = 0;
+    int seen_ihdr = 0, seen_iend = 0, seen_idat = 0, idat_closed = 0;
     size_t idat_total = 0;
 
-    // First pass: read IHDR and total up the IDAT payload length.
-    for (size_t pos = 8; pos + 12 <= (size_t)len;)
+    // First pass: validate every chunk CRC/order and total up IDAT payloads.
+    for (size_t pos = 8; pos + 12 <= data_len;)
     {
         uint32_t clen = be32(data + pos);
+        if ((size_t)clen > data_len - pos - 12) // data + 4-byte CRC must fit
+            return NULL;
         const uint8_t *ctype = data + pos + 4;
         size_t cstart = pos + 8;
-        if (cstart + (size_t)clen + 4 > (size_t)len) // data + 4-byte CRC must fit
-            break;
+
+        if (!chunk_crc_ok(data, pos, clen))
+            return NULL;
 
         if (memcmp(ctype, "IHDR", 4) == 0)
         {
-            if (clen < 13)
+            // IHDR must be the first chunk and appear exactly once.
+            if (seen_ihdr || pos != 8 || clen != 13)
                 return NULL;
             width = be32(data + cstart);
             height = be32(data + cstart + 4);
@@ -80,19 +99,38 @@ void *DecodePNGtoRGBA(const void *src, int len, int *img_w, int *img_h, int *img
             interlace = data[cstart + 12];
             seen_ihdr = 1;
         }
-        else if (memcmp(ctype, "IDAT", 4) == 0)
+        else
         {
-            idat_total += clen;
-        }
-        else if (memcmp(ctype, "IEND", 4) == 0)
-        {
-            break;
+            if (!seen_ihdr)
+                return NULL;
+
+            if (memcmp(ctype, "IDAT", 4) == 0)
+            {
+                if (idat_closed)
+                    return NULL;
+                seen_idat = 1;
+                if (idat_total > (size_t)-1 - (size_t)clen)
+                    return NULL;
+                idat_total += (size_t)clen;
+            }
+            else
+            {
+                if (seen_idat)
+                    idat_closed = 1;
+                if (memcmp(ctype, "IEND", 4) == 0)
+                {
+                    if (clen != 0)
+                        return NULL;
+                    seen_iend = 1;
+                    break;
+                }
+            }
         }
 
         pos = cstart + (size_t)clen + 4;
     }
 
-    if (!seen_ihdr || width == 0 || height == 0 || idat_total == 0)
+    if (!seen_ihdr || !seen_iend || !seen_idat || idat_total == 0)
         return NULL;
 
     // v1 supported formats only.
@@ -107,8 +145,26 @@ void *DecodePNGtoRGBA(const void *src, int len, int *img_w, int *img_h, int *img
     else
         return NULL;
 
-    // Bound the geometry so the size math can't overflow.
-    if (width > 0x7FFF || height > 0x7FFF)
+    // Bound the geometry so the size math can't overflow or allocate GiBs.
+    if (width == 0 || height == 0 || width > 0x7FFF || height > 0x7FFF)
+        return NULL;
+    uint64_t pixels = (uint64_t)width * (uint64_t)height;
+    if (pixels == 0 || pixels > PNG_MAX_PIXELS)
+        return NULL;
+
+    uint64_t row_bytes64 = (uint64_t)width * (uint64_t)channels;
+    uint64_t raw_size64 = (row_bytes64 + 1) * (uint64_t)height;
+    if (raw_size64 == 0 || raw_size64 > PNG_MAX_RAW_BYTES ||
+        pixels > (uint64_t)((size_t)-1) / 4)
+        return NULL;
+    size_t row_bytes = (size_t)row_bytes64;
+    size_t raw_size = (size_t)raw_size64;
+
+    // Compressed IDAT should be comparable to the raw scanline size; reject
+    // absurdly large streams as well as absolute caps.
+    uint64_t max_idat = (uint64_t)raw_size + (uint64_t)raw_size / 16u + 65536u;
+    if ((uint64_t)idat_total > PNG_MAX_IDAT_BYTES ||
+        (uint64_t)idat_total > max_idat)
         return NULL;
 
     // Second pass: gather the IDAT chunks into one contiguous zlib stream.
@@ -117,30 +173,44 @@ void *DecodePNGtoRGBA(const void *src, int len, int *img_w, int *img_h, int *img
         return NULL;
 
     size_t idat_off = 0;
-    for (size_t pos = 8; pos + 12 <= (size_t)len;)
+    int second_iend = 0;
+    for (size_t pos = 8; pos + 12 <= data_len;)
     {
         uint32_t clen = be32(data + pos);
+        if ((size_t)clen > data_len - pos - 12)
+        {
+            free(idat);
+            return NULL;
+        }
         const uint8_t *ctype = data + pos + 4;
         size_t cstart = pos + 8;
-        if (cstart + (size_t)clen + 4 > (size_t)len)
-            break;
 
         if (memcmp(ctype, "IDAT", 4) == 0)
         {
+            if (idat_off > idat_total ||
+                (size_t)clen > idat_total - idat_off)
+            {
+                free(idat);
+                return NULL;
+            }
             memcpy(idat + idat_off, data + cstart, clen);
-            idat_off += clen;
+            idat_off += (size_t)clen;
         }
         else if (memcmp(ctype, "IEND", 4) == 0)
         {
+            second_iend = 1;
             break;
         }
 
         pos = cstart + (size_t)clen + 4;
     }
+    if (!second_iend || idat_off != idat_total)
+    {
+        free(idat);
+        return NULL;
+    }
 
     // Inflate into raw scanlines: each row is one filter byte + width*channels.
-    size_t row_bytes = (size_t)width * channels;
-    size_t raw_size = (row_bytes + 1) * height;
     uint8_t *raw = (uint8_t *)malloc(raw_size);
     if (raw == NULL)
     {
@@ -158,7 +228,7 @@ void *DecodePNGtoRGBA(const void *src, int len, int *img_w, int *img_h, int *img
         return NULL;
     }
 
-    uint8_t *outbuf = (uint8_t *)malloc((size_t)width * height * 4);
+    uint8_t *outbuf = (uint8_t *)malloc((size_t)pixels * 4);
     if (outbuf == NULL)
     {
         free(raw);
@@ -229,7 +299,7 @@ void *DecodePNGtoRGBA(const void *src, int len, int *img_w, int *img_h, int *img
     if (img_p != NULL)
         *img_p = (int)(width * 4);
     if (res_len != NULL)
-        *res_len = (int)(width * height * 4);
+        *res_len = (int)(pixels * 4);
 
     return outbuf;
 }

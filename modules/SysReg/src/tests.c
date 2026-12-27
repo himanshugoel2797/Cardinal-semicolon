@@ -11,6 +11,7 @@
 #include <cardinal/cs_error.h>
 
 #include "registry.h"
+#include "kvs.h"
 #include "SysTest/test.h"
 
 // SysTest test suite for SysReg. All tests are pure logic against the in-memory
@@ -186,7 +187,7 @@ static void test_iteration(test_ctx_t *ctx)
     {
         char name[MAX_REGISTRY_KEYLEN];
         name[0] = '\0';
-        if (registry_readlocal_key(dir, name) != CS_OK)
+        if (registry_readlocal_key(dir, name, sizeof(name)) != CS_OK)
             continue;
 
         uint64_t val = 0;
@@ -218,6 +219,68 @@ static void test_iteration(test_ctx_t *ctx)
     registry_removedirectory(TEST_ROOT, "iter");
 }
 
+
+// Direct KVS core tests: root key initialization, rename hash update, full-key
+// (not prefix) lookup, and kvs_walk_path NULL/length/scalar handling with lock
+// release.
+static void test_kvs_core(test_ctx_t *ctx)
+{
+    kvs_t *root = NULL;
+    TEST_CHECK_EQ_U(ctx, kvs_create(&root), kvs_ok);
+    if (root == NULL)
+        return;
+
+    char name[32];
+    memset(name, 0xAA, sizeof(name));
+    TEST_CHECK_EQ_U(ctx, kvs_get_key(root, name, sizeof(name)), kvs_ok);
+    TEST_CHECK_MSG(ctx, name[0] == '\0', "root key initialized empty");
+
+    TEST_CHECK_EQ_U(ctx, kvs_add_uint(root, "old", 42), kvs_ok);
+    kvs_t *e = NULL;
+    TEST_CHECK_EQ_U(ctx, kvs_find(root, "old", &e), kvs_ok);
+    if (e != NULL) {
+        TEST_CHECK_EQ_U(ctx, kvs_set_key(e, "renamed"), kvs_ok);
+        TEST_CHECK_EQ_U(ctx, kvs_find(root, "old", NULL), kvs_error_notfound);
+        kvs_t *e2 = NULL;
+        TEST_CHECK_EQ_U(ctx, kvs_find(root, "renamed", &e2), kvs_ok);
+        if (e2 != NULL) {
+            uint64_t v = 0;
+            TEST_CHECK_EQ_U(ctx, kvs_get_uint(e2, &v), kvs_ok);
+            TEST_CHECK_EQ_U(ctx, v, 42);
+            memset(name, 0, sizeof(name));
+            TEST_CHECK_EQ_U(ctx, kvs_get_key(e2, name, sizeof(name)), kvs_ok);
+            TEST_CHECK_MSG(ctx, strcmp(name, "renamed") == 0,
+                           "renamed key readable");
+        }
+    }
+
+    // Prefix keys must remain distinct entries.
+    TEST_CHECK_EQ_U(ctx, kvs_add_uint(root, "a", 1), kvs_ok);
+    TEST_CHECK_EQ_U(ctx, kvs_add_uint(root, "ab", 2), kvs_ok);
+    TEST_CHECK_EQ_U(ctx, kvs_find(root, "a", NULL), kvs_ok);
+    TEST_CHECK_EQ_U(ctx, kvs_find(root, "ab", NULL), kvs_ok);
+    TEST_CHECK_EQ_U(ctx, kvs_find(root, "abc", NULL), kvs_error_notfound);
+
+    int lock = 0;
+    kvs_t *out = NULL;
+    TEST_CHECK_EQ_U(ctx,
+                    kvs_walk_path(root, &lock, MAX_REGISTRY_KEYLEN, NULL, &out),
+                    CS_INVALIDARG);
+    char longpath[260];
+    memset(longpath, 'x', sizeof(longpath) - 1);
+    longpath[sizeof(longpath) - 1] = '\0';
+    TEST_CHECK_EQ_U(ctx, kvs_walk_path(root, &lock, 1000, longpath, &out),
+                    CS_DNE);
+    TEST_CHECK_EQ_U(ctx, lock, 0);
+    TEST_CHECK_EQ_U(ctx,
+                    kvs_walk_path(root, &lock, MAX_REGISTRY_KEYLEN, "a/child",
+                                  &out),
+                    CS_TYPEMISMATCH);
+    TEST_CHECK_EQ_U(ctx, lock, 0);
+
+    TEST_CHECK_EQ_U(ctx, kvs_delete(root), kvs_ok);
+}
+
 void sysreg_register_tests(void)
 {
     if (!test_mode_active())
@@ -234,6 +297,7 @@ void sysreg_register_tests(void)
         test_writekey_uint_update,
         test_removekey,
         test_iteration,
+        test_kvs_core,
     };
     static const char *const names[] = {
         "createdirectory",
@@ -246,6 +310,7 @@ void sysreg_register_tests(void)
         "writekey_uint_update",
         "removekey",
         "iteration",
+        "kvs_core",
     };
 
     for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); i++)

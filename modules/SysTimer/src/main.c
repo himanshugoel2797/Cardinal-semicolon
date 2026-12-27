@@ -27,8 +27,26 @@ static timer_defs_t *timer_defs = NULL;
 static int timer_def_cnt = 0;
 static int timer_idx = 0;
 
+static uint64_t ns_to_ticks(uint64_t ns, uint64_t rate)
+{
+    if (rate == 0)
+        return 0;
+    uint64_t whole = ns / 1000000000ULL;
+    uint64_t frac = ns % 1000000000ULL;
+    // Round the fractional-second tick count up so sub-tick waits still wait.
+    uint64_t frac_ticks = (frac * rate + 999999999ULL) / 1000000000ULL;
+    if (whole > ((~(uint64_t)0) - frac_ticks) / rate)
+        return (~(uint64_t)0);
+    return whole * rate + frac_ticks;
+}
+
 PRIVATE int timer_register(timer_features_t features, timer_handlers_t *handlers)
 {
+    if (timer_defs == NULL || handlers == NULL || timer_idx < 0 || timer_idx >= timer_def_cnt)
+    {
+        DEBUG_PRINT("[SysTimer] Timer registration failed: table full\r\n");
+        return -1;
+    }
     memcpy(&timer_defs[timer_idx].handlers, handlers, sizeof(timer_handlers_t));
     timer_defs[timer_idx].features = features;
     DEBUG_PRINT("[SysTimer] Register Timer: ");
@@ -97,7 +115,11 @@ void timer_wait(uint64_t ns)
             if ((timer_defs[i].features & timer_features_local) &&
                 (timer_defs[i].features & timer_features_periodic) &&
                 timer_defs[i].handlers.set_handler != NULL &&
-                timer_defs[i].handlers.set_enable != NULL)
+                timer_defs[i].handlers.set_enable != NULL &&
+                timer_defs[i].handlers.set_mode != NULL &&
+                timer_defs[i].handlers.get_handler != NULL &&
+                timer_defs[i].handlers.get_enable != NULL &&
+                timer_defs[i].handlers.get_mode != NULL)
             {
                 idx = i;
                 waitType = TIMER_WAIT_PERIODIC_INTR;
@@ -111,10 +133,13 @@ void timer_wait(uint64_t ns)
     {
         // Per-core wait state; the local timer's handler fires on this same core.
         timer_wait_state_t *w = timer_wait_self();
+        if (w == NULL)
+            PANIC("[SysTimer] Timer wait TLS state missing.");
+        uint64_t ticks = ns_to_ticks(ns, timer_defs[idx].handlers.rate);
+        if (ticks == 0)
+            ticks = 1;
         w->count = 0;
-        w->target = (ns * timer_defs[idx].handlers.rate) / (1000 * 1000 * 1000);
-        if (w->target == 0)
-            w->target = 1;
+        w->target = ticks;
         w->pending = 1;
         DEBUG_PRINT("[SysTimer] Timer wait start!\r\n");
 
@@ -123,8 +148,17 @@ void timer_wait(uint64_t ns)
         DEBUG_PRINT(t->handlers.name);
         DEBUG_PRINT("\r\n");
 
+        // Save the local timer's existing handler/mode/enable (e.g. the
+        // scheduler's task_switch_handler) and restore it after the wait so
+        // the wait never permanently clobbers scheduler ticks on this core.
+        void (*saved_handler)(int) = NULL;
+        t->handlers.get_handler(&t->handlers, &saved_handler);
+        bool saved_enable = t->handlers.get_enable(&t->handlers);
+        timer_features_t saved_mode = t->handlers.get_mode(&t->handlers);
+
         // No in_use claim: a local timer is per-core, non-exclusive.
         t->handlers.set_handler(&t->handlers, timer_wait_handler);
+        t->handlers.set_mode(&t->handlers, timer_features_periodic);
         t->handlers.set_enable(&t->handlers, true);
 
         //Halt the cpu until this core's handler signals completion.
@@ -132,6 +166,9 @@ void timer_wait(uint64_t ns)
             halt();
 
         t->handlers.set_enable(&t->handlers, false);
+        t->handlers.set_mode(&t->handlers, saved_mode);
+        t->handlers.set_handler(&t->handlers, saved_handler);
+        t->handlers.set_enable(&t->handlers, saved_enable);
 
         DEBUG_PRINT("[SysTimer] Timer Finish\r\n");
     }
@@ -140,7 +177,7 @@ void timer_wait(uint64_t ns)
         DEBUG_PRINT("[SysTimer] Using counter poll for sleep.\r\n");
 
         timer_defs_t *t = &timer_defs[idx];
-        uint64_t target_val = (ns * t->handlers.rate) / (1000 * 1000 * 1000);
+        uint64_t target_val = ns_to_ticks(ns, t->handlers.rate);
         target_val += t->handlers.read(&t->handlers);
         while (target_val > t->handlers.read(&t->handlers))
             ;
@@ -180,7 +217,7 @@ int timer_request(timer_features_t features, uint64_t ns, void (*handler)(int))
     t->in_use = true;
     t->handlers.set_mode(&t->handlers, features);
     if (features & timer_features_write)
-        t->handlers.write(&t->handlers, (ns * t->handlers.rate) / (1000 * 1000 * 1000));
+        t->handlers.write(&t->handlers, ns_to_ticks(ns, t->handlers.rate));
     t->handlers.set_handler(&t->handlers, handler);
     t->handlers.set_enable(&t->handlers, true);
 
@@ -287,9 +324,15 @@ int module_init()
     // Reserve a per-core TLS slot for the periodic timer_wait() fallback state,
     // once on the BSP before any AP comes up (so every core's TLS includes it).
     timer_wait_tls_off = mp_tls_alloc(sizeof(timer_wait_state_t));
+    if (timer_wait_tls_off == 0)
+        timer_wait_tls_off = mp_tls_alloc(sizeof(timer_wait_state_t));
 
     timer_def_cnt = timer_platform_gettimercount();
+    if (timer_def_cnt <= 0)
+        return -1;
     timer_defs = malloc(sizeof(timer_defs_t) * timer_def_cnt);
+    if (timer_defs == NULL)
+        return -1;
     memset(timer_defs, 0, sizeof(timer_defs_t) * timer_def_cnt);
 
     int err = timer_platform_init();

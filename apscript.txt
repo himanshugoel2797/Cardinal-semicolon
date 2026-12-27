@@ -1,4 +1,5 @@
 CALL:mp_tls_setup
+CALL:user_mp_init
 CALL:vmem_mp_init
 CALL:intr_mp_init
 CALL:timer_mp_init

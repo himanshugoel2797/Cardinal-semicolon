@@ -49,13 +49,6 @@ static uint64_t levels[] = {
     MiB(2),
     KiB(4)};
 
-static uint64_t masks[] = {
-    0xff8000000000,
-    0x007fC0000000,
-    0x00003fE00000,
-    0x0000001ff000,
-};
-
 static uint64_t shamts[] = {
     39,
     30,
@@ -113,16 +106,46 @@ void vmem_vfree(intptr_t virt, size_t sz)
 // Contract: call vmem_shootdown with interrupts ENABLED and holding no page-table
 // or task lock -- it busy-waits for each target to ack from interrupt context, so
 // a target blocked with interrupts off on a lock the caller holds would deadlock.
+//
+// Only cores that are actually participating in scheduling are targeted. APs are
+// parked with interrupts disabled in mp_signalready() until task_release_aps(),
+// so an IPI sent to a parked AP would never be acknowledged. The BSP registers
+// in vmem_smp_init, and each core (including APs) registers on its first
+// vmem_setactive(), which only happens once it has enabled interrupts and joined
+// the scheduler (and does a full cr3 flush before any task runs on it).
 #define VMEM_MAX_CORES 256
 static int tlb_vec = -1;                   //shootdown IPI vector, -1 until vmem_smp_init
 static int tlb_lock = 0;                   //serialises shootdown initiators
-static volatile intptr_t tlb_virt;         //range under shootdown (guarded by tlb_lock)
-static volatile size_t tlb_size;
-static volatile int tlb_ack;               //set by the target once it has flushed
 static int tlb_all_apics[VMEM_MAX_CORES];  //every core's APIC id (from the MADT)
 static int tlb_core_count = 0;
+static volatile int tlb_online[VMEM_MAX_CORES]; //1 once the core can take shootdown IPIs
+static struct
+{
+    volatile uint64_t seq;  //latest request sequence published to this target
+    volatile uint64_t ack;  //sequence the target has flushed and acknowledged
+    volatile intptr_t virt;
+    volatile size_t size;
+} tlb_targets[VMEM_MAX_CORES];
+static uint64_t tlb_seq_next = 1;          //guarded by tlb_lock, never 0
 static void (*tlb_sendipi)(int, int, ipi_delivery_mode_t) = NULL;
 static int (*tlb_self_apic)(void) = NULL;  //interrupt_get_cpu_idx (returns this core's APIC id)
+
+static int tlb_apic_slot(int apic)
+{
+    if (apic < 0)
+        return -1;
+    for (int i = 0; i < tlb_core_count; i++)
+        if (tlb_all_apics[i] == apic)
+            return i;
+    return -1;
+}
+
+static void tlb_mark_online(int apic)
+{
+    int slot = tlb_apic_slot(apic);
+    if (slot >= 0)
+        __atomic_store_n(&tlb_online[slot], 1, __ATOMIC_RELEASE);
+}
 
 //Invalidate [virt, virt+sz) in THIS core's TLB for the currently-active address
 //space. Above a threshold a cr3 reload (which also flushes the kernel half, as
@@ -287,148 +310,317 @@ cs_error vmem_mp_init()
     return 0;
 }
 
-static int vmem_map_st(uint64_t *p_vm, uint64_t *vm, intptr_t virt, intptr_t phys, size_t size, vmem_flags_t perms, vmem_flags_t flags, int lv)
+static uint64_t vmem_leaf_flags(vmem_flags_t perms)
 {
-    uint64_t mask = masks[lv];
-    uint64_t shamt = shamts[lv];
-    uint64_t sz = levels[lv];
+    uint64_t c_flags = PRESENT;
 
-    uint64_t idx = (virt & mask) >> shamt;
+    if (perms & vmem_flags_write)
+        c_flags |= WRITE;
 
-    if (size % sz == 0 && largepage_avail[lv])
-    {
-        uint64_t c_flags = 0;
-        c_flags |= PRESENT;
+    if ((perms & vmem_flags_exec) == 0)
+        c_flags |= NOEXEC;
 
-        if (perms & vmem_flags_write)
-            c_flags |= WRITE;
+    if (perms & vmem_flags_cachewritethrough)
+        c_flags |= WRITETHROUGH;
+    else if (perms & vmem_flags_uncached)
+        c_flags |= CACHEDISABLE;
+    else if (perms & vmem_flags_cachewritecomplete)
+        c_flags |= WRITECOMPLETE;
+    else if (perms & vmem_flags_cachewriteback)
+        c_flags |= WRITEBACK;
 
-        if ((perms & vmem_flags_exec) == 0)
-            c_flags |= NOEXEC;
+    if (perms & vmem_flags_user)
+        c_flags |= USER;
 
-        if (perms & vmem_flags_cachewritethrough)
-            c_flags |= WRITETHROUGH;
-        else if (perms & vmem_flags_uncached)
-            c_flags |= CACHEDISABLE;
-        else if (perms & vmem_flags_cachewritecomplete)
-            c_flags |= WRITECOMPLETE;
-        else if (perms & vmem_flags_cachewriteback)
-            c_flags |= WRITEBACK;
-
-        if (perms & vmem_flags_user)
-            c_flags |= USER;
-
-        if (sz != KiB(4))
-            c_flags |= LARGEPAGE;
-
-        while (size > 0)
-        {
-            if (idx >= 512)
-                return CS_CONTINUE; //vmem_map_st(p_vm, p_vm, virt, phys, size, perms, flags, 0);
-
-            if (vm[idx] & PRESENT)
-                return CS_ALREADYMAPPED;
-
-            vm[idx] = (phys & ADDR_MASK) | c_flags;
-
-            phys += sz;
-            virt += sz;
-            idx++;
-            size -= sz;
-        }
-        return 0;
-    }
-    else
-    {
-        while (size > 0)
-        {
-            uint64_t n_lv = (vm[idx] & ADDR_MASK);
-
-            if (n_lv == 0)
-            {
-                n_lv = physmem_alloc(-1, -1, physmem_alloc_flags_pagetable, KiB(4));
-                if (n_lv == PHYSMEM_NO_ALLOC)
-                    PANIC("Pagetable allocation failure!");
-
-                memset((uint64_t *)vmem_phystovirt(n_lv, KiB(4), vmem_flags_cachewriteback), 0, KiB(4));
-                vm[idx] = (n_lv & ADDR_MASK) | PRESENT | WRITE | USER;
-            }
-
-            if (vm[idx] & LARGEPAGE)
-                return CS_ALREADYMAPPED;
-
-            uint64_t *n_lv_d = (uint64_t *)vmem_phystovirt(n_lv, KiB(4), vmem_flags_cachewriteback);
-
-            int ret = vmem_map_st(p_vm, n_lv_d, virt, phys, size, perms, flags, lv + 1);
-            if (ret != CS_CONTINUE)
-                return ret;
-
-            uint64_t l_idx = (virt & masks[lv + 1]) >> shamts[lv + 1];
-            uint64_t i_sz = (512 - l_idx) << shamts[lv + 1];
-
-            size -= i_sz;
-            virt += i_sz;
-            phys += i_sz;
-
-            idx++;
-            if (idx >= 512)
-                return CS_CONTINUE;
-        }
-
-        return 0;
-    }
+    return c_flags;
 }
 
-static int vmem_unmap_st(uint64_t *p_vt, uint64_t *vm, intptr_t virt, size_t size, int lv)
+//Validate a virtual range: non-empty, page aligned, no address overflow, and
+//entirely within one canonical half (user or kernel).
+static bool vmem_virt_range_ok(intptr_t virt, size_t size)
 {
-    uint64_t mask = masks[lv];
+    if (size == 0 || (size & (KiB(4) - 1)) != 0)
+        return false;
+
+    uintptr_t start = (uintptr_t)virt;
+    if ((start & (KiB(4) - 1)) != 0)
+        return false;
+
+    //Reject an overflowing last byte (start + size - 1). An exclusive end that
+    //wraps to 0 is valid when the range ends at the very top of the address
+    //space (e.g. the kernel image mapping at 0xffffffff80000000..0xffffffffffffffff).
+    if ((uintptr_t)(size - 1) > ~start)
+        return false;
+
+    uintptr_t last = start + (size - 1);
+    //The last byte must have the same bit 47 (canonical half) as the first.
+    if ((start >> 47) != (last >> 47))
+        return false;
+
+    return true;
+}
+
+//Validate a physical range: non-negative, page aligned, no overflow, and within
+//the 52-bit physical address width represented by ADDR_MASK.
+static bool vmem_phys_range_ok(intptr_t phys, size_t size)
+{
+    if (phys < 0)
+        return false;
+
+    uintptr_t start = (uintptr_t)phys;
+    if ((start & (KiB(4) - 1)) != 0)
+        return false;
+
+    if ((uintptr_t)(size - 1) > ~start)
+        return false;
+
+    uintptr_t last = start + (size - 1);
+    if (last > (ADDR_MASK | (KiB(4) - 1)))
+        return false;
+
+    return true;
+}
+
+//Pre-flight check for vmem_map: walk the range and make sure no present mapping
+//(leaf or large page) overlaps it. This lets vmem_map fail cleanly with
+//CS_ALREADYMAPPED without leaving a partially-installed mapping behind.
+static int vmem_map_check_st(uint64_t *table, uintptr_t virt, uintptr_t phys, size_t size, int lv)
+{
     uint64_t shamt = shamts[lv];
-    uint64_t sz = levels[lv];
+    uint64_t span = levels[lv];
 
     while (size > 0)
     {
-        uint64_t idx = (virt & mask) >> shamt;
-        uint64_t lv_ent = vm[idx];
-        uint64_t *n_lv_d = (uint64_t *)vmem_phystovirt(lv_ent & ADDR_MASK, KiB(4), vmem_flags_cachewriteback);
+        uint64_t idx = (virt >> shamt) & 0x1ff;
+        uint64_t ent = table[idx];
+        uint64_t off = virt & (span - 1);
+        uint64_t avail = span - off;
+        size_t chunk = (size < avail) ? size : (size_t)avail;
 
-        if (lv_ent & PRESENT)
+        if (lv == 3)
         {
-            if (size >= sz && ((lv_ent & LARGEPAGE) | (sz == KiB(4))))
-            {
-                vm[idx] = 0;
-                size -= sz;
-                virt += sz;
-            }
-            else if (size >= sz && (~lv_ent & LARGEPAGE))
-            {
-                //recurse lower
-                int err = vmem_unmap_st(p_vt, n_lv_d, virt, size, lv + 1);
-                if (err != 0)
-                    return err;
+            if (ent != 0)
+                return CS_ALREADYMAPPED;
+            virt += chunk;
+            phys += chunk;
+            size -= chunk;
+            continue;
+        }
 
-                //free the lower level when done
-                physmem_free(lv_ent & ADDR_MASK, KiB(4));
-            }
-            else if (size < sz && (~lv_ent & LARGEPAGE))
-            {
-                //Recurse lower
-                return vmem_unmap_st(p_vt, n_lv_d, virt, size, lv + 1);
-            }
-            else if (size < sz && (lv_ent & LARGEPAGE))
-            {
-                //unmap large page
-                //determine maximum size for unmapping desired portion
-                //map at determined size
-                PANIC("Unimplemented!");
-            }
-        }
-        else if (size >= sz)
+        bool can_large = largepage_avail[lv] && (size >= span) && (off == 0) &&
+                         ((phys & (span - 1)) == 0) && (ent == 0);
+        if (can_large)
         {
-            size -= sz;
-            virt += sz;
+            virt += span;
+            phys += span;
+            size -= span;
+            continue;
         }
-        else
-            return CS_NOMAPPING;
+
+        if (ent != 0)
+        {
+            if (!(ent & PRESENT) || (ent & LARGEPAGE))
+                return CS_ALREADYMAPPED;
+            uint64_t *child = (uint64_t *)vmem_phystovirt(ent & ADDR_MASK, KiB(4), vmem_flags_cachewriteback);
+            int ret = vmem_map_check_st(child, virt, phys, chunk, lv + 1);
+            if (ret != 0)
+                return ret;
+        }
+
+        virt += chunk;
+        phys += chunk;
+        size -= chunk;
+    }
+
+    return 0;
+}
+
+//Install a mapping previously validated by vmem_map_check_st. Large pages are
+//only used when the virtual address, physical address, and remaining size all
+//allow a full aligned large page; otherwise the range falls through to smaller
+//pages. Intermediate page tables are shared with the kernel PML4 for kernel
+//addresses (virt < 0) and private to the address space for user addresses.
+static int vmem_map_st(uint64_t *table, uintptr_t virt, uintptr_t phys, size_t size, uint64_t leaf_flags, int lv)
+{
+    uint64_t shamt = shamts[lv];
+    uint64_t span = levels[lv];
+
+    while (size > 0)
+    {
+        uint64_t idx = (virt >> shamt) & 0x1ff;
+        uint64_t ent = table[idx];
+        uint64_t off = virt & (span - 1);
+        uint64_t avail = span - off;
+        size_t chunk = (size < avail) ? size : (size_t)avail;
+
+        if (lv == 3)
+        {
+            table[idx] = (phys & ADDR_MASK) | leaf_flags;
+            virt += chunk;
+            phys += chunk;
+            size -= chunk;
+            continue;
+        }
+
+        bool can_large = largepage_avail[lv] && (size >= span) && (off == 0) &&
+                         ((phys & (span - 1)) == 0) && (ent == 0);
+        if (can_large)
+        {
+            table[idx] = (phys & ADDR_MASK) | leaf_flags | LARGEPAGE;
+            virt += span;
+            phys += span;
+            size -= span;
+            continue;
+        }
+
+        if (ent != 0 && (!(ent & PRESENT) || (ent & LARGEPAGE)))
+            return CS_ALREADYMAPPED;
+
+        uint64_t n_lv = ent & ADDR_MASK;
+        if (n_lv == 0)
+        {
+            n_lv = physmem_alloc(-1, -1, physmem_alloc_flags_pagetable, KiB(4));
+            if (n_lv == PHYSMEM_NO_ALLOC)
+                PANIC("Pagetable allocation failure!");
+
+            memset((uint64_t *)vmem_phystovirt(n_lv, KiB(4), vmem_flags_cachewriteback), 0, KiB(4));
+            table[idx] = (n_lv & ADDR_MASK) | PRESENT | WRITE | USER;
+        }
+
+        uint64_t *child = (uint64_t *)vmem_phystovirt(n_lv, KiB(4), vmem_flags_cachewriteback);
+        int ret = vmem_map_st(child, virt, phys, chunk, leaf_flags, lv + 1);
+        if (ret != 0)
+            return ret;
+
+        virt += chunk;
+        phys += chunk;
+        size -= chunk;
+    }
+
+    return 0;
+}
+
+static bool vmem_table_empty(const uint64_t *table)
+{
+    for (int i = 0; i < 512; i++)
+        if (table[i] != 0)
+            return false;
+    return true;
+}
+
+//Remove [virt, virt+size) from the page tables. Each recursion is bounded to
+//the span of the current entry and always advances virt/size by the processed
+//chunk. Intermediate tables are freed when they become completely empty, and
+//their parent entry is cleared. A partially-covered large page is split into
+//the next smaller level (preserving the mappings outside the requested range)
+//before the covered subpages are removed.
+//
+//shared_root is true only for the top-level kernel PML4: its 256..511 entries
+//are copied into every address space's PML4, so clearing/freeing a top-level
+//PDPT would leave other address spaces dangling. The pre-created PDPT is kept
+//pinned (empty if fully unmapped) to preserve the shared-kernel-PML4 model.
+static int vmem_unmap_st(uint64_t *table, uintptr_t virt, size_t size, int lv, bool shared_root)
+{
+    uint64_t shamt = shamts[lv];
+    uint64_t span = levels[lv];
+
+    while (size > 0)
+    {
+        uint64_t idx = (virt >> shamt) & 0x1ff;
+        uint64_t ent = table[idx];
+        uintptr_t entry_base = virt & ~(span - 1);
+        uintptr_t entry_end = entry_base + span;
+
+        if (!(ent & PRESENT))
+        {
+            size_t chunk = entry_end - virt;
+            if (chunk > size)
+                chunk = size;
+            virt += chunk;
+            size -= chunk;
+            continue;
+        }
+
+        if (ent & LARGEPAGE)
+        {
+            if (lv >= 3)
+                return CS_FAILURE;
+
+            if (virt == entry_base && size >= span)
+            {
+                table[idx] = 0;
+                virt += span;
+                size -= span;
+                continue;
+            }
+
+            //Partial large page: split it into a lower-level table whose leaf
+            //entries carry the same permissions/physical base, then unmap the
+            //requested subset from that table.
+            uintptr_t child_phys = physmem_alloc(-1, -1, physmem_alloc_flags_pagetable, KiB(4));
+            if (child_phys == PHYSMEM_NO_ALLOC)
+                PANIC("Pagetable allocation failure!");
+
+            uint64_t *child = (uint64_t *)vmem_phystovirt(child_phys, KiB(4), vmem_flags_cachewriteback);
+            memset(child, 0, KiB(4));
+
+            uint64_t leaf_flags = ent & ~(ADDR_MASK | LARGEPAGE);
+            uint64_t base_phys = ent & ADDR_MASK;
+            int child_lv = lv + 1;
+            for (int i = 0; i < 512; i++)
+            {
+                uint64_t e_phys = base_phys + (uint64_t)i * levels[child_lv];
+                uint64_t e_flags = leaf_flags;
+                if (child_lv != 3)
+                    e_flags |= LARGEPAGE;
+                child[i] = (e_phys & ADDR_MASK) | e_flags;
+            }
+            table[idx] = (child_phys & ADDR_MASK) | PRESENT | WRITE | USER;
+
+            size_t chunk = entry_end - virt;
+            if (chunk > size)
+                chunk = size;
+            int err = vmem_unmap_st(child, virt, chunk, child_lv, false);
+            if (err != 0)
+                return err;
+
+            if (vmem_table_empty(child))
+            {
+                table[idx] = 0;
+                physmem_free(child_phys, KiB(4));
+            }
+
+            virt += chunk;
+            size -= chunk;
+            continue;
+        }
+
+        if (lv == 3)
+        {
+            table[idx] = 0;
+            virt += KiB(4);
+            size -= KiB(4);
+            continue;
+        }
+
+        uintptr_t child_phys = ent & ADDR_MASK;
+        uint64_t *child = (uint64_t *)vmem_phystovirt(child_phys, KiB(4), vmem_flags_cachewriteback);
+
+        size_t chunk = entry_end - virt;
+        if (chunk > size)
+            chunk = size;
+        int err = vmem_unmap_st(child, virt, chunk, lv + 1, false);
+        if (err != 0)
+            return err;
+
+        if (!(lv == 0 && shared_root) && vmem_table_empty(child))
+        {
+            table[idx] = 0;
+            physmem_free(child_phys, KiB(4));
+        }
+
+        virt += chunk;
+        size -= chunk;
     }
 
     return 0;
@@ -436,6 +628,20 @@ static int vmem_unmap_st(uint64_t *p_vt, uint64_t *vm, intptr_t virt, size_t siz
 
 cs_error vmem_map(vmem_t *vm, intptr_t virt, intptr_t phys, size_t size, vmem_flags_t perms, vmem_flags_t flags)
 {
+    (void)flags;
+
+    if (!vmem_virt_range_ok(virt, size) || !vmem_phys_range_ok(phys, size))
+        return CS_INVALIDARG;
+
+    if (virt < 0)
+    {
+        //Never allow a kernel mapping to be user-accessible.
+        if (perms & vmem_flags_user)
+            return CS_INVALIDARG;
+    }
+    else if (vm == NULL)
+        return CS_INVALIDARG;
+
     uint64_t *ptable = 0;
 
     //kmem.lock / vm->lock are also taken by the preemption-timer ISR (via
@@ -457,7 +663,10 @@ cs_error vmem_map(vmem_t *vm, intptr_t virt, intptr_t phys, size_t size, vmem_fl
         ptable = vm->pml4;
     }
 
-    int rVal = vmem_map_st(ptable, ptable, virt, phys, size, perms, flags, 0);
+    int rVal = vmem_map_check_st(ptable, (uintptr_t)virt, (uintptr_t)phys, size, 0);
+    if (rVal == 0)
+        rVal = vmem_map_st(ptable, (uintptr_t)virt, (uintptr_t)phys, size, vmem_leaf_flags(perms), 0);
+
     if (virt >= 0)
         local_spinlock_unlock(&vm->lock);
     else
@@ -468,7 +677,13 @@ cs_error vmem_map(vmem_t *vm, intptr_t virt, intptr_t phys, size_t size, vmem_fl
 
 cs_error vmem_unmap(vmem_t *vm, intptr_t virt, size_t size)
 {
+    if (!vmem_virt_range_ok(virt, size))
+        return CS_INVALIDARG;
+    if (virt >= 0 && vm == NULL)
+        return CS_INVALIDARG;
+
     uint64_t *ptable = 0;
+    bool shared_root = false;
 
     //See vmem_map: interrupts off while holding kmem.lock / vm->lock.
     int cli_state = cli();
@@ -480,21 +695,23 @@ cs_error vmem_unmap(vmem_t *vm, intptr_t virt, size_t size)
         //invalidate the other cores before reusing the frame.
         local_spinlock_lock(&kmem.lock);
         ptable = kmem.pml4;
+        shared_root = true;
     }
     else
     {
-        //Add to user map
+        //Remove from user map
         local_spinlock_lock(&vm->lock);
         ptable = vm->pml4;
     }
 
-    int rVal = vmem_unmap_st(ptable, ptable, virt, size, 0);
+    int rVal = vmem_unmap_st(ptable, (uintptr_t)virt, size, 0, shared_root);
 
     //Flush this core's TLB for the range. This is correct for the common
     //self-unmap (the range belongs to the address space active on this core) and
     //harmless otherwise; a *foreign* core caching the range is handled separately
     //by vmem_shootdown, which the caller must invoke before reusing the frame.
-    vmem_local_flush(virt, size);
+    if (rVal == 0)
+        vmem_local_flush(virt, size);
 
     if (virt >= 0)
         local_spinlock_unlock(&vm->lock);
@@ -540,19 +757,67 @@ int vmem_create(vmem_t **vm_r)
     return 0;
 }
 
+//Free every page-table page reachable from the user half of an address space.
+//The kernel half (PML4 entries 256..511) points at shared tables that must NOT
+//be freed, and leaf data frames are owned by the caller (not the page tables).
+static void vmem_free_user_tables(uint64_t *table, int lv)
+{
+    int end = (lv == 0) ? 256 : 512;
+    for (int i = 0; i < end; i++)
+    {
+        uint64_t ent = table[i];
+        if (!(ent & PRESENT))
+        {
+            table[i] = 0;
+            continue;
+        }
+        if (lv < 3 && !(ent & LARGEPAGE))
+        {
+            uint64_t child_phys = ent & ADDR_MASK;
+            uint64_t *child = (uint64_t *)vmem_phystovirt(child_phys, KiB(4), vmem_flags_cachewriteback);
+            vmem_free_user_tables(child, lv + 1);
+            physmem_free(child_phys, KiB(4));
+        }
+        table[i] = 0;
+    }
+}
+
 void vmem_destroy(vmem_t *vm_r)
 {
-    if (vm_r != NULL)
+    if (vm_r == NULL)
+        return;
+
+    int cli_state = cli();
+    local_spinlock_lock(&vm_r->lock);
+
+    //Never free a PML4 that a core's cr3 still points at. If it is active on
+    //this core, detach it and switch to the kernel PML4 first (the cr3 load is a
+    //full TLB flush). An address space still active on another core cannot be
+    //safely torn down without stopping that core; treat that as a bug.
+    int active = __atomic_load_n(&vm_r->active_apic, __ATOMIC_SEQ_CST);
+    if (active >= 0)
     {
-        int cli_state = cli();
-        local_spinlock_lock(&vm_r->lock);
-        //Free only this address space's PML4 page. Its kernel-half entries point
-        //at shared tables that must NOT be freed; the user-half lower tables are
-        //released by vmem_unmap during task teardown.
-        physmem_free(vm_r->pml4_phys, KiB(4));
-        free(vm_r);
-        sti(cli_state);
+        int self = (tlb_self_apic != NULL) ? tlb_self_apic() : -1;
+        if (active == self)
+        {
+            lcl->cur_vmem = NULL;
+            __atomic_store_n(&vm_r->active_apic, -1, __ATOMIC_SEQ_CST);
+            __asm__ volatile("mov %0, %%cr3" ::"r"(kmem.pml4_phys)
+                             : "memory");
+        }
+        else
+        {
+            local_spinlock_unlock(&vm_r->lock);
+            sti(cli_state);
+            PANIC("vmem_destroy called on address space active on another core!");
+        }
     }
+
+    //Release the private user-half lower tables and then the PML4 itself.
+    vmem_free_user_tables(vm_r->pml4, 0);
+    physmem_free(vm_r->pml4_phys, KiB(4));
+    free(vm_r);
+    sti(cli_state);
 }
 
 int vmem_setactive(vmem_t *vm)
@@ -568,6 +833,10 @@ int vmem_setactive(vmem_t *vm)
     int self = (tlb_self_apic != NULL) ? tlb_self_apic() : -1;
     if (self >= 0)
     {
+        //This core is now taking part in scheduling (and thus able to service
+        //shootdown IPIs): publish it as an online target.
+        tlb_mark_online(self);
+
         vmem_t *prev = lcl->cur_vmem;
         if (prev != NULL && prev != vm)
             __atomic_store_n(&prev->active_apic, -1, __ATOMIC_SEQ_CST);
@@ -599,55 +868,107 @@ int vmem_active_apic(vmem_t *vm)
     return __atomic_load_n(&vm->active_apic, __ATOMIC_SEQ_CST);
 }
 
-//Shootdown IPI handler -- runs in interrupt context on a *receiving* core. The
-//range is published under tlb_lock before the IPI is sent, so a plain read is
-//safe. Flush, then acknowledge.
+//Shootdown IPI handler -- runs in interrupt context on a *receiving* core. Each
+//target has its own request slot, published by the initiator under tlb_lock
+//before the IPI is sent; the target flushes that range and records the
+//acknowledged sequence number. A duplicate/late IPI whose sequence is already
+//acked is ignored.
 static void tlb_shootdown_handler(int irq)
 {
     (void)irq;
-    intptr_t v = tlb_virt;
-    size_t s = tlb_size;
+    if (tlb_self_apic == NULL)
+        return;
+    int slot = tlb_apic_slot(tlb_self_apic());
+    if (slot < 0)
+        return;
+
+    uint64_t seq = __atomic_load_n(&tlb_targets[slot].seq, __ATOMIC_ACQUIRE);
+    if (seq == 0 || __atomic_load_n(&tlb_targets[slot].ack, __ATOMIC_ACQUIRE) == seq)
+        return;
+
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    intptr_t v = tlb_targets[slot].virt;
+    size_t s = tlb_targets[slot].size;
     vmem_local_flush(v, s);
-    __atomic_store_n(&tlb_ack, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&tlb_targets[slot].ack, seq, __ATOMIC_RELEASE);
 }
 
-//Shoot down one core and wait for it to ack. Caller holds tlb_lock.
-static void tlb_send_one(int apic)
+//Acquire tlb_lock while leaving interrupts enabled if the lock is contended, so
+//a core spinning here can still receive and acknowledge another initiator's IPI.
+//Once acquired, interrupts stay disabled until the caller releases the lock, so
+//the initiator cannot be preempted mid-shootdown. Contract: caller has
+//interrupts enabled.
+static void tlb_lock_acquire(int *irq_state)
 {
-    __atomic_store_n(&tlb_ack, 0, __ATOMIC_SEQ_CST);
-    tlb_sendipi(apic, tlb_vec, ipi_delivery_mode_fixed);
+    for (;;)
+    {
+        int state = cli();
+        if (local_spinlock_trylock(&tlb_lock))
+        {
+            *irq_state = state;
+            return;
+        }
+        sti(state);
+        __asm__ volatile("pause");
+    }
+}
+
+//Shoot down one core and wait for it to ack. Caller holds tlb_lock with
+//interrupts disabled.
+static void tlb_send_one(int slot, intptr_t virt, size_t size)
+{
+    uint64_t seq = tlb_seq_next++;
+    if (tlb_seq_next == 0)
+        tlb_seq_next = 1;
+
+    tlb_targets[slot].virt = virt;
+    tlb_targets[slot].size = size;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&tlb_targets[slot].seq, seq, __ATOMIC_RELEASE);
+
+    tlb_sendipi(tlb_all_apics[slot], tlb_vec, ipi_delivery_mode_fixed);
     //One target at a time -- also avoids overrunning the local APIC ICR.
-    while (__atomic_load_n(&tlb_ack, __ATOMIC_SEQ_CST) == 0)
+    while (__atomic_load_n(&tlb_targets[slot].ack, __ATOMIC_ACQUIRE) != seq)
         __asm__ volatile("pause");
 }
 
 //Complete a cross-core TLB invalidation for a range just unmapped / downgraded by
 //vmem_unmap (which already flushed this core). For a kernel range (virt < 0) every
-//other core is shot down; for a user range only target_apic is (the core the AS
-//was active on, from vmem_active_apic), and only if it is a different core. No-op
-//on a single core or before vmem_smp_init. See the contract above: interrupts
-//must be enabled and no page-table/task lock may be held.
+//online other core is shot down; for a user range only target_apic is (the core
+//the AS was active on, from vmem_active_apic), and only if it is a different
+//core. Offline/parked cores are skipped: they will do a full cr3 flush when they
+//first enter a task. No-op on a single core or before vmem_smp_init. See the
+//contract above: interrupts must be enabled and no page-table/task lock may be
+//held.
 void vmem_shootdown(intptr_t virt, size_t size, int target_apic)
 {
-    if (tlb_vec < 0 || tlb_core_count <= 1)
-        return; //single core, or SMP shootdown not set up: local flush sufficed
+    if (tlb_vec < 0 || tlb_core_count <= 0 || size == 0)
+        return;
 
     int self = (tlb_self_apic != NULL) ? tlb_self_apic() : -1;
+    int irq_state = 0;
+    tlb_lock_acquire(&irq_state);
 
-    local_spinlock_lock(&tlb_lock);
-    tlb_virt = virt;
-    tlb_size = size;
     if (virt < 0)
     {
         for (int i = 0; i < tlb_core_count; i++)
-            if (tlb_all_apics[i] != self)
-                tlb_send_one(tlb_all_apics[i]);
+        {
+            if (tlb_all_apics[i] == self)
+                continue;
+            if (!__atomic_load_n(&tlb_online[i], __ATOMIC_ACQUIRE))
+                continue;
+            tlb_send_one(i, virt, size);
+        }
     }
     else if (target_apic >= 0 && target_apic != self)
     {
-        tlb_send_one(target_apic);
+        int slot = tlb_apic_slot(target_apic);
+        if (slot >= 0 && __atomic_load_n(&tlb_online[slot], __ATOMIC_ACQUIRE))
+            tlb_send_one(slot, virt, size);
     }
+
     local_spinlock_unlock(&tlb_lock);
+    sti(irq_state);
 }
 
 //Set up the cross-core TLB-shootdown IPI. Run after SysInterrupts/SysMP are up
@@ -692,15 +1013,17 @@ cs_error vmem_smp_init()
         return CS_OUTOFMEM;
     intr_register(base, tlb_shootdown_handler);
     tlb_vec = base;
+    //The BSP is already running and will take part in scheduling; APs register
+    //themselves from vmem_setactive once they are released and armed.
+    tlb_mark_online(tlb_self_apic());
     return CS_OK;
 }
 
 static int vmem_virttophys_st(uint64_t *pg, uint64_t virt, intptr_t *phys, int lv)
 {
     uint64_t shamt = shamts[lv];
-    uint64_t mask = masks[lv];
 
-    uint64_t idx = (virt & mask) >> shamt;
+    uint64_t idx = (virt >> shamt) & 0x1ff;
     uint64_t ent = pg[idx];
 
     if (ent & PRESENT)

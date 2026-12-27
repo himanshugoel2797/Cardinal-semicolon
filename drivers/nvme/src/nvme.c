@@ -116,6 +116,53 @@ static int nvme_wait_csts(nvme_ctrl_t *c, int ready, uint64_t timeout_ns)
     return 0;
 }
 
+static void nvme_queue_free(nvme_queue_t *q)
+{
+    if (q->sq_phys != 0)
+    {
+        size_t sq_sz = ALIGN_UP((size_t)q->depth * NVME_SQE_SIZE, NVME_PAGE_SIZE);
+        physmem_free((uintptr_t)q->sq_phys, sq_sz);
+    }
+    if (q->cq_phys != 0)
+    {
+        size_t cq_sz = ALIGN_UP((size_t)q->depth * NVME_CQE_SIZE, NVME_PAGE_SIZE);
+        physmem_free((uintptr_t)q->cq_phys, cq_sz);
+    }
+    memset(q, 0, sizeof(*q));
+}
+
+void nvme_ctrl_free(nvme_ctrl_t *c)
+{
+    if (c == NULL)
+        return;
+
+    if (c->mmio != NULL &&
+        (c->admin.sq_phys != 0 || c->io.sq_phys != 0 || c->dma_phys != 0))
+    {
+        // Stop the controller before releasing rings it may be DMA-ing from.
+        uint32_t cc = nvme_mmio_rd32(c->mmio, NVME_REG_CC);
+        if (cc & NVME_CC_EN)
+        {
+            nvme_mmio_wr32(c->mmio, NVME_REG_CC, cc & ~NVME_CC_EN);
+            (void)nvme_wait_csts(c, 0, SEC(1));
+        }
+        nvme_mmio_wr32(c->mmio, NVME_REG_INTMS, 0xFFFFFFFFu);
+    }
+
+    nvme_queue_free(&c->admin);
+    nvme_queue_free(&c->io);
+
+    if (c->dma_phys != 0)
+    {
+        size_t dma_sz = ALIGN_UP(c->dma_size, NVME_PAGE_SIZE);
+        physmem_free((uintptr_t)c->dma_phys, dma_sz);
+        c->dma_phys = 0;
+    }
+    c->dma_virt = NULL;
+    c->dma_size = 0;
+    c->failed = 1;
+}
+
 // Submit one command on `q`, ring its SQ tail doorbell, then poll the CQ slot
 // at head for the expected phase bit, advance/ring the CQ head, and return the
 // command status (0 = success).
@@ -123,6 +170,9 @@ static int nvme_submit(nvme_ctrl_t *c, nvme_queue_t *q, uint32_t opc,
                        uint32_t nsid, uint64_t prp1, uint64_t prp2,
                        const uint32_t cdw[6])
 {
+    if (c->failed)
+        return -1;
+
     uint16_t cid = c->next_cid++;
     uint16_t tail = q->tail;
 
@@ -153,7 +203,11 @@ static int nvme_submit(nvme_ctrl_t *c, nvme_queue_t *q, uint32_t opc,
     {
         if (timer_timeout_expired(&to))
         {
-            DEBUG_PRINT("[NVMe] command completion timeout\r\n");
+            // The SQ tail has already been advanced and the command is still
+            // outstanding; the CQ head/phase can no longer be trusted. Refuse
+            // all subsequent commands rather than desync the queues.
+            c->failed = 1;
+            DEBUG_PRINT("[NVMe] command completion timeout; controller failed\r\n");
             return -1;
         }
     }
@@ -175,13 +229,20 @@ static int nvme_submit(nvme_ctrl_t *c, nvme_queue_t *q, uint32_t opc,
     return 0;
 }
 
+static int nvme_admin_cmd_locked(nvme_ctrl_t *c, uint32_t opc, uint32_t nsid,
+                                 uint64_t prp1, uint64_t prp2,
+                                 const uint32_t cdw[6])
+{
+    return nvme_submit(c, &c->admin, opc, nsid, prp1, prp2, cdw);
+}
+
 static int nvme_admin_cmd(nvme_ctrl_t *c, uint32_t opc, uint32_t nsid,
                           uint64_t prp1, uint64_t prp2, const uint32_t cdw[6])
 {
     // Admin and I/O submissions share the rolling CID and controller state;
     // serialize them on the same lock. Callers of nvme_io_cmd already hold it.
     local_spinlock_lock(&c->lock);
-    int st = nvme_submit(c, &c->admin, opc, nsid, prp1, prp2, cdw);
+    int st = nvme_admin_cmd_locked(c, opc, nsid, prp1, prp2, cdw);
     local_spinlock_unlock(&c->lock);
     return st;
 }
@@ -222,6 +283,9 @@ static int nvme_create_io_queues(nvme_ctrl_t *c, uint16_t qid)
 
 int nvme_ctrl_init(nvme_ctrl_t *c, volatile uint8_t *mmio, uint32_t *nn_out)
 {
+    if (c == NULL || mmio == NULL || nn_out == NULL)
+        return -1;
+
     memset(c, 0, sizeof(*c));
     c->mmio = mmio;
     c->lock = 0;
@@ -237,6 +301,20 @@ int nvme_ctrl_init(nvme_ctrl_t *c, volatile uint8_t *mmio, uint32_t *nn_out)
     uint32_t mqes = cap_lo & 0xFFFFu; // max queue entries supported - 1
     c->dstrd = cap_hi & 0xFu;         // doorbell stride: 4 << DSTRD
 
+    // The driver uses 4 KiB pages (MPS=0 in CC). Reject controllers whose
+    // minimum supported memory page size is larger than that.
+    uint32_t mpsmin = (cap_hi >> 16) & 0xFu;
+    uint32_t mpsmax = (cap_hi >> 20) & 0xFu;
+    if (mpsmin > 0u || mpsmin > mpsmax)
+    {
+        DEBUG_PRINT("[NVMe] unsupported minimum memory page size\r\n");
+        return -1;
+    }
+
+    // Polling driver: mask all interrupt vectors at the controller so it can
+    // never raise an INTx/MSI storm.
+    nvme_mmio_wr32(mmio, NVME_REG_INTMS, 0xFFFFFFFFu);
+
     uint32_t depth = NVME_QUEUE_DEPTH;
     uint32_t max_entries = mqes + 1u;
     if (depth > max_entries)
@@ -250,19 +328,19 @@ int nvme_ctrl_init(nvme_ctrl_t *c, volatile uint8_t *mmio, uint32_t *nn_out)
     if (nvme_queue_alloc(&c->admin, 0, (uint16_t)depth) != 0)
     {
         DEBUG_PRINT("[NVMe] out of memory allocating admin queues\r\n");
-        return -1;
+        goto fail;
     }
     if (nvme_queue_alloc(&c->io, 1, (uint16_t)depth) != 0)
     {
         DEBUG_PRINT("[NVMe] out of memory allocating I/O queues\r\n");
-        return -1;
+        goto fail;
     }
 
     c->dma_size = NVME_MAX_TRANSFER;
     if (nvme_dma_alloc(c->dma_size, &c->dma_phys, (void **)&c->dma_virt) != 0)
     {
         DEBUG_PRINT("[NVMe] out of memory allocating DMA buffer\r\n");
-        return -1;
+        goto fail;
     }
 
     // Disable the controller (CC.EN = 0) and wait for CSTS.RDY to clear.
@@ -271,7 +349,7 @@ int nvme_ctrl_init(nvme_ctrl_t *c, volatile uint8_t *mmio, uint32_t *nn_out)
     if (nvme_wait_csts(c, 0, SEC(2)) != 0)
     {
         DEBUG_PRINT("[NVMe] controller disable timeout\r\n");
-        return -1;
+        goto fail;
     }
 
     // Program the admin queue attributes and base addresses while disabled.
@@ -288,7 +366,7 @@ int nvme_ctrl_init(nvme_ctrl_t *c, volatile uint8_t *mmio, uint32_t *nn_out)
     if (nvme_wait_csts(c, 1, SEC(5)) != 0)
     {
         DEBUG_PRINT("[NVMe] controller enable (RDY) timeout\r\n");
-        return -1;
+        goto fail;
     }
 
     // IDENTIFY CONTROLLER (CNS=1, NSID=0) to learn the namespace count.
@@ -300,7 +378,7 @@ int nvme_ctrl_init(nvme_ctrl_t *c, volatile uint8_t *mmio, uint32_t *nn_out)
     if (st != 0)
     {
         DEBUG_PRINT("[NVMe] IDENTIFY controller failed\r\n");
-        return -1;
+        goto fail;
     }
 
     uint32_t nn = 0;
@@ -311,37 +389,80 @@ int nvme_ctrl_init(nvme_ctrl_t *c, volatile uint8_t *mmio, uint32_t *nn_out)
     {
         st = nvme_create_io_queues(c, 1);
         if (st != 0)
-            return -1;
+            goto fail;
     }
 
     *nn_out = nn;
     return 0;
+
+fail:
+    nvme_ctrl_free(c);
+    return -1;
 }
 
 int nvme_ctrl_identify_ns(nvme_ctrl_t *c, uint32_t nsid, uint64_t *nsze_out,
                           uint32_t *block_size_out)
 {
+    if (c == NULL || nsze_out == NULL || block_size_out == NULL)
+        return -1;
+
+    // The shared DMA bounce buffer is also used by I/O commands; hold c->lock
+    // across the entire identify (submission + parsing) so a concurrent read or
+    // write cannot clobber it between the command completing and us reading it.
+    local_spinlock_lock(&c->lock);
+    if (c->dma_virt == NULL || c->failed)
+    {
+        local_spinlock_unlock(&c->lock);
+        return -1;
+    }
+
     memset(c->dma_virt, 0, NVME_PAGE_SIZE);
     uint32_t cdw[6];
     memset(cdw, 0, sizeof(cdw));
     cdw[0] = NVME_ID_CNS_NAMESPACE;
 
-    int st = nvme_admin_cmd(c, NVME_AOP_IDENTIFY, nsid, c->dma_phys, 0, cdw);
+    int st = nvme_admin_cmd_locked(c, NVME_AOP_IDENTIFY, nsid, c->dma_phys, 0,
+                                   cdw);
     if (st != 0)
+    {
+        local_spinlock_unlock(&c->lock);
         return st;
+    }
 
     uint64_t nsze = 0;
     memcpy(&nsze, c->dma_virt + NVME_ID_NS_NSZE_OFFSET, sizeof(nsze));
+    if (nsze == 0)
+    {
+        // Inactive namespace (e.g. probing nsid 2..NN when only nsid 1 exists).
+        *nsze_out = 0;
+        *block_size_out = 512u;
+        local_spinlock_unlock(&c->lock);
+        return 0;
+    }
 
+    uint8_t nlbaf = c->dma_virt[NVME_ID_NS_NLBAF_OFFSET];
     uint8_t flbas = c->dma_virt[NVME_ID_NS_FLBAS_OFFSET] & 0x0Fu;
+    if (flbas > nlbaf)
+    {
+        DEBUG_PRINT("[NVMe] namespace FLBAS out of range\r\n");
+        local_spinlock_unlock(&c->lock);
+        return -1;
+    }
+
     uint32_t lbaf = 0;
     memcpy(&lbaf, c->dma_virt + NVME_ID_NS_LBAF_OFFSET + (uint32_t)flbas * 4u,
            sizeof(lbaf));
     uint32_t lbads = (lbaf >> 16) & 0xFFu;
-    uint32_t bsize = (lbads < 9u || lbads > 16u) ? 512u : (1u << lbads);
+    if (lbads < 9u || lbads > 16u)
+    {
+        DEBUG_PRINT("[NVMe] namespace LBA size unsupported\r\n");
+        local_spinlock_unlock(&c->lock);
+        return -1;
+    }
 
     *nsze_out = nsze;
-    *block_size_out = bsize;
+    *block_size_out = 1u << lbads;
+    local_spinlock_unlock(&c->lock);
     return 0;
 }
 
@@ -363,6 +484,11 @@ int nvme_io_rw(nvme_ctrl_t *c, uint32_t nsid, int write, uint64_t lba,
     int ret = 0;
 
     local_spinlock_lock(&c->lock);
+    if (c->failed || c->dma_virt == NULL)
+    {
+        local_spinlock_unlock(&c->lock);
+        return -1;
+    }
     while (count > 0)
     {
         uint32_t chunk = count > max_sectors ? max_sectors : count;

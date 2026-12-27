@@ -16,12 +16,10 @@ static int is_leap(int year) {
 }
 
 // Convert a UTC time_t (seconds since the 1970-01-01 epoch) into a broken-down
-// struct tm. Designed for non-negative (post-epoch) times, the only case the
-// kernel produces; negative inputs are normalised but the pre-1970 calendar
-// walk is best-effort.
-struct tm *WEAK gmtime(const time_t *a) {
-    static struct tm t;
-
+// struct tm in caller-provided storage. Designed for non-negative (post-epoch)
+// times, the only case the kernel produces; negative inputs are normalised but
+// the pre-1970 calendar walk is best-effort.
+static void gmtime_compute(const time_t *a, struct tm *result) {
     long secs = (long)*a;
     long days = secs / 86400;
     long rem = secs % 86400;
@@ -30,22 +28,22 @@ struct tm *WEAK gmtime(const time_t *a) {
         days--;
     }
 
-    t.tm_hour = (int)(rem / 3600);
-    t.tm_min = (int)((rem % 3600) / 60);
-    t.tm_sec = (int)(rem % 60);
+    result->tm_hour = (int)(rem / 3600);
+    result->tm_min = (int)((rem % 3600) / 60);
+    result->tm_sec = (int)(rem % 60);
 
     // 1970-01-01 was a Thursday (tm_wday == 4).
-    t.tm_wday = (int)(((days % 7) + 4) % 7);
-    if (t.tm_wday < 0)
-        t.tm_wday += 7;
+    result->tm_wday = (int)(((days % 7) + 4) % 7);
+    if (result->tm_wday < 0)
+        result->tm_wday += 7;
 
     int year = 1970;
     while (days >= (is_leap(year) ? 366 : 365)) {
         days -= is_leap(year) ? 366 : 365;
         year++;
     }
-    t.tm_year = year - 1900;
-    t.tm_yday = (int)days;
+    result->tm_year = year - 1900;
+    result->tm_yday = (int)days;
 
     int mon = 0;
     while (mon < 12) {
@@ -55,10 +53,27 @@ struct tm *WEAK gmtime(const time_t *a) {
         days -= dm;
         mon++;
     }
-    t.tm_mon = mon;
-    t.tm_mday = (int)days + 1;
-    t.tm_isdst = 0;
+    result->tm_mon = mon;
+    result->tm_mday = (int)days + 1;
+    result->tm_isdst = 0;
+}
 
+struct tm *WEAK gmtime_r(const time_t *a, struct tm *result) {
+    if (a == NULL || result == NULL)
+        return NULL;
+
+    gmtime_compute(a, result);
+    return result;
+}
+
+// C-standard convenience wrapper. Its static result is shared across cores and
+// tasks; callers that may run concurrently must use gmtime_r().
+struct tm *WEAK gmtime(const time_t *a) {
+    static struct tm t;
+    if (a == NULL)
+        return NULL;
+
+    gmtime_compute(a, &t);
     return &t;
 }
 

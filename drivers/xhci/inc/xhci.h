@@ -41,6 +41,7 @@
 #define XHCI_PORTSC_PP (1 << 9)    // port power
 #define XHCI_PORTSC_CSC (1 << 17)  // connect status change
 #define XHCI_PORTSC_PRC (1 << 21)  // port reset change
+#define XHCI_PORTSC_CHANGE_BITS (0x7Fu << 17)  // all RW1C change bits
 #define XHCI_PORTSC_SPEED_SHIFT 10
 #define XHCI_PORTSC_SPEED_MASK 0xF
 
@@ -74,6 +75,9 @@ typedef struct {
 #define TRB_DISABLE_SLOT 10
 #define TRB_ADDRESS_DEVICE 11
 #define TRB_CONFIGURE_ENDPOINT 12
+#define TRB_RESET_ENDPOINT 14
+#define TRB_STOP_ENDPOINT 15
+#define TRB_SET_DEQUEUE 16
 #define TRB_EVENT_TRANSFER 32
 #define TRB_EVENT_CMD_COMPLETE 33
 #define TRB_EVENT_PORT_STATUS 34
@@ -93,6 +97,7 @@ typedef struct {
 #define XHCI_MAX_SLOTS 64
 #define XHCI_RING_SIZE 64  // TRBs per ring (must hold a transfer + link)
 #define XHCI_BOUNCE_MAX 2048  // max single transfer data size (bounce buffer)
+#define XHCI_EVENT_QUEUE_SIZE 16
 
 // A simple TRB ring (producer side) with a software cycle bit.
 typedef struct {
@@ -154,16 +159,20 @@ typedef struct xhci_ctrl_state {
     void *handle;       // CoreUsb HC handle
     int lock;           // serialises command/transfer submission
     int enumerating_slot;  // slot currently at USB address 0 (during enumeration)
+    int enum_busy;         // serialises the address-0 enumeration phase
     int addr_to_slot[256]; // USB address -> slot id
 
     // Interrupt-driven completion: the ISR (or the polled fallback) drains the
-    // event ring and records the command/transfer completion here.
+    // event ring into a small queue; waiters pop a matching event under lock.
     int event_lock;            // guards event-ring draining (held with IRQs off)
-    volatile int irq_done;     // set when a command/transfer event is recorded
-    xhci_trb_t irq_trb;        // the recorded completion event
+    xhci_trb_t event_q[XHCI_EVENT_QUEUE_SIZE];
+    int evq_head;
+    int evq_tail;
     int irq_vector;
 
     volatile bool init_complete;
+    volatile bool stop;
+    volatile bool stopped;
     struct xhci_ctrl_state *next;
 } xhci_ctrl_state_t;
 

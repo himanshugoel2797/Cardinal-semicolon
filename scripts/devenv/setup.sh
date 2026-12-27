@@ -3,8 +3,11 @@
 # Developer environment bootstrap for Cardinal;.
 #
 # Creates/updates the repo-local conda env at ./.devenv, which provides the
-# entire toolchain: clang/clang++ (cross compiler via --target=x86_64-elf),
-# lld, llvm-tools, nasm, qemu, xorriso, cmake, astyle.
+# build toolchain: clang/clang++ (cross compiler via --target=x86_64-elf), lld,
+# llvm-tools, cmake, ninja, make, python and astyle. Bootable-ISO/QEMU tools
+# (qemu-system-x86, GRUB, mtools, xorriso) are NOT in the conda env; install
+# them from the system package manager when needed (see environment.yml and
+# scripts/devenv/README.md).
 #
 # Re-running is safe and incremental (the env is updated in place).
 #

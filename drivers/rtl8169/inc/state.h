@@ -97,7 +97,7 @@ typedef struct {
 #define RX_DESC_REGION_SIZE (RX_DESC_SIZE * RX_DESC_COUNT)
 
 
-typedef struct
+typedef struct rtl8169_state
 {
     volatile uint8_t *memar;
 
@@ -114,6 +114,9 @@ typedef struct
     volatile rtl8169_rx_desc_t *rx_descs;
 
     volatile uint16_t free_tx_buf_idx;
+    volatile int isr_pending;
+    int irq_vec;
+    struct rtl8169_state *next;
     void *net_handle;
     int lock;
 } rtl8169_state_t;
@@ -122,5 +125,7 @@ void rtl8169_intr_handler(rtl8169_state_t *state);
 void rtl8169_enable_interrupts(rtl8169_state_t *state);
 void rtl8169_intr_routine(int isr);
 int rtl8169_init(rtl8169_state_t *state);
+int rtl8169_register(rtl8169_state_t *state);
+void rtl8169_bind_irq(rtl8169_state_t *state, int vec);
 
 #endif

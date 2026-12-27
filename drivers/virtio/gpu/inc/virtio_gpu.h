@@ -201,15 +201,24 @@ typedef struct {
     uint32_t h;
 
     uintptr_t phys_addr;
+    size_t phys_size;
     uint32_t* virt_addr;
 } virtio_gpu_scanout_state_t;
 
 typedef struct {
     virtio_state_t *common_state;
     bool virgl_mode;
-    volatile _Atomic uint32_t latest_ready_cmd;
+    volatile uint32_t latest_ready_cmd;
 
-    _Atomic uint32_t resource_ids;
+    uint32_t resource_ids;
+
+    int display_info_state; /* 0 none, 1 ready, -1 error */
+    int display_lock;
+    virtio_gpu_display_t pending_pmodes[VIRTIO_GPU_MAX_SCANOUTS];
+    void *display_cmd_buf;
+    void *display_resp_buf;
+
+    int submit_lock;
 
     virtio_gpu_scanout_state_t scanouts [VIRTIO_GPU_MAX_SCANOUTS];
 
@@ -219,24 +228,27 @@ typedef struct {
 
     int avail_idx[VIRTIO_GPU_VIRTQ_COUNT];
     int used_idx[VIRTIO_GPU_VIRTQ_COUNT];
+
+    uint16_t qlen[VIRTIO_GPU_VIRTQ_COUNT];
+    virtq_avail_t *avail[VIRTIO_GPU_VIRTQ_COUNT];
 } virtio_gpu_driver_state_t;
 
 
-void virtio_gpu_submitcmd(int q, void *cmd, int cmd_len, void *resp, int resp_len, void (*resp_handler)(virtio_virtq_cmd_state_t*));
+bool virtio_gpu_submitcmd(int q, void *cmd, int cmd_len, void *resp, int resp_len, void (*resp_handler)(virtio_virtq_cmd_state_t*));
 void virtio_gpu_default_handler(virtio_virtq_cmd_state_t *cmd);
-void virtio_gpu_getdisplayinfo(void (*handler)(virtio_virtq_cmd_state_t*));
-void virtio_gpu_create2d(uint32_t id, virtio_gpu_formats_t fmt, uint32_t width, uint32_t height);
-void virtio_gpu_unref(uint32_t rsc_id);
-void virtio_gpu_setscanout(uint32_t scanout_id, uint32_t resource_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-void virtio_gpu_flush(uint32_t resource_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-void virtio_gpu_transfertohost2d(uint32_t resource_id, uint64_t offset, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-void virtio_gpu_attachbacking(uint32_t rsc_id, uintptr_t addr, size_t len);
-void virtio_gpu_detachbacking(uint32_t rsc_id);
+bool virtio_gpu_getdisplayinfo(void (*handler)(virtio_virtq_cmd_state_t*));
+bool virtio_gpu_create2d(uint32_t id, virtio_gpu_formats_t fmt, uint32_t width, uint32_t height);
+bool virtio_gpu_unref(uint32_t rsc_id);
+bool virtio_gpu_setscanout(uint32_t scanout_id, uint32_t resource_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+bool virtio_gpu_flush(uint32_t resource_id, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+bool virtio_gpu_transfertohost2d(uint32_t resource_id, uint64_t offset, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+bool virtio_gpu_attachbacking(uint32_t rsc_id, uintptr_t addr, size_t len);
+bool virtio_gpu_detachbacking(uint32_t rsc_id);
 
-void virtio_gpu_ctx_create(uint32_t ctx_id, char name[64]);
-void virtio_gpu_ctx_destroy(uint32_t ctx_id);
-void virtio_gpu_ctx_attachresource(uint32_t ctx_id, uint32_t handle);
-void virtio_gpu_ctx_submit(uint32_t ctx_id, uint32_t *cmds, uint32_t sz);
+bool virtio_gpu_ctx_create(uint32_t ctx_id, char name[64]);
+bool virtio_gpu_ctx_destroy(uint32_t ctx_id);
+bool virtio_gpu_ctx_attachresource(uint32_t ctx_id, uint32_t handle);
+bool virtio_gpu_ctx_submit(uint32_t ctx_id, uint32_t *cmds, uint32_t sz);
 void virtio_gpu_displayinit_handler(virtio_virtq_cmd_state_t *cmd);
 
 #endif

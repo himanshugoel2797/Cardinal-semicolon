@@ -56,7 +56,15 @@ int module_init()
         bool loaded = false;
         while (cursor < end && !loaded)
         {
-            const char *newline = strchr(cursor, '\n');
+            const char *newline = NULL;
+            for (const char *p = cursor; p < end; p++)
+            {
+                if (*p == '\n')
+                {
+                    newline = p;
+                    break;
+                }
+            }
             size_t line_len = (newline != NULL) ? (size_t)(newline - cursor)
                                                 : (size_t)(end - cursor);
             if (line_len >= 512)
@@ -119,7 +127,12 @@ int module_init()
             if (!Initrd_GetFile(exec_str, &mod_loc, &len))
                 PANIC("[CoreDriver] Failed to find module!");
 
+            if (mod_loc == NULL || len < sizeof(ModuleHeader))
+                PANIC("[CoreDriver] Invalid module header");
             ModuleHeader *hdr = (ModuleHeader *)mod_loc;
+            if (hdr->uncompressed_len == 0 ||
+                (size_t)hdr->uncompressed_len > len - sizeof(ModuleHeader))
+                PANIC("[CoreDriver] Invalid module size");
 
             // Align the in-place-loaded ELF as module_load() does.
             enum { MOD_ALIGN = 64 };

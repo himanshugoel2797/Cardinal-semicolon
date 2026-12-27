@@ -16,7 +16,8 @@ ADD_CUSTOM_TARGET(${CELF_NAME}.celf ALL
 )
 
 set(INCLUDE_DIRECTORIES "")
-# Use the same freestanding x86_64 target flags as every other CELF module.
-SET(CMAKE_C_FLAGS "${ISA_C_FLAGS}")
+# Use the same freestanding x86_64 target flags as every other CELF module,
+# preserving the platform/user flags already in CMAKE_C_FLAGS.
+SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${ISA_C_FLAGS} ${PLATFORM_C_FLAGS}")
 TARGET_INCLUDE_DIRECTORIES(${CELF_NAME}.elf PRIVATE "inc")
 SET_TARGET_PROPERTIES(${CELF_NAME}.elf PROPERTIES LINK_FLAGS "${ISA_LINKER_FLAGS} -Wl,-e,main")

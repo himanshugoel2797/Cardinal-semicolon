@@ -20,7 +20,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -42,6 +42,22 @@ SCALAR_TYPES = {
     "bool": "bool",
 }
 
+# C size/alignment for each generated scalar type (x86_64/aarch64 SysV layout).
+SCALAR_LAYOUT = {
+    "uint8_t": (1, 1),
+    "int8_t": (1, 1),
+    "bool": (1, 1),
+    "uint16_t": (2, 2),
+    "int16_t": (2, 2),
+    "uint32_t": (4, 4),
+    "int32_t": (4, 4),
+    "uint64_t": (8, 8),
+    "int64_t": (8, 8),
+}
+
+IPC_MAX_OPS = 256
+UINT32_MAX = 0xFFFFFFFF
+
 # C11 keywords are rejected as interface/op/field names so the generated code
 # always compiles.
 C_KEYWORDS = frozenset(
@@ -53,6 +69,45 @@ C_KEYWORDS = frozenset(
         "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof",
         "_Atomic", "_Bool", "_Complex", "_Generic", "_Imaginary", "_Noreturn",
         "_Static_assert", "_Thread_local",
+    }
+)
+
+# Identifiers declared by the headers included by generated output, plus the
+# SysIPC runtime API. Field names are struct members, but a field named after a
+# macro would be expanded before compilation and a field named after a type is
+# confusing/unsafe, so reject all of these.
+RESERVED_IDENTIFIERS = frozenset(
+    {
+        # stdbool.h / stddef.h
+        "bool", "true", "false",
+        "NULL", "size_t", "ptrdiff_t", "max_align_t", "wchar_t", "offsetof",
+        # stdint.h typedefs
+        "int8_t", "int16_t", "int32_t", "int64_t",
+        "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+        "int_least8_t", "int_least16_t", "int_least32_t", "int_least64_t",
+        "uint_least8_t", "uint_least16_t", "uint_least32_t", "uint_least64_t",
+        "int_fast8_t", "int_fast16_t", "int_fast32_t", "int_fast64_t",
+        "uint_fast8_t", "uint_fast16_t", "uint_fast32_t", "uint_fast64_t",
+        "intptr_t", "uintptr_t", "intmax_t", "uintmax_t",
+        # stdint.h limit macros
+        "INT8_MIN", "INT8_MAX", "UINT8_MAX",
+        "INT16_MIN", "INT16_MAX", "UINT16_MAX",
+        "INT32_MIN", "INT32_MAX", "UINT32_MAX",
+        "INT64_MIN", "INT64_MAX", "UINT64_MAX",
+        "INTPTR_MIN", "INTPTR_MAX", "UINTPTR_MAX",
+        "INTMAX_MIN", "INTMAX_MAX", "UINTMAX_MAX",
+        "PTRDIFF_MIN", "PTRDIFF_MAX", "SIZE_MAX", "WCHAR_MIN", "WCHAR_MAX",
+        # cardinal/cs_error.h
+        "cs_error",
+        "CS_OK", "CS_UNKN", "CS_OUTOFMEM", "CS_INVALIDARG", "CS_DNE",
+        "CS_EXISTS", "CS_FAILURE", "CS_TYPEMISMATCH", "CS_ALREADYMAPPED",
+        "CS_NOMAPPING", "CS_CONTINUE",
+        # SysIPC/ipc.h types, constants and runtime API
+        "ipc_cap_t", "ipc_handler_fn", "ipc_dispatch_entry_t",
+        "IPC_CAP_INVALID", "IPC_MAX_OPS", "IPC_MAX_NAME",
+        "ipc_endpoint_create", "ipc_endpoint_lookup", "ipc_call",
+        "ipc_cap_release", "ipc_live_endpoint_count",
+        "ipc_current_task_cap_count",
     }
 )
 
@@ -75,6 +130,31 @@ class Field:
     name: str
     is_bytes: bool = False
     array_len: Optional[int] = None
+    line: int = dataclass_field(default=0, compare=False, repr=False)
+
+
+def _struct_size(fields: Tuple[Field, ...]) -> int:
+    """Compute the generated C struct size for a field list.
+
+    Mirrors the natural alignment rules of the generated scalar/array members.
+    An empty field list still emits a uint8_t reserved member (size 1).
+    """
+    if not fields:
+        return 1
+    offset = 0
+    max_align = 1
+    for field in fields:
+        if field.is_bytes:
+            size = field.array_len or 0
+            align = 1
+        else:
+            size, align = SCALAR_LAYOUT[field.c_type]
+        offset = (offset + align - 1) & ~(align - 1)
+        offset += size
+        if align > max_align:
+            max_align = align
+    offset = (offset + max_align - 1) & ~(max_align - 1)
+    return offset
 
 
 @dataclass(frozen=True)
@@ -170,6 +250,27 @@ class Parser:
     def __init__(self, tokens: List[Token]):
         self._tokens = tokens
         self._pos = 0
+        self._prefix = ""
+        self._upper = ""
+        self._symbols: dict = {}
+
+    def _register_generated_symbol(
+        self, ident: str, description: str, tok: Token
+    ) -> None:
+        if ident in RESERVED_IDENTIFIERS:
+            raise self._error(
+                f"generated symbol collision: identifier {ident!r} "
+                f"({description}) conflicts with a reserved runtime/header identifier",
+                tok,
+            )
+        existing = self._symbols.get(ident)
+        if existing is not None:
+            raise self._error(
+                f"generated symbol collision: identifier {ident!r} "
+                f"({description}) conflicts with {existing}",
+                tok,
+            )
+        self._symbols[ident] = description
 
     def _peek(self) -> Token:
         return self._tokens[self._pos]
@@ -208,8 +309,8 @@ class Parser:
     def _expect_number(self, what: str) -> Tuple[int, Token]:
         tok = self._expect_kind("number", what)
         value = int(tok.text, 10)
-        if value > 0xFFFFFFFF:
-            raise self._error(f"{what} {value} does not fit in 32 bits", tok)
+        if value > UINT32_MAX:
+            raise self._error(f"{what} {value} does not fit in uint32_t", tok)
         return value, tok
 
     def parse(self) -> Interface:
@@ -218,11 +319,30 @@ class Parser:
 
         self._expect_text("interface")
         name_tok = self._expect_identifier("interface name")
+        self._prefix = name_tok.text.lower()
+        self._upper = name_tok.text.upper()
+        self._symbols = {}
+
         self._expect_text("version")
         version, version_tok = self._expect_number("interface version")
         if version < 1:
             raise self._error("interface version must be >= 1", version_tok)
         self._expect_text("{")
+
+        # Register the interface-wide generated identifiers before parsing ops
+        # so per-op names collide against them as well.
+        self._register_generated_symbol(
+            f"CARDINAL_{self._upper}_DISPATCH_H", "header guard", name_tok
+        )
+        self._register_generated_symbol(
+            f"{self._upper}_VERSION", "interface version macro", name_tok
+        )
+        self._register_generated_symbol(
+            f"{self._upper}_DISPATCH_COUNT", "dispatch count macro", name_tok
+        )
+        self._register_generated_symbol(
+            f"{self._prefix}_dispatch", "dispatch table", name_tok
+        )
 
         operations: List[Operation] = []
         seen_ops = {}  # lowercased op name -> original, for symbol uniqueness
@@ -234,12 +354,30 @@ class Parser:
             if tok.kind == "punct" and tok.text == "}":
                 self._next()
                 break
+            if len(operations) >= IPC_MAX_OPS:
+                raise self._error(
+                    f"interface {name_tok.text!r} declares more than "
+                    f"{IPC_MAX_OPS} operations",
+                    tok,
+                )
             operations.append(self._parse_op(len(operations) + 1, seen_ops))
 
         if not operations:
             raise self._error(
                 f"interface {name_tok.text!r} must declare at least one operation"
             )
+
+        # Field names share the translation unit with generated macros/types;
+        # reject any that would collide with a generated identifier.
+        for op in operations:
+            for field in op.fields:
+                desc = self._symbols.get(field.name)
+                if desc is not None:
+                    raise IDLError(
+                        f"field name {field.name!r} in operation {op.name!r} "
+                        f"collides with generated identifier ({desc})",
+                        field.line,
+                    )
 
         tok = self._peek()
         if tok.kind != "eof":
@@ -262,6 +400,44 @@ class Parser:
             )
         seen_ops[folded] = op_name
 
+        op_lower = op_name.lower()
+        op_upper = op_name.upper()
+        self._register_generated_symbol(
+            f"{self._upper}_OP_{op_upper}",
+            f"opcode macro for operation {op_name!r}",
+            name_tok,
+        )
+        self._register_generated_symbol(
+            f"{self._prefix}_{op_lower}_req_t",
+            f"request struct for operation {op_name!r}",
+            name_tok,
+        )
+        self._register_generated_symbol(
+            f"{self._prefix}_{op_lower}_rep_t",
+            f"reply struct for operation {op_name!r}",
+            name_tok,
+        )
+        self._register_generated_symbol(
+            f"{self._prefix}_{op_lower}_handler_t",
+            f"handler typedef for operation {op_name!r}",
+            name_tok,
+        )
+        self._register_generated_symbol(
+            f"{self._prefix}_handle_{op_lower}",
+            f"server handler declaration for operation {op_name!r}",
+            name_tok,
+        )
+        self._register_generated_symbol(
+            f"{self._prefix}_{op_lower}",
+            f"client stub for operation {op_name!r}",
+            name_tok,
+        )
+        self._register_generated_symbol(
+            f"{self._prefix}_wrap_{op_lower}",
+            f"dispatch wrapper for operation {op_name!r}",
+            name_tok,
+        )
+
         self._expect_text("(")
         fields: List[Field] = []
         seen_fields = set()
@@ -273,6 +449,19 @@ class Parser:
         self._expect_text(")")
         self._expect_text(";")
 
+        in_fields = tuple(f for f in fields if f.direction == "in")
+        out_fields = tuple(f for f in fields if f.direction == "out")
+        if _struct_size(in_fields) > UINT32_MAX:
+            raise self._error(
+                f"operation {op_name!r} request size does not fit in uint32_t",
+                name_tok,
+            )
+        if _struct_size(out_fields) > UINT32_MAX:
+            raise self._error(
+                f"operation {op_name!r} reply size does not fit in uint32_t",
+                name_tok,
+            )
+
         return Operation(name=op_name, fields=tuple(fields), opcode=opcode)
 
     def _check_field_name(
@@ -281,6 +470,12 @@ class Parser:
         if name_tok.text in seen_fields:
             raise self._error(
                 f"duplicate field name {name_tok.text!r} in operation {op_name!r}",
+                name_tok,
+            )
+        if name_tok.text in RESERVED_IDENTIFIERS:
+            raise self._error(
+                f"field name {name_tok.text!r} conflicts with a reserved "
+                f"identifier from the generated includes",
                 name_tok,
             )
         seen_fields.add(name_tok.text)
@@ -308,6 +503,7 @@ class Parser:
                 name=name_tok.text,
                 is_bytes=True,
                 array_len=length,
+                line=name_tok.line,
             )
 
         if type_tok.text not in SCALAR_TYPES:
@@ -322,6 +518,7 @@ class Parser:
             direction=direction,
             c_type=SCALAR_TYPES[type_tok.text],
             name=name_tok.text,
+            line=name_tok.line,
         )
 
 

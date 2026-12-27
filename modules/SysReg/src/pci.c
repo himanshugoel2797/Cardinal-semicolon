@@ -4,6 +4,7 @@
  * This software is released under the MIT License.
  * https://opensource.org/licenses/MIT
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -72,7 +73,7 @@ PCI_GetPCIDevice(uint32_t bus,
     devInfo->Device = device;
     devInfo->Function = function;
 
-    if(devInfo->HdrType == 0)
+    if((devInfo->HdrType & 0x7f) == 0)
         devInfo->BarCount = 6;
     else
         devInfo->BarCount = 2;
@@ -128,7 +129,7 @@ static int PCI_RecordFunction(MCFG *mcfg, uint32_t len, uint32_t *idx,
     if(registry_addkey_uint(key_idx, "BAR_COUNT", devInfo.BarCount) != CS_OK)
         return -10;
 
-    for(uint32_t mcfg_idx = 0; mcfg_idx < len / sizeof(MCFG_Entry); mcfg_idx++)
+    for(uint32_t mcfg_idx = 0; mcfg != NULL && mcfg_idx < len / sizeof(MCFG_Entry); mcfg_idx++)
         if(mcfg->entries[mcfg_idx].start_bus_number <= bus && mcfg->entries[mcfg_idx].end_bus_number >= bus) {
             uint64_t ecam_addr = mcfg->entries[mcfg_idx].baseAddr + ( (bus - mcfg->entries[mcfg_idx].start_bus_number) << 20 | device << 15 | f << 12 );
             if(registry_addkey_uint(key_idx, "ECAM_ADDR", ecam_addr) != CS_OK)
@@ -179,7 +180,14 @@ int pci_reg_init() {
 
     //Find the ECAM address if possible
     MCFG* mcfg = ACPITables_FindTable(MCFG_SIG);
-    uint32_t len = mcfg->h.Length - 8 - sizeof(ACPISDTHeader);
+    uint32_t len = 0;
+    if (mcfg != NULL) {
+        if (mcfg->h.Length < (uint32_t)offsetof(MCFG, entries)) {
+            mcfg = NULL;
+        } else {
+            len = mcfg->h.Length - (uint32_t)offsetof(MCFG, entries);
+        }
+    }
 
     // Enumerate the whole tree starting at the root bus, following bridges.
     int r = PCI_ScanBus(mcfg, len, &idx, 0);

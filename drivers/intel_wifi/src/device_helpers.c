@@ -10,6 +10,8 @@
 
 #include "if_iwmreg.h"
 
+#include "SysTimer/timer.h"
+
 #include "device_helpers.h"
 #include "devices.h"
 
@@ -18,10 +20,15 @@ void iwifi_prepare(iwifi_dev_state_t *dev) {
     iwifi_setbits32(dev, IWM_CSR_HW_IF_CONFIG_REG, IWM_CSR_HW_IF_CONFIG_REG_BIT_NIC_READY);
 
     //Wait for NIC ready
+    timer_timeout_t to;
+    timer_timeout_start(&to, SEC(1));
     while(true) {
-        DEBUG_PRINT("NIC Ready Wait\r\n");
         if(iwifi_read32(dev, IWM_CSR_HW_IF_CONFIG_REG) & IWM_CSR_HW_IF_CONFIG_REG_BIT_NIC_READY)
             break;
+        if(timer_timeout_expired(&to)) {
+            DEBUG_PRINT("NIC Ready timeout\r\n");
+            break;
+        }
     }
 }
 
@@ -34,8 +41,14 @@ void iwifi_reset(iwifi_dev_state_t *dev_state) {
     iwifi_setbits32(dev_state, IWM_CSR_RESET, IWM_CSR_RESET_REG_FLAG_SW_RESET);
 
     //Wait for reset bit to read as being set
-    while(iwifi_read32(dev_state, IWM_CSR_RESET) & IWM_CSR_RESET_REG_FLAG_SW_RESET)
-        DEBUG_PRINT("Reset Wait\r\n");
+    timer_timeout_t to;
+    timer_timeout_start(&to, SEC(1));
+    while(iwifi_read32(dev_state, IWM_CSR_RESET) & IWM_CSR_RESET_REG_FLAG_SW_RESET) {
+        if(timer_timeout_expired(&to)) {
+            DEBUG_PRINT("Reset timeout\r\n");
+            break;
+        }
+    }
 }
 
 void iwifi_hw_start(iwifi_dev_state_t *state) {
@@ -49,10 +62,15 @@ void iwifi_hw_start(iwifi_dev_state_t *state) {
     iwifi_clrbits32(state, IWM_CSR_GIO_REG, IWM_CSR_GIO_REG_VAL_L0S_ENABLED);
 
     iwifi_setbits32(state, IWM_CSR_GP_CNTRL, IWM_CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+    timer_timeout_t mac_to;
+    timer_timeout_start(&mac_to, SEC(1));
     while(true) {
-        DEBUG_PRINT("MAC Ready Wait\r\n");
         if(iwifi_read32(state, IWM_CSR_GP_CNTRL) & IWM_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY)
             break;
+        if(timer_timeout_expired(&mac_to)) {
+            DEBUG_PRINT("MAC Ready timeout\r\n");
+            return;
+        }
     }
 
     iwifi_lock(state);
@@ -132,10 +150,15 @@ void iwifi_rx_dma_state(iwifi_dev_state_t *state, bool enable) {
     } else {
         iwifi_write32(state, IWM_FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
 
+        timer_timeout_t rx_to;
+        timer_timeout_start(&rx_to, SEC(1));
         while(true) {
-            DEBUG_PRINT("RX Wait\r\n");
             if(iwifi_read32(state, IWM_FH_MEM_RSSR_RX_STATUS_REG) & IWM_FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE)
                 break;
+            if(timer_timeout_expired(&rx_to)) {
+                DEBUG_PRINT("RX idle timeout\r\n");
+                break;
+            }
         }
     }
 }
@@ -153,13 +176,15 @@ void iwifi_lock(iwifi_dev_state_t *state) {
 
     iwifi_setbits32(state, IWM_CSR_GP_CNTRL, IWM_CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
 
+    timer_timeout_t to;
+    timer_timeout_start(&to, SEC(1));
     while(true) {
-        DEBUG_PRINT("Lock Wait\r\n");
-        if(iwifi_read32(state, IWM_CSR_GP_CNTRL) & 0x10)
-            DEBUG_PRINT("Clock sleeping\r\n");
-
         if((iwifi_read32(state, IWM_CSR_GP_CNTRL) & cmp_val) == IWM_CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY)
             break;
+        if(timer_timeout_expired(&to)) {
+            DEBUG_PRINT("MAC access lock timeout\r\n");
+            break;
+        }
     }
 }
 

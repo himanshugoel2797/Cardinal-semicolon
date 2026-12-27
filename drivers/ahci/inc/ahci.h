@@ -198,6 +198,7 @@ PRIVATE void ahci_obtainownership(ahci_instance_t *inst);
 PRIVATE void ahci_reportawareness(ahci_instance_t *inst);
 PRIVATE int ahci_initializeport(ahci_instance_t *inst, int index);
 PRIVATE int ahci_getcmdslot(ahci_instance_t *inst, int index);
+PRIVATE void ahci_releaseslot(ahci_instance_t *inst, int index, int slot);
 PRIVATE int ahci_readdev(ahci_instance_t *inst, int index, uint64_t loc, void *addr, uint32_t len);
 
 #endif

@@ -37,7 +37,13 @@ typedef struct {
     uint8_t data[0];
 } ModuleHeader;
 
-int VerifyModule(ModuleHeader *hdr, uint8_t *key);
+// `buf_len` is the total size of the buffer starting at hdr (header plus
+// payload); hdr->elf_len must fit within it.
+//
+// Both VerifyModule() and BuildModuleHeader() take the signing key as a
+// 64-character hex string (exactly 32 key bytes); short/odd/oversized keys are
+// rejected rather than silently zero-extended.
+int VerifyModule(ModuleHeader *hdr, size_t buf_len, const char *key);
 
 int BuildModuleHeader(ModuleHeader *hdr, const char *module_name,
                       const char *dev_name, const char *dev_name2,

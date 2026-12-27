@@ -56,11 +56,14 @@ Possible values for PLATFORM:
 
 `servers/CoreNetwork` implements Ethernet framing, IPv4 (checksums, routing via
 netmask/gateway), ARP (reply + outbound resolution with cache aging), ICMP echo
-request/reply, UDP (bind/send/receive), RDT reliable delivery over UDP, a DHCP
-client (`cardinal.dhcp` cmdline), a DNS A-record resolver, and an IPv4 TCP stack
-(active/passive open, in-order delivery with out-of-order reassembly, Go-Back-N
-retransmission, FIN/TIME-WAIT teardown). CoreNetDebug exposes cmdline-gated UDP
-echo (1337) and RDT upload (1338) endpoints.
+request/reply, UDP (bind/send/receive dispatch), RDT reliable delivery over UDP,
+a DHCP client (`cardinal.dhcp` cmdline), a DNS A-record resolver, and an IPv4
+TCP stack (active/passive open, in-order delivery with out-of-order reassembly,
+Go-Back-N retransmission, FIN/TIME-WAIT teardown). Interfaces start unconfigured
+until given a static `cardinal.ip=A.B.C.D` or `cardinal.dhcp`. CoreNetDebug
+exposes cmdline-gated UDP echo (1337) and RDT upload (1338) endpoints; host
+tooling is `scripts/cardinal-net.py ping|upload` and the QEMU regressions
+`scripts/run-net-qemu.sh` / `scripts/run-drivers-qemu.sh`.
 
 ## Device Support Status
 

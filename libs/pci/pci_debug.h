@@ -29,18 +29,30 @@ static inline void pci_msix_debug_dump(pci_config_t *device)
 
     uint8_t ptr = device->capabilitiesPtr;
     uint8_t *base = (uint8_t *)device;
-    while (ptr != 0)
+    for (int iter = 0; ptr != 0 && iter < PCI_CAP_WALK_MAX; iter++)
     {
+        if (!pci_cap_ptr_valid(ptr, sizeof(pci_cap_header_t)))
+            return;
         pci_cap_header_t *cap = (pci_cap_header_t *)(base + ptr);
         if (cap->capID == pci_cap_msix)
         {
+            if (!pci_cap_ptr_valid(ptr, sizeof(pci_msix_t)))
+                return;
             pci_msix_t *mx = (pci_msix_t *)cap;
             char t[20];
             int bir = mx->table_off.bir;            //3-bit field; only 0..5 are valid BARs
             if (bir >= 6)
                 return;
+            if (device->bar[bir] & 0x1)
+                return;
+            uint32_t type = device->bar[bir] & 0x6;
+            if (type != 0x0 && type != 0x4)
+                return;
+            bool is64 = (type == 0x4);
+            if (is64 && bir + 1 >= 6)
+                return;
             uint64_t bar = device->bar[bir] & 0xFFFFFFF0;
-            if ((device->bar[bir] & 0x6) == 0x4)
+            if (is64)
                 bar |= ((uint64_t)device->bar[bir + 1] << 32);
             uint64_t tphys = bar + ((uint64_t)mx->table_off.offset << 3);
             volatile uint32_t *tbl = (volatile uint32_t *)vmem_phystovirt(

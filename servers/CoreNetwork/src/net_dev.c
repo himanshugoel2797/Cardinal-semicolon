@@ -57,7 +57,10 @@ static bool resolve_interface_ip(uint32_t *ip_out) {
     }
     if (n != 4)
         return false;  // not a complete dotted quad
-    *ip_out = IPV4_ADDR(oct[0], oct[1], oct[2], oct[3]);
+    uint32_t ip = IPV4_ADDR(oct[0], oct[1], oct[2], oct[3]);
+    if (ip == 0)
+        return false;  // 0.0.0.0 is the unconfigured sentinel, not a host address
+    *ip_out = ip;
     return true;
 }
 
@@ -71,6 +74,9 @@ int devIDs[network_device_type_count];
 
 int network_register(network_device_desc_t *desc, void **network_handle)
 {
+    if (desc == NULL || network_handle == NULL)
+        return -1;
+    *network_handle = NULL;
 
     network_device_type_t devType;
     uint8_t mac[6];
@@ -78,11 +84,20 @@ int network_register(network_device_desc_t *desc, void **network_handle)
     local_spinlock_lock(&dev_list_lock);
     local_spinlock_lock(&desc->lock);
     {
-        list_append(&dev_list, desc);
-
         devType = desc->type;
+        if ((unsigned)devType >= (unsigned)network_device_type_count) {
+            local_spinlock_unlock(&desc->lock);
+            local_spinlock_unlock(&dev_list_lock);
+            return -1;
+        }
         for (int i = 0; i < 6; i++)
             mac[i] = desc->mac[i];
+
+        if (list_append(&dev_list, desc) != list_error_none) {
+            local_spinlock_unlock(&desc->lock);
+            local_spinlock_unlock(&dev_list_lock);
+            return -1;
+        }
 
         DEBUG_PRINT("[CoreNetwork] Registered Device: ");
         DEBUG_PRINT(desc->name);
@@ -99,6 +114,9 @@ int network_register(network_device_desc_t *desc, void **network_handle)
         def = (interface_def_t *)malloc(sizeof(interface_def_t));
         if (def == NULL) {
             local_spinlock_unlock(&interface_list_lock);
+            local_spinlock_lock(&dev_list_lock);
+            list_remove_value(&dev_list, desc);
+            local_spinlock_unlock(&dev_list_lock);
             return -1;
         }
         def->type = devType;
@@ -109,6 +127,7 @@ int network_register(network_device_desc_t *desc, void **network_handle)
         def->dns[0] = 0;
         def->dns[1] = 0;
         def->dhcp_bound = false;
+        def->config_lock = 0;
         uint32_t explicit_ip = 0;
         if (use_dhcp) {
             def->ip = 0;  // DHCP client will configure the address
@@ -123,15 +142,34 @@ int network_register(network_device_desc_t *desc, void **network_handle)
         for (int i = 0; i < 6; i++)
             def->mac[i] = mac[i];
 
+        if (list_append(&interface_list, def) != list_error_none) {
+            devIDs[def->type]--;
+            local_spinlock_unlock(&interface_list_lock);
+            local_spinlock_lock(&dev_list_lock);
+            list_remove_value(&dev_list, desc);
+            local_spinlock_unlock(&dev_list_lock);
+            free(def);
+            return -1;
+        }
         *network_handle = def;
-
-        list_append(&interface_list, def);
     }
     local_spinlock_unlock(&interface_list_lock);
 
     if (use_dhcp && def != NULL) {
-        if (dhcp_start(def) != 0)
+        if (dhcp_start(def) != 0) {
             DEBUG_PRINT("[CoreNetwork] DHCP client start failed\r\n");
+            // Roll back the registration so the caller sees a clean failure.
+            local_spinlock_lock(&interface_list_lock);
+            list_remove_value(&interface_list, def);
+            devIDs[def->type]--;
+            local_spinlock_unlock(&interface_list_lock);
+            local_spinlock_lock(&dev_list_lock);
+            list_remove_value(&dev_list, desc);
+            local_spinlock_unlock(&dev_list_lock);
+            *network_handle = NULL;
+            free(def);
+            return -1;
+        }
     }
 
     return 0;
