@@ -1,0 +1,5 @@
+# Test interface used to validate dispatchgen + SysIPC end-to-end in-OS.
+interface ipc_test version 1 {
+    op echo(in u32 value, out u32 echoed);
+    op add(in u32 a, in u32 b, out u32 sum);
+}
