@@ -6,8 +6,16 @@
 #ifndef CARDINAL_DRIVERS_HDAUDIO_HDAUDIO_H
 #define CARDINAL_DRIVERS_HDAUDIO_HDAUDIO_H
 
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "regs.h"
 #include "cmds.h"
+
+#define HDAUDIO_MAX_ENDPOINTS 32
+#define HDAUDIO_MAX_CODECS 16
+#define HDAUDIO_MAX_NODES 256
 
 typedef struct
 {
@@ -42,12 +50,20 @@ typedef struct
 
 typedef struct
 {
-    uint8_t nodes[10];
-    uint32_t input_delay;
-    uint32_t output_delay;
-    bool isInput;
-    bool isOutput;
-} hdaudio_path_t;
+    uint32_t id;
+    uint8_t addr;          // codec address
+    uint8_t afg;           // audio function group node
+    uint8_t pin;           // pin complex node
+    uint8_t conv;          // DAC (output) or ADC (input) node
+    uint8_t dev_code;      // pin configuration-default device code
+    bool is_input;
+    bool present;
+    bool muted;
+    uint8_t volume;        // 0..100
+    uint8_t amp_node;      // node carrying the endpoint's amp
+    uint8_t amp_steps;     // max gain index (0..127)
+    bool amp_valid;
+} hdaudio_endpoint_t;
 
 typedef struct
 {
@@ -56,34 +72,56 @@ typedef struct
     int entcnt;
 } hdaudio_buffer_def_t;
 
-typedef struct hdaudio_cmd_entry hdaudio_cmd_entry_t;
-
 typedef struct hdaudio_instance
 {
+    volatile uint8_t *mmio;
     hdaudio_regs_t *cfg_regs;
     hdaudio_buffer_def_t corb;
     hdaudio_buffer_def_t rirb;
-    hdaudio_cmd_entry_t *cmds;
 
     int interrupt_vec;
     uint16_t codecs;
     uint8_t rirb_rp;
+    uint8_t corb_wp;
+    bool codec_changed;
 
-    hdaudio_node_t **nodes;
+    hdaudio_node_t **nodes;   // nodes[codec_addr] -> array of HDAUDIO_MAX_NODES
+
+    hdaudio_endpoint_t endpoints[HDAUDIO_MAX_ENDPOINTS];
+    uint32_t endpoint_count;
+    uint32_t next_endpoint_id;
+
+    // Active output stream / tone buffers (retained for as long as DMA runs).
+    uint8_t stream_num;
+    uint8_t *play_buf;
+    uintptr_t play_buf_phys;
+    size_t play_bytes;
+    uint8_t *play_bdl;
+    uintptr_t play_bdl_phys;
+    bool playback_running;
+    uint32_t play_frames;
+    uint32_t play_freq;
+    uint32_t play_amp;
+
+    void *coreaudio_card;
 
     struct hdaudio_instance *next;
 } hdaudio_instance_t;
 
-struct hdaudio_cmd_entry
-{
-    bool waiting;
-    bool handled;
+int hdaudio_setupbuffersz(hdaudio_instance_t *instance, bool corb);
+int hdaudio_initialize(hdaudio_instance_t *instance);
+int hdaudio_enumerate_endpoints(hdaudio_instance_t *instance, uint32_t start_id);
 
-    uint8_t addr;
-    uint8_t node;
-    uint32_t payload;
+hdaudio_endpoint_t *hdaudio_find_endpoint(hdaudio_instance_t *instance, uint32_t id);
+hdaudio_endpoint_t *hdaudio_primary_output(hdaudio_instance_t *instance);
+int hdaudio_configure_output(hdaudio_instance_t *instance, hdaudio_endpoint_t *ep);
+int hdaudio_configure_input(hdaudio_instance_t *instance, hdaudio_endpoint_t *ep, uint8_t stream_num);
 
-    void (*handler)(hdaudio_instance_t *instance, hdaudio_cmd_entry_t *ent, uint64_t val);
-};
+int hdaudio_play_tone(hdaudio_instance_t *instance, uint32_t freq_hz, uint32_t amp, uint32_t frames);
+int hdaudio_stop_playback(hdaudio_instance_t *instance);
+int hdaudio_set_endpoint_volume(hdaudio_instance_t *instance, uint32_t ep_id, uint32_t volume);
+int hdaudio_set_endpoint_mute(hdaudio_instance_t *instance, uint32_t ep_id, bool mute);
+int hdaudio_poll_jacks(hdaudio_instance_t *instance);
+uint16_t hdaudio_poll_state_change(hdaudio_instance_t *instance);
 
 #endif

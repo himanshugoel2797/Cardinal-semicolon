@@ -131,4 +131,55 @@ typedef struct PACKED
     uint32_t dpubase;
 } hdaudio_regs_t;
 
+
+// --- raw register offsets (HDA spec; match the packed struct above) ----------
+#define HDA_REG_GCAP        0x00
+#define HDA_REG_GCTL        0x08
+#define HDA_REG_WAKEEN      0x0C
+#define HDA_REG_STATESTS    0x0E
+#define HDA_REG_INTCTL      0x20
+#define HDA_REG_INTSTS      0x24
+#define HDA_REG_CORBLBASE   0x40
+#define HDA_REG_CORBUBASE   0x44
+#define HDA_REG_CORBWP      0x48
+#define HDA_REG_CORBRP      0x4A
+#define HDA_REG_CORBCTL     0x4C
+#define HDA_REG_CORBSTS     0x4D
+#define HDA_REG_CORBSIZE    0x4E
+#define HDA_REG_RIRBLBASE   0x50
+#define HDA_REG_RIRBUBASE   0x54
+#define HDA_REG_RIRBWP      0x58
+#define HDA_REG_RINTCNT     0x5A
+#define HDA_REG_RIRBCTL     0x5C
+#define HDA_REG_RIRBSTS     0x5D
+#define HDA_REG_RIRBSIZE    0x5E
+
+#define HDA_GCTL_CRST       (1u << 0)
+#define HDA_GCTL_UNSOL      (1u << 8)
+#define HDA_CORBCTL_RUN     (1u << 1)
+#define HDA_RIRBCTL_RINTCTL (1u << 0)
+#define HDA_RIRBCTL_DMAEN   (1u << 1)
+#define HDA_RIRBSTS_RINTFL  (1u << 0)
+#define HDA_RIRBWP_RST      (1u << 15)
+#define HDA_CORBRP_RST      (1u << 15)
+#define HDA_INTCTL_GIE      (1u << 31)
+#define HDA_INTCTL_CIE      (1u << 30)
+
+// --- stream descriptors (start at 0x80; input streams then output streams) --
+#define HDA_SD_BASE         0x80
+#define HDA_SD_STRIDE       0x20
+#define HDA_SD_CTL          0x00    // u8: bit0 SRST, bit1 RUN, bit2 IOCE
+#define HDA_SD_CTL2         0x02    // u8: bits4-7 = stream tag
+#define HDA_SD_STS          0x03    // u8: W1C BCIS/FIFOE/DESE
+#define HDA_SD_LPIB         0x04    // u32: link position in buffer
+#define HDA_SD_CBL          0x08    // u32: cyclic buffer length
+#define HDA_SD_LVI          0x0C    // u16: last valid BDL index
+#define HDA_SD_FMT          0x12    // u16: stream format
+#define HDA_SD_BDPL         0x18    // u32: BDL base lower
+#define HDA_SD_BDPU         0x1C    // u32: BDL base upper
+
+#define HDA_SD_CTL_SRST     (1u << 0)
+#define HDA_SD_CTL_RUN      (1u << 1)
+#define HDA_SD_STS_CLEAR    0x1C
+
 #endif

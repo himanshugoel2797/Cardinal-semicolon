@@ -47,10 +47,16 @@ PRIVATE virtio_state_t *virtio_initialize(void *ecam_addr, void (*int_handler)(i
                 intptr_t bar_addr = 0;
 
                 virtio_pci_cap_t *vendorCap = (virtio_pci_cap_t *)capEntry;
+                // PCI memory BARs carry type/flag bits in 3:0; clear only those
+                // bits. Masking 0xFFFF0000 also cleared address bits 15:0, so
+                // any virtio BAR not 64 KiB-aligned (e.g. QEMU BAR4 at
+                // 0xfe004000) mapped a different device's BAR and broke its
+                // config/common capabilities.
                 if (device->bar[vendorCap->bar] & 4)
-                    bar_addr = ((intptr_t)device->bar[vendorCap->bar + 1] << 32) + (device->bar[vendorCap->bar] & 0xFFFF0000);
+                    bar_addr = ((intptr_t)device->bar[vendorCap->bar + 1] << 32) +
+                               (intptr_t)(device->bar[vendorCap->bar] & 0xFFFFFFF0u);
                 else
-                    bar_addr = device->bar[vendorCap->bar] & 0xFFFF0000;
+                    bar_addr = (intptr_t)(device->bar[vendorCap->bar] & 0xFFFFFFF0u);
 
                 bar_addr = vmem_phystovirt(bar_addr, KiB(4), vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
 
