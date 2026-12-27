@@ -21,6 +21,8 @@
 #include "udp.h"
 #include "icmp.h"
 #include "checksum.h"
+#include "dhcp.h"
+#include "dns.h"
 
 // The *_HEADER_LEN constants are what the protocol code uses to size and offset
 // into on-wire buffers; the packed structs are how that same code actually reads
@@ -719,10 +721,402 @@ static void test_rdt_reject(test_ctx_t *ctx) {
     TEST_CHECK_MSG(ctx, g_rdt_count == 0, "a rejected RDT datagram still delivered a blob");
 }
 
-void corenetwork_register_tests(void) {
-    if (!test_mode_active())
+// --- DHCP / DNS / routing / outbound ARP + ICMP tests ------------------------
+
+static void test_put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static void test_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static void test_dhcp_build(test_ctx_t *ctx) {
+    const uint8_t mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+    const uint32_t xid = 0x12345678u;
+    uint8_t buf[512];
+
+    int n = dhcp_build(DHCP_MSG_DISCOVER, mac, xid, NULL, NULL, NULL, true,
+                       buf, (int)sizeof(buf));
+    TEST_CHECK(ctx, n >= DHCP_HDR_LEN + 3);
+    TEST_CHECK_EQ_U(ctx, buf[0], DHCP_BOOTREQUEST);
+    TEST_CHECK_EQ_U(ctx, buf[1], 1);  // ethernet
+    TEST_CHECK_EQ_U(ctx, buf[2], 6);  // MAC len
+    TEST_CHECK_EQ_U(ctx, buf[4], 0x12);
+    TEST_CHECK_EQ_U(ctx, buf[5], 0x34);
+    TEST_CHECK_EQ_U(ctx, buf[6], 0x56);
+    TEST_CHECK_EQ_U(ctx, buf[7], 0x78);
+    TEST_CHECK_EQ_U(ctx, buf[10], 0x80);  // broadcast flag
+    TEST_CHECK_EQ_U(ctx, buf[11], 0x00);
+    TEST_CHECK(ctx, memcmp(buf + 28, mac, 6) == 0);
+    TEST_CHECK_EQ_U(ctx, buf[236], 0x63);
+    TEST_CHECK_EQ_U(ctx, buf[237], 0x82);
+    TEST_CHECK_EQ_U(ctx, buf[238], 0x53);
+    TEST_CHECK_EQ_U(ctx, buf[239], 0x63);
+    // Options: msg-type 53=DISCOVER, param request 55, end 255.
+    TEST_CHECK_EQ_U(ctx, buf[240], DHCP_OPT_MSGTYPE);
+    TEST_CHECK_EQ_U(ctx, buf[241], 1);
+    TEST_CHECK_EQ_U(ctx, buf[242], DHCP_MSG_DISCOVER);
+    TEST_CHECK_EQ_U(ctx, buf[243], DHCP_OPT_PARAM);
+    TEST_CHECK_EQ_U(ctx, buf[244], 4);
+    TEST_CHECK_EQ_U(ctx, buf[245], DHCP_OPT_SUBNET);
+    TEST_CHECK_EQ_U(ctx, buf[246], DHCP_OPT_ROUTER);
+    TEST_CHECK_EQ_U(ctx, buf[247], DHCP_OPT_DNS);
+    TEST_CHECK_EQ_U(ctx, buf[248], DHCP_OPT_LEASE);
+    TEST_CHECK_EQ_U(ctx, buf[249], DHCP_OPT_END);
+    TEST_CHECK_EQ_U(ctx, n, 250);
+
+    uint32_t ciaddr = IPV4_ADDR(10, 0, 2, 15);
+    uint32_t req_ip = IPV4_ADDR(10, 0, 2, 15);
+    uint32_t server_id = IPV4_ADDR(10, 0, 2, 2);
+    int n2 = dhcp_build(DHCP_MSG_REQUEST, mac, xid, &ciaddr, &req_ip, &server_id,
+                        false, buf, (int)sizeof(buf));
+    TEST_CHECK(ctx, n2 > n);
+    TEST_CHECK(ctx, memcmp(buf + 12, &ciaddr, 4) == 0);
+    TEST_CHECK_EQ_U(ctx, buf[10], 0);
+    TEST_CHECK_EQ_U(ctx, buf[11], 0);
+    TEST_CHECK_EQ_U(ctx, buf[240], DHCP_OPT_MSGTYPE);
+    TEST_CHECK_EQ_U(ctx, buf[242], DHCP_MSG_REQUEST);
+    TEST_CHECK_EQ_U(ctx, buf[243], DHCP_OPT_REQ_IP);
+    TEST_CHECK_EQ_U(ctx, buf[244], 4);
+    TEST_CHECK(ctx, memcmp(buf + 245, &req_ip, 4) == 0);
+    TEST_CHECK_EQ_U(ctx, buf[249], DHCP_OPT_SERVER_ID);
+    TEST_CHECK_EQ_U(ctx, buf[250], 4);
+    TEST_CHECK(ctx, memcmp(buf + 251, &server_id, 4) == 0);
+
+    TEST_CHECK(ctx, dhcp_build(DHCP_MSG_DISCOVER, mac, xid, NULL, NULL, NULL,
+                               true, buf, 10) < 0);
+}
+
+static int make_dhcp_reply(uint8_t *b, int cap, uint8_t msg_type,
+                           const uint8_t mac[6], uint32_t xid, uint32_t yiaddr,
+                           uint32_t sid, uint32_t mask, uint32_t gw,
+                           uint32_t dns, uint32_t lease) {
+    if (cap < 280)
+        return -1;
+    memset(b, 0, (size_t)cap);
+    b[0] = DHCP_BOOTREPLY;
+    b[1] = 1;
+    b[2] = 6;
+    test_put_be32(b + 4, xid);
+    memcpy(b + 16, &yiaddr, 4);
+    memcpy(b + 28, mac, 6);
+    test_put_be32(b + 236, DHCP_MAGIC_COOKIE);
+    int o = DHCP_HDR_LEN;
+    b[o++] = DHCP_OPT_MSGTYPE;
+    b[o++] = 1;
+    b[o++] = msg_type;
+    b[o++] = DHCP_OPT_SUBNET;
+    b[o++] = 4;
+    memcpy(b + o, &mask, 4);
+    o += 4;
+    b[o++] = DHCP_OPT_ROUTER;
+    b[o++] = 4;
+    memcpy(b + o, &gw, 4);
+    o += 4;
+    b[o++] = DHCP_OPT_DNS;
+    b[o++] = 4;
+    memcpy(b + o, &dns, 4);
+    o += 4;
+    b[o++] = DHCP_OPT_LEASE;
+    b[o++] = 4;
+    test_put_be32(b + o, lease);
+    o += 4;
+    b[o++] = DHCP_OPT_SERVER_ID;
+    b[o++] = 4;
+    memcpy(b + o, &sid, 4);
+    o += 4;
+    b[o++] = DHCP_OPT_END;
+    return o;
+}
+
+static void test_dhcp_parse(test_ctx_t *ctx) {
+    const uint8_t mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+    const uint32_t xid = 0xdeadbeefu;
+    uint32_t yiaddr = IPV4_ADDR(10, 0, 2, 15);
+    uint32_t sid = IPV4_ADDR(10, 0, 2, 2);
+    uint32_t mask = IPV4_ADDR(255, 255, 255, 0);
+    uint32_t gw = IPV4_ADDR(10, 0, 2, 2);
+    uint32_t dns = IPV4_ADDR(10, 0, 2, 3);
+    uint8_t buf[320];
+
+    int n = make_dhcp_reply(buf, (int)sizeof(buf), DHCP_MSG_OFFER, mac, xid,
+                            yiaddr, sid, mask, gw, dns, 3600);
+    TEST_CHECK(ctx, n > DHCP_HDR_LEN);
+
+    dhcp_parse_result_t r;
+    memset(&r, 0, sizeof(r));
+    TEST_CHECK_EQ_U(ctx, dhcp_parse(buf, n, xid, mac, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r.msg_type, DHCP_MSG_OFFER);
+    TEST_CHECK_EQ_U(ctx, r.yiaddr, yiaddr);
+    TEST_CHECK_EQ_U(ctx, r.server_id, sid);
+    TEST_CHECK_EQ_U(ctx, r.netmask, mask);
+    TEST_CHECK_EQ_U(ctx, r.gateway, gw);
+    TEST_CHECK_EQ_U(ctx, r.dns, dns);
+    TEST_CHECK_EQ_U(ctx, r.lease, 3600);
+
+    n = make_dhcp_reply(buf, (int)sizeof(buf), DHCP_MSG_ACK, mac, xid,
+                        yiaddr, sid, mask, gw, dns, 7200);
+    memset(&r, 0, sizeof(r));
+    TEST_CHECK_EQ_U(ctx, dhcp_parse(buf, n, xid, mac, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r.msg_type, DHCP_MSG_ACK);
+    TEST_CHECK_EQ_U(ctx, r.lease, 7200);
+
+    // Wrong xid / MAC / cookie / truncated header must be rejected.
+    TEST_CHECK(ctx, dhcp_parse(buf, n, xid + 1, mac, &r) < 0);
+    uint8_t badmac[6];
+    memcpy(badmac, mac, 6);
+    badmac[0] ^= 0xff;
+    TEST_CHECK(ctx, dhcp_parse(buf, n, xid, badmac, &r) < 0);
+    TEST_CHECK(ctx, dhcp_parse(buf, DHCP_HDR_LEN - 1, xid, mac, &r) < 0);
+
+    buf[236] = 0;
+    TEST_CHECK(ctx, dhcp_parse(buf, n, xid, mac, &r) < 0);
+
+    // Reply with no message-type option -> rejected.
+    n = make_dhcp_reply(buf, (int)sizeof(buf), DHCP_MSG_ACK, mac, xid,
+                        yiaddr, sid, mask, gw, dns, 7200);
+    buf[DHCP_HDR_LEN] = DHCP_OPT_END;
+    TEST_CHECK(ctx, dhcp_parse(buf, DHCP_HDR_LEN + 1, xid, mac, &r) < 0);
+}
+
+static void test_dns_query_parse(test_ctx_t *ctx) {
+    uint8_t q[512];
+    int n = dns_build_query(0x1234, "example.com", q, (int)sizeof(q));
+    TEST_CHECK_EQ_U(ctx, n, 29);
+    TEST_CHECK_EQ_U(ctx, q[0], 0x12);
+    TEST_CHECK_EQ_U(ctx, q[1], 0x34);
+    TEST_CHECK_EQ_U(ctx, q[2], 0x01);  // RD
+    TEST_CHECK_EQ_U(ctx, q[3], 0x00);
+    TEST_CHECK_EQ_U(ctx, q[4], 0);
+    TEST_CHECK_EQ_U(ctx, q[5], 1);  // QDCOUNT
+    TEST_CHECK_EQ_U(ctx, q[12], 7);
+    TEST_CHECK(ctx, memcmp(q + 13, "example", 7) == 0);
+    TEST_CHECK_EQ_U(ctx, q[20], 3);
+    TEST_CHECK(ctx, memcmp(q + 21, "com", 3) == 0);
+    TEST_CHECK_EQ_U(ctx, q[24], 0);
+    TEST_CHECK_EQ_U(ctx, q[25], 0);
+    TEST_CHECK_EQ_U(ctx, q[26], 1);  // QTYPE A
+    TEST_CHECK_EQ_U(ctx, q[27], 0);
+    TEST_CHECK_EQ_U(ctx, q[28], 1);  // QCLASS IN
+
+    TEST_CHECK(ctx, dns_build_query(1, "", q, (int)sizeof(q)) < 0);
+    TEST_CHECK(ctx, dns_build_query(1, "a..b", q, (int)sizeof(q)) < 0);
+    TEST_CHECK(ctx, dns_build_query(1, "example.com", q, 20) < 0);
+
+    // Rebuild the valid query: the negative tests above may have partially
+    // written q[12..] before failing validation.
+    TEST_CHECK_EQ_U(ctx, dns_build_query(0x1234, "example.com", q, (int)sizeof(q)), 29);
+
+    // Build a synthetic response: question + CNAME answer + A answer.
+    uint8_t resp[128];
+    memset(resp, 0, sizeof(resp));
+    test_put_be16(resp + 0, 0x1234);
+    test_put_be16(resp + 2, 0x8180);
+    test_put_be16(resp + 4, 1);  // QDCOUNT
+    test_put_be16(resp + 6, 2);  // ANCOUNT
+    memcpy(resp + 12, q + 12, 17);  // question name + type/class
+    int o = 12 + 17;
+    // CNAME answer using compression pointer to the question name.
+    resp[o++] = 0xc0;
+    resp[o++] = 0x0c;
+    test_put_be16(resp + o, 5);
+    o += 2;
+    test_put_be16(resp + o, 1);
+    o += 2;
+    test_put_be32(resp + o, 0);
+    o += 4;
+    test_put_be16(resp + o, 2);
+    o += 2;
+    resp[o++] = 0xc0;
+    resp[o++] = 0x0c;
+    // A answer: 93.184.216.34
+    resp[o++] = 0xc0;
+    resp[o++] = 0x0c;
+    test_put_be16(resp + o, 1);
+    o += 2;
+    test_put_be16(resp + o, 1);
+    o += 2;
+    test_put_be32(resp + o, 0);
+    o += 4;
+    test_put_be16(resp + o, 4);
+    o += 2;
+    resp[o++] = 93;
+    resp[o++] = 184;
+    resp[o++] = 216;
+    resp[o++] = 34;
+    int rlen = o;
+
+    uint32_t ip = 0;
+    TEST_CHECK_EQ_U(ctx, dns_parse_answer(resp, rlen, 0x1234, &ip), 0);
+    TEST_CHECK_EQ_U(ctx, ip, IPV4_ADDR(93, 184, 216, 34));
+
+    TEST_CHECK(ctx, dns_parse_answer(resp, rlen, 0x1235, &ip) < 0);
+    TEST_CHECK(ctx, dns_parse_answer(resp, rlen - 2, 0x1234, &ip) < 0);
+    // Only the CNAME answer present -> no A record.
+    test_put_be16(resp + 6, 1);
+    TEST_CHECK(ctx, dns_parse_answer(resp, rlen, 0x1234, &ip) < 0);
+}
+
+static void test_arp_resolve(test_ctx_t *ctx) {
+    interface_def_t *iface = make_mock_interface(ctx);
+    if (iface == NULL) {
+        TEST_FAIL(ctx, "interface registration failed");
+        return;
+    }
+    iface->ip = IPV4_ADDR(10, 77, 0, 1);
+    uint32_t target = IPV4_ADDR(10, 77, 0, 99);
+    uint8_t out[6];
+
+    reset_tx_capture();
+    int rc = arp_resolve(iface, target, out);
+    TEST_CHECK_MSG(ctx, rc < 0, "arp_resolve should miss on an uncached IP");
+    TEST_CHECK_EQ_U(ctx, mock_tx_count, 1);
+    if (mock_tx_len >= (int)(sizeof(ethernet_frame_t) + sizeof(arp_t))) {
+        ethernet_frame_t *eth = (ethernet_frame_t *)mock_tx_frame;
+        TEST_CHECK_EQ_U(ctx, eth->type, ETHERNET_TYPE_ARP);
+        for (int i = 0; i < 6; i++)
+            TEST_CHECK_EQ_U(ctx, eth->dst_mac[i], 0xff);
+        TEST_CHECK(ctx, memcmp(eth->src_mac, mock_if_mac, 6) == 0);
+        arp_t *arp = (arp_t *)eth->body;
+        TEST_CHECK_EQ_U(ctx, TO_LE_FRM_BE_16(arp->opcode), ARP_REQUEST);
+        TEST_CHECK_EQ_U(ctx, arp->src_ip, iface->ip);
+        TEST_CHECK_EQ_U(ctx, arp->dst_ip, target);
+        TEST_CHECK(ctx, memcmp(arp->src_mac, mock_if_mac, 6) == 0);
+    }
+
+    const uint8_t target_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    arp_cache_update(target, target_mac);
+    reset_tx_capture();
+    memset(out, 0, sizeof(out));
+    rc = arp_resolve(iface, target, out);
+    TEST_CHECK_EQ_U(ctx, rc, 0);
+    TEST_CHECK(ctx, memcmp(out, target_mac, 6) == 0);
+    TEST_CHECK_EQ_U(ctx, mock_tx_count, 0);
+}
+
+static void test_route_next_hop(test_ctx_t *ctx) {
+    interface_def_t *iface = make_mock_interface(ctx);
+    if (iface == NULL) {
+        TEST_FAIL(ctx, "interface registration failed");
+        return;
+    }
+    iface->ip = IPV4_ADDR(10, 88, 1, 10);
+    iface->netmask = IPV4_ADDR(255, 255, 255, 0);
+    iface->gateway = IPV4_ADDR(10, 88, 1, 1);
+
+    uint32_t onlink = IPV4_ADDR(10, 88, 1, 55);
+    uint32_t remote = IPV4_ADDR(8, 8, 8, 8);
+    TEST_CHECK_EQ_U(ctx, route_next_hop(iface, onlink), onlink);
+    TEST_CHECK_EQ_U(ctx, route_next_hop(iface, remote), iface->gateway);
+
+    // ipv4_tx_arp: on-link destination uses the peer MAC directly.
+    const uint8_t onmac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
+    arp_cache_update(onlink, onmac);
+    const char *payload = "ping";
+    reset_tx_capture();
+    int rc = ipv4_tx_arp(iface, onlink, IP_PROTOCOL_ICMP, payload, 4);
+    TEST_CHECK_EQ_U(ctx, rc, 0);
+    TEST_CHECK_EQ_U(ctx, mock_tx_count, 1);
+    if (mock_tx_len >= (int)(sizeof(ethernet_frame_t) + sizeof(ipv4_t) + 4)) {
+        ethernet_frame_t *eth = (ethernet_frame_t *)mock_tx_frame;
+        TEST_CHECK(ctx, memcmp(eth->dst_mac, onmac, 6) == 0);
+        ipv4_t *ip = (ipv4_t *)eth->body;
+        TEST_CHECK_EQ_U(ctx, ip->src_ip, iface->ip);
+        TEST_CHECK_EQ_U(ctx, ip->dst_ip, onlink);
+        TEST_CHECK_MSG(ctx, net_checksum16(ip, (int)sizeof(ipv4_t)) == 0,
+                       "ipv4_tx_arp direct packet bad header checksum");
+    }
+
+    // Off-link destination goes via the gateway MAC, keeping the remote IP.
+    const uint8_t gwmac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02};
+    arp_cache_update(iface->gateway, gwmac);
+    reset_tx_capture();
+    rc = ipv4_tx_arp(iface, remote, IP_PROTOCOL_UDP, payload, 4);
+    TEST_CHECK_EQ_U(ctx, rc, 0);
+    TEST_CHECK_EQ_U(ctx, mock_tx_count, 1);
+    if (mock_tx_len >= (int)(sizeof(ethernet_frame_t) + sizeof(ipv4_t) + 4)) {
+        ethernet_frame_t *eth = (ethernet_frame_t *)mock_tx_frame;
+        TEST_CHECK(ctx, memcmp(eth->dst_mac, gwmac, 6) == 0);
+        ipv4_t *ip = (ipv4_t *)eth->body;
+        TEST_CHECK_EQ_U(ctx, ip->src_ip, iface->ip);
+        TEST_CHECK_EQ_U(ctx, ip->dst_ip, remote);
+    }
+
+    // Unresolved gateway: sends an ARP request and returns negative.
+    iface->gateway = IPV4_ADDR(10, 88, 1, 254);
+    reset_tx_capture();
+    rc = ipv4_tx_arp(iface, remote, IP_PROTOCOL_UDP, payload, 4);
+    TEST_CHECK(ctx, rc < 0);
+    TEST_CHECK_EQ_U(ctx, mock_tx_count, 1);
+    if (mock_tx_len >= (int)(sizeof(ethernet_frame_t) + sizeof(arp_t))) {
+        ethernet_frame_t *eth = (ethernet_frame_t *)mock_tx_frame;
+        TEST_CHECK_EQ_U(ctx, eth->type, ETHERNET_TYPE_ARP);
+    }
+}
+
+static void test_icmp_send_echo(test_ctx_t *ctx) {
+    interface_def_t *iface = make_mock_interface(ctx);
+    if (iface == NULL) {
+        TEST_FAIL(ctx, "interface registration failed");
+        return;
+    }
+    iface->ip = IPV4_ADDR(10, 66, 0, 10);
+    iface->netmask = IPV4_ADDR(255, 255, 255, 0);
+    iface->gateway = IPV4_ADDR(10, 66, 0, 1);
+
+    uint32_t dst = IPV4_ADDR(10, 66, 0, 20);
+    const uint8_t dmac[6] = {0x02, 0x66, 0x00, 0x00, 0x00, 0x20};
+    arp_cache_update(dst, dmac);
+    const uint8_t data[5] = {1, 2, 3, 4, 5};
+
+    reset_tx_capture();
+    int rc = icmp_send_echo(iface, dst, 0x1234, 0x0007, data, 5);
+    TEST_CHECK_EQ_U(ctx, rc, 0);
+    TEST_CHECK_EQ_U(ctx, mock_tx_count, 1);
+    int min = (int)(sizeof(ethernet_frame_t) + sizeof(ipv4_t) + 8 + 5);
+    TEST_CHECK(ctx, mock_tx_len >= min);
+    if (mock_tx_len < min)
         return;
 
+    ethernet_frame_t *eth = (ethernet_frame_t *)mock_tx_frame;
+    TEST_CHECK(ctx, memcmp(eth->dst_mac, dmac, 6) == 0);
+    TEST_CHECK_EQ_U(ctx, eth->type, ETHERNET_TYPE_IPv4);
+    ipv4_t *ip = (ipv4_t *)eth->body;
+    TEST_CHECK_EQ_U(ctx, ip->protocol, IP_PROTOCOL_ICMP);
+    TEST_CHECK_EQ_U(ctx, ip->src_ip, iface->ip);
+    TEST_CHECK_EQ_U(ctx, ip->dst_ip, dst);
+    TEST_CHECK_EQ_U(ctx, TO_LE_FRM_BE_16(ip->total_len),
+                    (uint16_t)(sizeof(ipv4_t) + 8 + 5));
+    TEST_CHECK_MSG(ctx, net_checksum16(ip, (int)sizeof(ipv4_t)) == 0,
+                   "icmp_send_echo produced a bad IPv4 header checksum");
+    icmp_t *icmp = (icmp_t *)ip->body;
+    TEST_CHECK_EQ_U(ctx, icmp->type, ICMP_TYPE_ECHO_REQUEST);
+    TEST_CHECK_EQ_U(ctx, icmp->code, 0);
+    TEST_CHECK_EQ_U(ctx, icmp->body[0], 0x12);
+    TEST_CHECK_EQ_U(ctx, icmp->body[1], 0x34);
+    TEST_CHECK_EQ_U(ctx, icmp->body[2], 0x00);
+    TEST_CHECK_EQ_U(ctx, icmp->body[3], 0x07);
+    TEST_CHECK(ctx, memcmp(icmp->body + 4, data, 5) == 0);
+    TEST_CHECK_MSG(ctx, net_checksum16(icmp, 8 + 5) == 0,
+                   "icmp_send_echo produced a bad ICMP checksum");
+
+    // Pure builder path.
+    uint8_t msg[32];
+    int n = icmp_build_echo(ICMP_TYPE_ECHO_REQUEST, 1, 2, "abc", 3,
+                            msg, (int)sizeof(msg));
+    TEST_CHECK_EQ_U(ctx, n, 11);
+    TEST_CHECK_MSG(ctx, net_checksum16(msg, 11) == 0,
+                   "icmp_build_echo produced a bad checksum");
+    TEST_CHECK(ctx, icmp_build_echo(ICMP_TYPE_ECHO_REQUEST, 1, 2, "abc", 3,
+                                    msg, 5) < 0);
+}
+
+void corenetwork_register_tests(void) {
     {
         test_def_t t = {
             .suite = "CoreNetwork",
@@ -827,6 +1221,72 @@ void corenetwork_register_tests(void) {
             .suite = "CoreNetwork",
             .name = "rdt_reject",
             .fn = test_rdt_reject,
+            .run = TEST_RUN_INLINE,
+            .flags = TEST_FLAG_NONE,
+        };
+        test_register(&t);
+    }
+
+    {
+        test_def_t t = {
+            .suite = "CoreNetwork",
+            .name = "dhcp_build",
+            .fn = test_dhcp_build,
+            .run = TEST_RUN_INLINE,
+            .flags = TEST_FLAG_NONE,
+        };
+        test_register(&t);
+    }
+
+    {
+        test_def_t t = {
+            .suite = "CoreNetwork",
+            .name = "dhcp_parse",
+            .fn = test_dhcp_parse,
+            .run = TEST_RUN_INLINE,
+            .flags = TEST_FLAG_NONE,
+        };
+        test_register(&t);
+    }
+
+    {
+        test_def_t t = {
+            .suite = "CoreNetwork",
+            .name = "dns_query_parse",
+            .fn = test_dns_query_parse,
+            .run = TEST_RUN_INLINE,
+            .flags = TEST_FLAG_NONE,
+        };
+        test_register(&t);
+    }
+
+    {
+        test_def_t t = {
+            .suite = "CoreNetwork",
+            .name = "arp_resolve",
+            .fn = test_arp_resolve,
+            .run = TEST_RUN_INLINE,
+            .flags = TEST_FLAG_NONE,
+        };
+        test_register(&t);
+    }
+
+    {
+        test_def_t t = {
+            .suite = "CoreNetwork",
+            .name = "route_next_hop",
+            .fn = test_route_next_hop,
+            .run = TEST_RUN_INLINE,
+            .flags = TEST_FLAG_NONE,
+        };
+        test_register(&t);
+    }
+
+    {
+        test_def_t t = {
+            .suite = "CoreNetwork",
+            .name = "icmp_send_echo",
+            .fn = test_icmp_send_echo,
             .run = TEST_RUN_INLINE,
             .flags = TEST_FLAG_NONE,
         };

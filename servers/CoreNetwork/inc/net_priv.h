@@ -7,6 +7,7 @@
 #define CARDINALSEMI_NET_PRIV_DRIV_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "CoreNetwork/driver.h"
 
 // Build an IPv4 address constant in on-wire (network) byte order, suitable for
@@ -29,7 +30,12 @@ typedef struct {
     network_device_type_t type;
     network_device_desc_t device;
     uint8_t mac[6];
-    uint32_t ip;  // IPv4 address, network byte order (see IPV4_ADDR)
+    uint32_t ip;       // IPv4 address, network byte order (see IPV4_ADDR)
+    uint32_t netmask;  // subnet mask, network byte order
+    uint32_t gateway;  // default gateway, network byte order (0 = none)
+    uint32_t dns[2];   // DNS servers, network byte order (0 = unset)
+    bool dhcp_bound;   // true once a DHCP lease has been applied
+    bool configured;   // true once ip/netmask have been configured
     int idx;
 } interface_def_t;
 

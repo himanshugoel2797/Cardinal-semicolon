@@ -12,6 +12,54 @@
 #include "ip.h"
 #include "checksum.h"
 
+int icmp_build_echo(uint8_t type, uint16_t id, uint16_t seq,
+                    const void *data, int len, void *out, int out_cap) {
+    if (out == NULL || len < 0 || out_cap < 8 + len)
+        return -1;
+    if (len > 0 && data == NULL)
+        return -1;
+
+    uint8_t *msg = (uint8_t *)out;
+    memset(msg, 0, 8);
+    msg[0] = type;
+    msg[1] = 0;  // code
+    msg[4] = (uint8_t)(id >> 8);
+    msg[5] = (uint8_t)id;
+    msg[6] = (uint8_t)(seq >> 8);
+    msg[7] = (uint8_t)seq;
+    if (len > 0)
+        memcpy(msg + 8, data, (size_t)len);
+
+    uint16_t csum = net_checksum16(msg, 8 + len);
+    memcpy(msg + 2, &csum, sizeof(csum));
+    return 8 + len;
+}
+
+int icmp_send_echo(interface_def_t *interface, uint32_t dst_ip_be,
+                   uint16_t id, uint16_t seq, const void *data, int len) {
+    if (interface == NULL || len < 0)
+        return -1;
+    if (len > 0 && data == NULL)
+        return -1;
+    if (8 + len > 65535 - (int)sizeof(ipv4_t))
+        return -1;
+
+    int total = 8 + len;
+    uint8_t *msg = (uint8_t *)malloc((size_t)total);
+    if (msg == NULL)
+        return -1;
+
+    int built = icmp_build_echo(ICMP_TYPE_ECHO_REQUEST, id, seq, data, len, msg, total);
+    if (built < 0) {
+        free(msg);
+        return -1;
+    }
+
+    int ret = ipv4_tx_arp(interface, dst_ip_be, IP_PROTOCOL_ICMP, msg, built);
+    free(msg);
+    return ret;
+}
+
 int icmp_ipv4_rx(interface_def_t *interface, const uint8_t *src_mac, ipv4_t *packet,
                  int hdr_len, int icmp_len) {
     // Only handle datagrams addressed to this interface.

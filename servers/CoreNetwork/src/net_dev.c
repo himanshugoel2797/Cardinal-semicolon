@@ -14,6 +14,7 @@
 #include "boot_information.h"
 #include "net_priv.h"
 #include "CoreNetwork/driver.h"
+#include "dhcp.h"
 
 // Pick the IPv4 address to assign a freshly-registered interface. If the kernel
 // command line carries "cardinal.ip=A.B.C.D", parse and use that; otherwise fall
@@ -86,9 +87,12 @@ int network_register(network_device_desc_t *desc, void **network_handle)
     local_spinlock_unlock(&desc->lock);
     local_spinlock_unlock(&dev_list_lock);
 
+    bool use_dhcp = dhcp_enabled();
+    interface_def_t *def = NULL;
+
     local_spinlock_lock(&interface_list_lock);
     {
-        interface_def_t *def = (interface_def_t *)malloc(sizeof(interface_def_t));
+        def = (interface_def_t *)malloc(sizeof(interface_def_t));
         if (def == NULL) {
             local_spinlock_unlock(&interface_list_lock);
             return -1;
@@ -96,7 +100,18 @@ int network_register(network_device_desc_t *desc, void **network_handle)
         def->type = devType;
         def->device = *desc;
         def->idx = devIDs[def->type]++;
-        def->ip = resolve_interface_ip();
+        def->netmask = IPV4_ADDR(255, 255, 255, 0);
+        def->gateway = 0;
+        def->dns[0] = 0;
+        def->dns[1] = 0;
+        def->dhcp_bound = false;
+        if (use_dhcp) {
+            def->ip = 0;  // DHCP client will configure the address
+            def->configured = false;
+        } else {
+            def->ip = resolve_interface_ip();
+            def->configured = true;
+        }
         for (int i = 0; i < 6; i++)
             def->mac[i] = mac[i];
 
@@ -105,6 +120,11 @@ int network_register(network_device_desc_t *desc, void **network_handle)
         list_append(&interface_list, def);
     }
     local_spinlock_unlock(&interface_list_lock);
+
+    if (use_dhcp && def != NULL) {
+        if (dhcp_start(def) != 0)
+            DEBUG_PRINT("[CoreNetwork] DHCP client start failed\r\n");
+    }
 
     return 0;
 }
