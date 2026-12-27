@@ -31,6 +31,7 @@
 #define TCP_RTO_MAX_NS (8000000000ull)   // 8 s
 #define TCP_MSL_NS (2000000000ull)       // 2 s; TIME-WAIT = 2*MSL
 #define TCP_FALLBACK_TICK_NS (100000000ull)
+#define TCP_MAX_RETRIES 8                // bounded retransmission attempts
 
 enum {
     TCP_STATE_CLOSED = 0,
@@ -92,6 +93,7 @@ struct tcp_conn {
     uint64_t rto;
     uint64_t rtx_deadline;
     uint64_t tw_deadline;
+    int rtx_attempts;
 
     bool closed_notified;
     bool error_notified;
@@ -135,6 +137,37 @@ static inline bool seq_lt(uint32_t a, uint32_t b) {
 
 static inline bool seq_le(uint32_t a, uint32_t b) {
     return a == b || seq_lt(a, b);
+}
+
+// Public handles are opaque tokens encoding (generation, listener flag, slot)
+// rather than raw pointers into the static tables. This prevents a stale
+// tcp_conn_t* retained after close/reclaim from aliasing a new connection that
+// reused the same slot. Tokens are never dereferenced; internal code resolves
+// them under tcp_lock and checks the slot generation.
+static tcp_conn_t *tcp_make_handle(int slot, bool is_listener, uint32_t gen) {
+    uintptr_t v = ((uintptr_t)gen << 16) |
+                  ((uintptr_t)(is_listener ? 1u : 0u) << 15) |
+                  (uintptr_t)(slot & 0xFF);
+    return (tcp_conn_t *)v;
+}
+
+static bool tcp_decode_handle(tcp_conn_t *handle, int *slot_out,
+                              bool *is_listener_out, uint32_t *gen_out) {
+    uintptr_t v = (uintptr_t)handle;
+    if (v == 0)
+        return false;
+    int slot = (int)(v & 0xFFu);
+    bool is_listener = ((v >> 15) & 1u) != 0;
+    uint32_t gen = (uint32_t)(v >> 16);
+    if (slot >= (is_listener ? TCP_MAX_LISTENERS : TCP_MAX_CONNS))
+        return false;
+    if (slot_out != NULL)
+        *slot_out = slot;
+    if (is_listener_out != NULL)
+        *is_listener_out = is_listener;
+    if (gen_out != NULL)
+        *gen_out = gen;
+    return true;
 }
 
 // --- clock -------------------------------------------------------------------
@@ -274,6 +307,30 @@ static tcp_conn_t *tcp_alloc_conn_locked(void) {
     return NULL;
 }
 
+static tcp_conn_t *tcp_conn_from_handle_locked(tcp_conn_t *handle) {
+    int slot = 0;
+    bool is_listener = false;
+    uint32_t gen = 0;
+    if (!tcp_decode_handle(handle, &slot, &is_listener, &gen) || is_listener)
+        return NULL;
+    tcp_conn_t *c = &tcp_conns[slot];
+    if (!c->used || c->is_listener || c->gen != gen)
+        return NULL;
+    return c;
+}
+
+static tcp_conn_t *tcp_listener_from_handle_locked(tcp_conn_t *handle) {
+    int slot = 0;
+    bool is_listener = false;
+    uint32_t gen = 0;
+    if (!tcp_decode_handle(handle, &slot, &is_listener, &gen) || !is_listener)
+        return NULL;
+    tcp_conn_t *l = &tcp_listeners[slot];
+    if (!l->used || !l->is_listener || l->gen != gen)
+        return NULL;
+    return l;
+}
+
 static void tcp_ooo_clear(tcp_conn_t *c) {
     for (int i = 0; i < c->ooo_count; i++) {
         if (c->ooo[i].data != NULL)
@@ -360,8 +417,11 @@ static void tcp_dispatch_events(tcp_evlist_t *evs) {
         }
         local_spinlock_unlock(&tcp_lock);
 
-        if (valid && cb != NULL)
-            cb(ctx, c, evs->items[i].event);
+        if (valid && cb != NULL) {
+            int slot = (int)(c - tcp_conns);
+            cb(ctx, tcp_make_handle(slot, false, evs->items[i].gen),
+               evs->items[i].event);
+        }
     }
     tcp_dispatch_depth--;
 }
@@ -518,11 +578,13 @@ static void tcp_output(tcp_conn_t *c, uint64_t now) {
 // --- ACK processing ----------------------------------------------------------
 
 static bool tcp_process_ack(tcp_conn_t *c, uint32_t ack, uint16_t window,
-                            uint64_t now) {
-    c->snd_wnd = window;
+                            uint64_t now, bool seq_ok) {
     if (seq_lt(c->snd_una, ack) && seq_le(ack, c->snd_nxt)) {
+        if (seq_ok)
+            c->snd_wnd = window;
         bool fin_acked = c->has_fin_seq && seq_lt(c->fin_seq, ack);
         c->snd_una = ack;
+        c->rtx_attempts = 0;
         uint32_t trim = seq_sub(ack, c->dbase);
         if (trim > 0 && trim <= (uint32_t)c->sndq_len) {
             buf_consume(c->sndq, &c->sndq_len, (int)trim);
@@ -531,6 +593,10 @@ static bool tcp_process_ack(tcp_conn_t *c, uint32_t ack, uint16_t window,
         tcp_rearm(c, now);
         return fin_acked;
     }
+    // A pure window update is only trusted from an acceptable segment with an
+    // ACK equal to snd_una.
+    if (ack == c->snd_una && seq_ok)
+        c->snd_wnd = window;
     return false;
 }
 
@@ -613,15 +679,29 @@ static bool tcp_ooo_deliver(tcp_conn_t *c, bool *got_data) {
     return false;
 }
 
+static bool tcp_seq_in_rcv_window(tcp_conn_t *c, uint32_t seq) {
+    uint16_t win = tcp_rcv_wnd(c);
+    if (win == 0)
+        return seq == c->rcv_nxt;
+    uint32_t win_end = seq_add(c->rcv_nxt, (uint32_t)win);
+    return seq_le(c->rcv_nxt, seq) && seq_lt(seq, win_end);
+}
+
+static bool tcp_seq_acceptable(tcp_conn_t *c, uint32_t seq, int paylen,
+                               bool fin) {
+    uint16_t win = tcp_rcv_wnd(c);
+    uint32_t win_end = seq_add(c->rcv_nxt, (uint32_t)win);
+    return seq_lt(seq, win_end) || (paylen == 0 && fin && seq == c->rcv_nxt);
+}
+
 static bool tcp_accept_segment(tcp_conn_t *c, uint32_t seq, bool fin,
                                const uint8_t *payload, int paylen,
                                tcp_evlist_t *evs) {
     if (paylen > 0 || fin) {
-        uint16_t win = tcp_rcv_wnd(c);
-        uint32_t win_end = seq_add(c->rcv_nxt, (uint32_t)win);
-        bool acceptable = seq_lt(seq, win_end) ||
-                          (paylen == 0 && fin && seq == c->rcv_nxt);
+        bool acceptable = tcp_seq_acceptable(c, seq, paylen, fin);
         if (acceptable && c->ooo_count < TCP_MAX_OOO) {
+            uint16_t win = tcp_rcv_wnd(c);
+            uint32_t win_end = seq_add(c->rcv_nxt, (uint32_t)win);
             uint32_t max_span = seq_sub(win_end, seq);
             int keep = paylen;
             if (keep < 0)
@@ -782,7 +862,16 @@ static void tcp_handle_conn_locked(tcp_conn_t *c, bool synf, bool ackf,
                                    uint64_t now, tcp_evlist_t *evs) {
     (void)synf;
     if (rstf) {
-        tcp_abort_locked(c, evs);
+        // Only accept a RST whose sequence is inside the receive window (or,
+        // during active open, whose ACK matches our SYN); otherwise a stale or
+        // spoofed RST could tear down a live connection.
+        bool acceptable = false;
+        if (c->state == TCP_STATE_SYN_SENT)
+            acceptable = ackf && ack == c->snd_nxt;
+        else
+            acceptable = tcp_seq_in_rcv_window(c, seq);
+        if (acceptable)
+            tcp_abort_locked(c, evs);
         return;
     }
 
@@ -792,6 +881,7 @@ static void tcp_handle_conn_locked(tcp_conn_t *c, bool synf, bool ackf,
             c->rcv_nxt = seq_add(seq, 1);
             c->snd_una = ack;
             c->snd_wnd = window;
+            c->rtx_attempts = 0;
             c->state = TCP_STATE_ESTABLISHED;
             tcp_rearm(c, now);
             tcp_xmit(c, c->snd_nxt, c->rcv_nxt, TCP_FLAG_ACK, NULL, 0, false);
@@ -809,8 +899,10 @@ static void tcp_handle_conn_locked(tcp_conn_t *c, bool synf, bool ackf,
     }
 
     if (c->state == TCP_STATE_SYN_RCVD) {
-        if (ackf && seq_lt(c->snd_una, ack) && seq_le(ack, c->snd_nxt)) {
-            tcp_process_ack(c, ack, window, now);
+        if (ackf && seq == c->rcv_nxt && seq_lt(c->snd_una, ack) &&
+            seq_le(ack, c->snd_nxt)) {
+            tcp_process_ack(c, ack, window, now, true);
+            c->rtx_attempts = 0;
             c->state = TCP_STATE_ESTABLISHED;
             tcp_ev_push(evs, c, TCP_EVENT_ACCEPTED);
             if (paylen > 0 || finf) {
@@ -826,8 +918,9 @@ static void tcp_handle_conn_locked(tcp_conn_t *c, bool synf, bool ackf,
     }
 
     // ESTABLISHED and all closing states.
+    bool seg_ok = tcp_seq_acceptable(c, seq, paylen, finf);
     if (ackf) {
-        bool fin_acked = tcp_process_ack(c, ack, window, now);
+        bool fin_acked = tcp_process_ack(c, ack, window, now, seg_ok);
         tcp_advance_after_ack(c, fin_acked, now);
     }
     if (paylen > 0 || finf) {
@@ -891,8 +984,10 @@ tcp_conn_t *tcp_listen(interface_def_t *iface, uint16_t port,
     l->lport = port;
     l->cb = cb;
     l->ctx = ctx;
+    int slot = (int)(l - tcp_listeners);
+    tcp_conn_t *handle = tcp_make_handle(slot, true, l->gen);
     local_spinlock_unlock(&tcp_lock);
-    return l;
+    return handle;
 }
 
 tcp_conn_t *tcp_connect(interface_def_t *iface, uint32_t dst_ip_be,
@@ -931,34 +1026,39 @@ tcp_conn_t *tcp_connect(interface_def_t *iface, uint32_t dst_ip_be,
     uint64_t now = tcp_now_ns();
     tcp_xmit(c, iss, 0, TCP_FLAG_SYN, NULL, 0, true);
     tcp_arm(c, now);
+    int slot = (int)(c - tcp_conns);
+    tcp_conn_t *handle = tcp_make_handle(slot, false, c->gen);
     local_spinlock_unlock(&tcp_lock);
-    return c;
+    return handle;
 }
 
 int tcp_send(tcp_conn_t *conn, const void *data, int len) {
     if (conn == NULL || len < 0 || (data == NULL && len > 0))
         return -1;
-    if (len == 0)
-        return 0;
 
     tcp_evlist_t evs;
     evs.count = 0;
     local_spinlock_lock(&tcp_lock);
-    if (!conn->used || conn->is_listener || conn->reap_pending) {
+    tcp_conn_t *c = tcp_conn_from_handle_locked(conn);
+    if (c == NULL || c->reap_pending) {
         local_spinlock_unlock(&tcp_lock);
         return -1;
     }
-    if (conn->state != TCP_STATE_ESTABLISHED &&
-        conn->state != TCP_STATE_CLOSE_WAIT) {
+    if (len == 0) {
+        local_spinlock_unlock(&tcp_lock);
+        return 0;
+    }
+    if (c->state != TCP_STATE_ESTABLISHED &&
+        c->state != TCP_STATE_CLOSE_WAIT) {
         local_spinlock_unlock(&tcp_lock);
         return -1;
     }
-    if (!buf_append(&conn->sndq, &conn->sndq_len, &conn->sndq_cap,
+    if (!buf_append(&c->sndq, &c->sndq_len, &c->sndq_cap,
                     (const uint8_t *)data, len, TCP_SND_BUF_MAX)) {
         local_spinlock_unlock(&tcp_lock);
         return -1;
     }
-    tcp_output(conn, tcp_now_ns());
+    tcp_output(c, tcp_now_ns());
     local_spinlock_unlock(&tcp_lock);
     tcp_post_process(&evs);
     return 0;
@@ -967,26 +1067,29 @@ int tcp_send(tcp_conn_t *conn, const void *data, int len) {
 int tcp_recv(tcp_conn_t *conn, void *buf, int len) {
     if (conn == NULL || len < 0 || (buf == NULL && len > 0))
         return -1;
-    if (len == 0)
-        return 0;
 
     int copied = 0;
     local_spinlock_lock(&tcp_lock);
-    if (!conn->used || conn->is_listener) {
+    tcp_conn_t *c = tcp_conn_from_handle_locked(conn);
+    if (c == NULL) {
         local_spinlock_unlock(&tcp_lock);
         return -1;
     }
-    int n = (conn->rxbuf_len < len) ? conn->rxbuf_len : len;
+    if (len == 0) {
+        local_spinlock_unlock(&tcp_lock);
+        return 0;
+    }
+    int n = (c->rxbuf_len < len) ? c->rxbuf_len : len;
     if (n > 0) {
-        memcpy(buf, conn->rxbuf, (size_t)n);
-        buf_consume(conn->rxbuf, &conn->rxbuf_len, n);
+        memcpy(buf, c->rxbuf, (size_t)n);
+        buf_consume(c->rxbuf, &c->rxbuf_len, n);
         copied = n;
         // Advertise the newly opened window to the peer.
-        if (conn->state == TCP_STATE_ESTABLISHED ||
-            conn->state == TCP_STATE_CLOSE_WAIT ||
-            conn->state == TCP_STATE_FIN_WAIT_1 ||
-            conn->state == TCP_STATE_FIN_WAIT_2) {
-            tcp_xmit(conn, conn->snd_nxt, conn->rcv_nxt, TCP_FLAG_ACK, NULL, 0,
+        if (c->state == TCP_STATE_ESTABLISHED ||
+            c->state == TCP_STATE_CLOSE_WAIT ||
+            c->state == TCP_STATE_FIN_WAIT_1 ||
+            c->state == TCP_STATE_FIN_WAIT_2) {
+            tcp_xmit(c, c->snd_nxt, c->rcv_nxt, TCP_FLAG_ACK, NULL, 0,
                      false);
         }
     }
@@ -1002,38 +1105,43 @@ int tcp_close(tcp_conn_t *conn) {
     tcp_evlist_t evs;
     evs.count = 0;
     local_spinlock_lock(&tcp_lock);
-    if (!conn->used) {
-        local_spinlock_unlock(&tcp_lock);
-        return -1;
-    }
-    if (conn->is_listener) {
-        conn->used = false;
-        conn->is_listener = false;
+
+    // Listener handle?
+    tcp_conn_t *l = tcp_listener_from_handle_locked(conn);
+    if (l != NULL) {
+        l->used = false;
+        l->is_listener = false;
         local_spinlock_unlock(&tcp_lock);
         return 0;
     }
-    if (conn->reap_pending) {
+
+    tcp_conn_t *c = tcp_conn_from_handle_locked(conn);
+    if (c == NULL) {
+        local_spinlock_unlock(&tcp_lock);
+        return -1;
+    }
+    if (c->reap_pending) {
         local_spinlock_unlock(&tcp_lock);
         return 0;
     }
 
     uint64_t now = tcp_now_ns();
-    switch (conn->state) {
+    switch (c->state) {
         case TCP_STATE_ESTABLISHED:
-            conn->fin_queued = true;
-            conn->state = TCP_STATE_FIN_WAIT_1;
-            tcp_output(conn, now);
+            c->fin_queued = true;
+            c->state = TCP_STATE_FIN_WAIT_1;
+            tcp_output(c, now);
             break;
         case TCP_STATE_CLOSE_WAIT:
-            conn->fin_queued = true;
-            conn->state = TCP_STATE_LAST_ACK;
-            tcp_output(conn, now);
+            c->fin_queued = true;
+            c->state = TCP_STATE_LAST_ACK;
+            tcp_output(c, now);
             break;
         case TCP_STATE_SYN_SENT:
         case TCP_STATE_SYN_RCVD:
-            conn->state = TCP_STATE_CLOSED;
-            conn->rtx_deadline = 0;
-            conn->reap_pending = true;
+            c->state = TCP_STATE_CLOSED;
+            c->rtx_deadline = 0;
+            c->reap_pending = true;
             break;
         default:
             break;
@@ -1070,6 +1178,10 @@ void tcp_tick(void) {
         if (c->state == TCP_STATE_TIME_WAIT)
             continue;
         if (c->rtx_deadline != 0 && now >= c->rtx_deadline) {
+            if (++c->rtx_attempts > TCP_MAX_RETRIES) {
+                tcp_abort_locked(c, &evs);
+                continue;
+            }
             uint64_t next_rto = c->rto * 2;
             if (next_rto > TCP_RTO_MAX_NS)
                 next_rto = TCP_RTO_MAX_NS;

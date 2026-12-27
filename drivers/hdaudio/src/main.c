@@ -150,6 +150,11 @@ static void *hda_dma_alloc(size_t size, uintptr_t *phys_out)
     }
     intptr_t virt = vmem_phystovirt((intptr_t)phys, size,
         vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    if (virt == 0)
+    {
+        physmem_free(phys, size);
+        return NULL;
+    }
     memset((void *)virt, 0, size);
     *phys_out = phys;
     return (void *)virt;
@@ -1089,8 +1094,8 @@ uint16_t hdaudio_poll_state_change(hdaudio_instance_t *instance)
     if (sts != 0)
     {
         hda_w16(instance, HDA_REG_STATESTS, sts);
-        instance->codec_changed = false;
-        instance->codecs = sts;
+        instance->codec_changed = true;
+        instance->codecs |= sts;
         hda_log_hex("[HDAudio] codec state change: ", sts);
         DEBUG_PRINT("\r\n");
     }
@@ -1383,6 +1388,12 @@ int module_init(void *ecam_addr)
     instance->mmio = (volatile uint8_t *)vmem_phystovirt(
         (intptr_t)bar, KiB(4),
         vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    if (instance->mmio == NULL)
+    {
+        DEBUG_PRINT("[HDAudio] BAR0 map failed\r\n");
+        free(instance);
+        return 0;
+    }
     instance->cfg_regs = (hdaudio_regs_t *)instance->mmio;
 
     instance->nodes =

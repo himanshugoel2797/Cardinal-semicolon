@@ -16,19 +16,22 @@
 #include "CoreNetwork/driver.h"
 #include "dhcp.h"
 
-// Pick the IPv4 address to assign a freshly-registered interface. If the kernel
-// command line carries "cardinal.ip=A.B.C.D", parse and use that; otherwise fall
-// back to NET_DEFAULT_IPV4. This is a small stepping stone toward DHCP/per-
-// interface configuration -- and it lets a QEMU run override the build-time
-// default (e.g. cardinal.ip=10.0.2.15 for slirp) without a rebuild.
-static uint32_t resolve_interface_ip(void) {
+// Parse an explicit IPv4 address from the kernel command line
+// ("cardinal.ip=A.B.C.D"). Returns true and writes the address (network byte
+// order) only for a complete, valid dotted quad; returns false if the option is
+// absent or malformed. Interfaces with no explicit address and no DHCP request
+// are left unconfigured (ip = 0) rather than falling back to a hardcoded LAN
+// address.
+static bool resolve_interface_ip(uint32_t *ip_out) {
+    if (ip_out == NULL)
+        return false;
     CardinalBootInfo *bi = GetBootInfo();
     if (bi == NULL)
-        return NET_DEFAULT_IPV4;
+        return false;
 
     const char *s = strstr(bi->Cmdline, "cardinal.ip=");
     if (s == NULL)
-        return NET_DEFAULT_IPV4;
+        return false;
     s += sizeof("cardinal.ip=") - 1;
 
     uint32_t oct[4] = {0, 0, 0, 0};
@@ -44,7 +47,7 @@ static uint32_t resolve_interface_ip(void) {
             digits++;
         }
         if (v > 255)
-            return NET_DEFAULT_IPV4;  // not a valid octet -> reject the whole quad
+            return false;  // not a valid octet -> reject the whole quad
         oct[n++] = v;
         if (n < 4) {
             if (*s != '.')
@@ -53,8 +56,9 @@ static uint32_t resolve_interface_ip(void) {
         }
     }
     if (n != 4)
-        return NET_DEFAULT_IPV4;  // not a complete dotted quad
-    return IPV4_ADDR(oct[0], oct[1], oct[2], oct[3]);
+        return false;  // not a complete dotted quad
+    *ip_out = IPV4_ADDR(oct[0], oct[1], oct[2], oct[3]);
+    return true;
 }
 
 list_t dev_list;
@@ -105,12 +109,16 @@ int network_register(network_device_desc_t *desc, void **network_handle)
         def->dns[0] = 0;
         def->dns[1] = 0;
         def->dhcp_bound = false;
+        uint32_t explicit_ip = 0;
         if (use_dhcp) {
             def->ip = 0;  // DHCP client will configure the address
             def->configured = false;
-        } else {
-            def->ip = resolve_interface_ip();
+        } else if (resolve_interface_ip(&explicit_ip)) {
+            def->ip = explicit_ip;
             def->configured = true;
+        } else {
+            def->ip = 0;  // no cardinal.ip= and no DHCP -> stay unconfigured
+            def->configured = false;
         }
         for (int i = 0; i < 6; i++)
             def->mac[i] = mac[i];
@@ -127,6 +135,22 @@ int network_register(network_device_desc_t *desc, void **network_handle)
     }
 
     return 0;
+}
+
+bool network_interface_is_valid(void *handle) {
+    if (handle == NULL)
+        return false;
+    bool found = false;
+    local_spinlock_lock(&interface_list_lock);
+    uint64_t n = list_len(&interface_list);
+    for (uint64_t i = 0; i < n; i++) {
+        if (list_at(&interface_list, i) == handle) {
+            found = true;
+            break;
+        }
+    }
+    local_spinlock_unlock(&interface_list_lock);
+    return found;
 }
 
 //Can be called from any thread, make sure it's thread safe

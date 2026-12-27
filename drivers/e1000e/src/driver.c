@@ -55,6 +55,11 @@ static int e1000e_alloc_dma(uintptr_t *phys_out, void **virt_out, size_t size)
 
     void *virt = (void *)vmem_phystovirt((intptr_t)phys, size,
         vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    if (virt == NULL)
+    {
+        physmem_free(phys, size);
+        return -1;
+    }
     memset(virt, 0, size);
 
     *phys_out = phys;

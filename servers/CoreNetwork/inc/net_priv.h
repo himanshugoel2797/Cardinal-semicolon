@@ -16,15 +16,10 @@
 #define IPV4_ADDR(a, b, c, d) \
     ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
 
-// Default static IPv4 address for an ethernet interface.
-//
-// FIXME(DHCP): hardcoded to 10.43.0.116, a free address on the real test LAN, so
-// the RTL8111G on the AtomicPi answers ARP / replies to ping end-to-end until a
-// DHCP client lands. (Was 10.0.2.15, QEMU slirp's guest address -- restore that,
-// or better, make this per-interface configurable, when wiring DHCP.) Per-
-// interface addressing / DHCP / a config surface remain future work -- see
-// notes/servers/CoreNetwork.md.
-#define NET_DEFAULT_IPV4 IPV4_ADDR(10, 43, 0, 116)
+// Interfaces start unconfigured (ip = 0, configured = false) until the kernel
+// command line explicitly requests an address with "cardinal.ip=A.B.C.D" or a
+// DHCP lease with "cardinal.dhcp". There is deliberately no built-in fallback
+// address: claiming a hardcoded LAN address risks colliding with a real host.
 
 typedef struct {
     network_device_type_t type;
@@ -54,5 +49,9 @@ PRIVATE int ethernet_tx(interface_def_t *interface, const uint8_t *dst_mac,
 // Used for broadcast protocols (e.g. ARP requests). Unicast L3 transmission
 // goes through the per-protocol helpers (e.g. ipv4_tx).
 int network_tx_packet(interface_def_t *interface, void *packet, int len, uint16_t protocol_type);
+
+// Return true if `handle` is a live interface handle returned by
+// network_register(). Used to validate opaque handles crossing IPC.
+bool network_interface_is_valid(void *handle);
 
 #endif

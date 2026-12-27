@@ -153,6 +153,20 @@ static dns_rx_ctx_t g_dns_rx;
 static uint32_t g_dns_seq;
 static int g_dns_seq_lock = 0;
 
+// The resolver uses one shared receive context/port binding, so serialize
+// dns_resolve() calls. Wait with task_sleep rather than spinning on a lock:
+// resolution blocks for up to several seconds while awaiting a reply.
+static int g_dns_busy = 0;
+
+static void dns_resolve_lock(void) {
+    while (__sync_lock_test_and_set(&g_dns_busy, 1))
+        task_sleep(task_current(), MS(5));
+}
+
+static void dns_resolve_unlock(void) {
+    __sync_lock_release(&g_dns_busy);
+}
+
 static void dns_rx_handler(void *ctx_v, void *iface, uint32_t src_ip,
                            const uint8_t *src_mac, uint16_t src_port,
                            uint16_t dst_port, const void *payload, int len) {
@@ -192,10 +206,14 @@ int dns_resolve(interface_def_t *iface, const char *name, uint32_t *ip_out_be) {
     if (iface == NULL || name == NULL || ip_out_be == NULL)
         return -1;
 
+    dns_resolve_lock();
+
     uint32_t dns_ip = iface->dns[0] != 0 ? iface->dns[0] : IPV4_ADDR(10, 0, 2, 3);
     uint32_t next_hop = route_next_hop(iface, dns_ip);
-    if (next_hop == 0)
+    if (next_hop == 0) {
+        dns_resolve_unlock();
         return -1;
+    }
 
     uint8_t dst_mac[6];
     bool have_mac = false;
@@ -206,16 +224,20 @@ int dns_resolve(interface_def_t *iface, const char *name, uint32_t *ip_out_be) {
         }
         dns_sleep_ms(250);
     }
-    if (!have_mac)
+    if (!have_mac) {
+        dns_resolve_unlock();
         return -1;
+    }
 
     uint8_t qbuf[512];
     uint32_t seq = dns_next_seq();
     uint64_t now = dns_now_ns();
     uint16_t qid = (uint16_t)((seq * 2654435761u) ^ (uint32_t)(now >> 16));
     int qlen = dns_build_query(qid, name, qbuf, (int)sizeof(qbuf));
-    if (qlen < 0)
+    if (qlen < 0) {
+        dns_resolve_unlock();
         return -1;
+    }
 
     int span = 20000;
     uint16_t sport = 0;
@@ -227,8 +249,10 @@ int dns_resolve(interface_def_t *iface, const char *name, uint32_t *ip_out_be) {
             break;
         }
     }
-    if (sport == 0)
+    if (sport == 0) {
+        dns_resolve_unlock();
         return -1;
+    }
 
     int ret = -1;
     for (int t = 0; t < 3 && ret < 0; t++) {
@@ -271,5 +295,6 @@ int dns_resolve(interface_def_t *iface, const char *name, uint32_t *ip_out_be) {
     }
 
     udp_unbind(sport);
+    dns_resolve_unlock();
     return ret;
 }

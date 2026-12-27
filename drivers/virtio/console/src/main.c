@@ -282,6 +282,7 @@ int module_init(void *ecam_addr)
     console_used_idx[1] = 0;
     console_poll_state.signalled = false;
     console_poll_state.inited = false;
+    console_poll_state.poll_always = true;
     console_poll_state.queue_avl = 0;
 
     if (ecam_addr == NULL)
@@ -361,6 +362,13 @@ int module_init(void *ecam_addr)
     console_dev.rx_buf_virt = (uint8_t *)vmem_phystovirt(
         (intptr_t)console_dev.rx_buf_phys, rx_bytes,
         vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    if (console_dev.rx_buf_virt == NULL)
+    {
+        DEBUG_PRINT("[VirtioConsole] RX buffer map failed\r\n");
+        physmem_free(console_dev.rx_buf_phys, rx_bytes);
+        console_dev.rx_buf_phys = 0;
+        return 0;
+    }
 
     console_dev.tx_buf_phys = physmem_alloc(
         0, 0, physmem_alloc_flags_data | physmem_alloc_flags_zero,
@@ -368,11 +376,22 @@ int module_init(void *ecam_addr)
     if (console_dev.tx_buf_phys == PHYSMEM_NO_ALLOC)
     {
         DEBUG_PRINT("[VirtioConsole] out of memory allocating TX buffer\r\n");
+        physmem_free(console_dev.rx_buf_phys, rx_bytes);
+        console_dev.rx_buf_phys = 0;
         return 0;
     }
     console_dev.tx_buf_virt = (uint8_t *)vmem_phystovirt(
         (intptr_t)console_dev.tx_buf_phys, VIRTIO_CONSOLE_TX_BUF_SIZE,
         vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    if (console_dev.tx_buf_virt == NULL)
+    {
+        DEBUG_PRINT("[VirtioConsole] TX buffer map failed\r\n");
+        physmem_free(console_dev.rx_buf_phys, rx_bytes);
+        physmem_free(console_dev.tx_buf_phys, VIRTIO_CONSOLE_TX_BUF_SIZE);
+        console_dev.rx_buf_phys = 0;
+        console_dev.tx_buf_phys = 0;
+        return 0;
+    }
 
     console_dev.ready = true;
     console_populate_rx();

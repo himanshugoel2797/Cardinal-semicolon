@@ -98,14 +98,15 @@ check_log() {
   fi
 }
 
-check_log "NVMe controller + CoreStorage namespace" "\[NVMe\] controller ready|\[NVMe\] nvme[0-9]+n[0-9]+ registered with CoreStorage"
+check_log "NVMe controller ready" "\[NVMe\] controller ready"
+check_log "NVMe namespace registered with CoreStorage" "\[NVMe\] nvme[0-9]+n[0-9]+ registered with CoreStorage"
 check_log "virtio-blk registered with CoreStorage" "\[VirtioBlk\] registered vblk0 with CoreStorage"
 check_log "e1000e registered with CoreNetwork" "\[e1000e\] registered"
 check_log "virtio-input keyboard" "\[VirtioInput\] registered keyboard with CoreInput"
 check_log "virtio-input pointer" "\[VirtioInput\] registered pointer with CoreInput"
 check_log "virtio-rng entropy read" "\[VirtioRng\] up; read"
 check_log "virtio-console up" "\[VirtioConsole\] up: cols="
-check_log "HDAudio controller ready" "\[HDAudio\] init"
+check_log "HDAudio controller ready" "\[HDAudio\] controller ready"
 check_log "HDAudio CoreAudio registration" "\[HDAudio\] registered with CoreAudio as"
 
 if grep -aq "virtio-console up" "$CONSOLE_OUT"; then

@@ -27,8 +27,13 @@ cs_error corenetwork_handle_udp_send(void *ctx, const corenetwork_udp_send_req_t
         return CS_INVALIDARG;
 
     // Stage 1: `iface` is the in-kernel interface handle carried opaquely.
-    // Stage 3 replaces it with a capability handle granted to the client.
-    int ret = udp_send_to((void *)(uintptr_t)req->iface, req->dst_ip, req->dst_mac,
+    // Validate it against the registered interface list so a client cannot
+    // smuggle an arbitrary pointer into udp_send_to(). Stage 3 replaces this
+    // with a capability handle granted to the client.
+    void *iface = (void *)(uintptr_t)req->iface;
+    if (!network_interface_is_valid(iface))
+        return CS_INVALIDARG;
+    int ret = udp_send_to(iface, req->dst_ip, req->dst_mac,
                           req->src_port, req->dst_port, req->payload,
                           (int)req->payload_len);
     rep->status = (int32_t)ret;

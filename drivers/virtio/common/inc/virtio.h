@@ -11,6 +11,7 @@
 #include <cardinal/local_spinlock.h>
 
 #include "pci/pci.h"
+#include "SysTaskMgr/task.h"
 
 typedef struct PACKED
 {
@@ -180,7 +181,8 @@ PRIVATE void virtio_accept_used(virtio_state_t *state, int idx);
 typedef struct {
     _Atomic int signalled;
     _Atomic int inited;
-    int         queue_avl;  /* local_spinlock — 0 = unlocked */
+    _Atomic int poll_always; /* poll even without an interrupt (missed-MSI fallback) */
+    int         queue_avl;   /* local_spinlock — 0 = unlocked */
 } virtio_poll_state_t;
 
 /* Called from the driver's ISR (void(*)(int)) to mark a pending event. */
@@ -201,17 +203,25 @@ static inline void virtio_run_poll_loop(virtio_poll_state_t *ps,
                                         void *ctx)
 {
     while (!ps->inited)
-        ;
+        task_yield();
 
     while (true)
     {
-        while (ps->signalled)
+        bool did_work = false;
+        if (ps->signalled || ps->poll_always)
         {
             local_spinlock_lock(&ps->queue_avl);
             ps->signalled = false;
             poll_cb(ctx);
             local_spinlock_unlock(&ps->queue_avl);
+            did_work = true;
         }
+        // Yield/sleep when idle instead of spinning on the signal flag. Drivers
+        // that need a periodic poll fallback set poll_always.
+        if (!did_work)
+            task_sleep(task_current(), MS(1));
+        else
+            task_yield();
     }
 }
 

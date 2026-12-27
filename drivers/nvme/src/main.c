@@ -153,6 +153,11 @@ int module_init(void *ecam_addr)
     volatile uint8_t *mmio = (volatile uint8_t *)vmem_phystovirt(
         (intptr_t)bar, NVME_MMIO_SIZE,
         vmem_flags_uncached | vmem_flags_kernel | vmem_flags_rw);
+    if (mmio == NULL)
+    {
+        DEBUG_PRINT("[NVMe] BAR0 map failed; controller unavailable\r\n");
+        return 0;
+    }
 
     nvme_ctrl_t *ctrl = (nvme_ctrl_t *)malloc(sizeof(nvme_ctrl_t));
     if (ctrl == NULL)

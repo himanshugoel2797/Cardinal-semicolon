@@ -162,8 +162,14 @@ int dhcp_parse(const uint8_t *pl, int len, uint32_t xid, const uint8_t mac[6],
 }
 
 // --- Async DHCP client -------------------------------------------------------
+//
+// One independent client state/task per interface. Port 68 is a single global
+// UDP binding (the stack dispatches by destination port), so the bound handler
+// looks up the client whose interface matches the packet's interface handle.
 
-typedef struct {
+typedef struct dhcp_client {
+    struct dhcp_client *next;
+    interface_def_t *iface;
     int lock;
     uint32_t xid;
     uint8_t mac[6];
@@ -171,9 +177,11 @@ typedef struct {
     bool have;
     dhcp_parse_result_t res;
     uint8_t src_mac[6];
-} dhcp_rx_state_t;
+} dhcp_client_t;
 
-static dhcp_rx_state_t g_rx;
+static dhcp_client_t *g_clients = NULL;
+static int g_clients_lock = 0;
+static bool g_port_bound = false;
 
 static uint64_t dhcp_now_ns(void) {
     uint64_t t = timer_timestamp_ns();
@@ -202,34 +210,48 @@ static uint32_t dhcp_next_xid(const uint8_t mac[6]) {
     return base ^ (c * 2654435761u);
 }
 
-static void dhcp_set_expect(uint32_t xid, const uint8_t mac[6], uint8_t want_type) {
-    local_spinlock_lock(&g_rx.lock);
-    g_rx.xid = xid;
-    memcpy(g_rx.mac, mac, 6);
-    g_rx.want_type = want_type;
-    g_rx.have = false;
-    local_spinlock_unlock(&g_rx.lock);
+static void dhcp_set_expect(dhcp_client_t *cl, uint32_t xid,
+                            const uint8_t mac[6], uint8_t want_type) {
+    local_spinlock_lock(&cl->lock);
+    cl->xid = xid;
+    memcpy(cl->mac, mac, 6);
+    cl->want_type = want_type;
+    cl->have = false;
+    local_spinlock_unlock(&cl->lock);
 }
 
-static bool dhcp_take_result(dhcp_parse_result_t *out, uint8_t mac_out[6]) {
+static bool dhcp_take_result(dhcp_client_t *cl, dhcp_parse_result_t *out,
+                             uint8_t mac_out[6]) {
     bool got = false;
-    local_spinlock_lock(&g_rx.lock);
-    if (g_rx.have) {
-        *out = g_rx.res;
+    local_spinlock_lock(&cl->lock);
+    if (cl->have) {
+        *out = cl->res;
         if (mac_out != NULL)
-            memcpy(mac_out, g_rx.src_mac, 6);
-        g_rx.have = false;
+            memcpy(mac_out, cl->src_mac, 6);
+        cl->have = false;
         got = true;
     }
-    local_spinlock_unlock(&g_rx.lock);
+    local_spinlock_unlock(&cl->lock);
     return got;
+}
+
+static dhcp_client_t *dhcp_client_find(interface_def_t *iface) {
+    dhcp_client_t *found = NULL;
+    local_spinlock_lock(&g_clients_lock);
+    for (dhcp_client_t *c = g_clients; c != NULL; c = c->next) {
+        if (c->iface == iface) {
+            found = c;
+            break;
+        }
+    }
+    local_spinlock_unlock(&g_clients_lock);
+    return found;
 }
 
 static void dhcp_rx_handler(void *ctx, void *iface, uint32_t src_ip,
                             const uint8_t *src_mac, uint16_t src_port,
                             uint16_t dst_port, const void *payload, int len) {
     (void)ctx;
-    (void)iface;
     (void)src_ip;
     (void)dst_port;
     if (src_port != DHCP_SERVER_PORT)
@@ -237,14 +259,20 @@ static void dhcp_rx_handler(void *ctx, void *iface, uint32_t src_ip,
     if (payload == NULL || len <= 0)
         return;
 
+    // DHCP port 68 is shared by every interface; attribute the reply to the
+    // client whose interface received it.
+    dhcp_client_t *cl = dhcp_client_find((interface_def_t *)iface);
+    if (cl == NULL)
+        return;
+
     uint32_t xid;
     uint8_t mac[6];
     uint8_t want;
-    local_spinlock_lock(&g_rx.lock);
-    xid = g_rx.xid;
-    memcpy(mac, g_rx.mac, 6);
-    want = g_rx.want_type;
-    local_spinlock_unlock(&g_rx.lock);
+    local_spinlock_lock(&cl->lock);
+    xid = cl->xid;
+    memcpy(mac, cl->mac, 6);
+    want = cl->want_type;
+    local_spinlock_unlock(&cl->lock);
 
     dhcp_parse_result_t r;
     if (dhcp_parse((const uint8_t *)payload, len, xid, mac, &r) != 0)
@@ -252,14 +280,14 @@ static void dhcp_rx_handler(void *ctx, void *iface, uint32_t src_ip,
     if (want != 0 && r.msg_type != want)
         return;
 
-    local_spinlock_lock(&g_rx.lock);
-    g_rx.res = r;
+    local_spinlock_lock(&cl->lock);
+    cl->res = r;
     if (src_mac != NULL)
-        memcpy(g_rx.src_mac, src_mac, 6);
+        memcpy(cl->src_mac, src_mac, 6);
     else
-        memset(g_rx.src_mac, 0, 6);
-    g_rx.have = true;
-    local_spinlock_unlock(&g_rx.lock);
+        memset(cl->src_mac, 0, 6);
+    cl->have = true;
+    local_spinlock_unlock(&cl->lock);
 }
 
 static int dhcp_send_udp(interface_def_t *iface, uint32_t src_ip, uint32_t dst_ip,
@@ -297,13 +325,13 @@ static int dhcp_send_udp(interface_def_t *iface, uint32_t src_ip, uint32_t dst_i
     return ret;
 }
 
-static bool dhcp_wait_reply(uint64_t timeout_ns, dhcp_parse_result_t *out,
-                            uint8_t mac_out[6]) {
+static bool dhcp_wait_reply(dhcp_client_t *cl, uint64_t timeout_ns,
+                            dhcp_parse_result_t *out, uint8_t mac_out[6]) {
     uint64_t start = dhcp_now_ns();
     bool timed = start != 0;
     int max_iters = (int)(timeout_ns / MS(20)) + 1;
     for (int i = 0; i < max_iters; i++) {
-        if (dhcp_take_result(out, mac_out))
+        if (dhcp_take_result(cl, out, mac_out))
             return true;
         if (timed) {
             uint64_t now = dhcp_now_ns();
@@ -312,15 +340,16 @@ static bool dhcp_wait_reply(uint64_t timeout_ns, dhcp_parse_result_t *out,
         }
         dhcp_sleep_ms(20);
     }
-    return dhcp_take_result(out, mac_out);
+    return dhcp_take_result(cl, out, mac_out);
 }
 
-static int dhcp_exchange(interface_def_t *iface, uint32_t xid, uint8_t msg_type,
+static int dhcp_exchange(dhcp_client_t *cl, uint32_t xid, uint8_t msg_type,
                          const uint32_t *ciaddr, const uint32_t *req_ip,
                          const uint32_t *server_id, bool broadcast,
                          uint32_t src_ip, uint32_t dst_ip, const uint8_t *dst_mac,
                          uint8_t want_type, dhcp_parse_result_t *out,
                          uint8_t server_mac[6]) {
+    interface_def_t *iface = cl->iface;
     uint8_t buf[576];
     int len = dhcp_build(msg_type, iface->mac, xid, ciaddr, req_ip, server_id,
                          broadcast, buf, (int)sizeof(buf));
@@ -328,10 +357,10 @@ static int dhcp_exchange(interface_def_t *iface, uint32_t xid, uint8_t msg_type,
         return -1;
 
     for (int t = 0; t < 5; t++) {
-        dhcp_set_expect(xid, iface->mac, want_type);
+        dhcp_set_expect(cl, xid, iface->mac, want_type);
         if (dhcp_send_udp(iface, src_ip, dst_ip, dst_mac, buf, len) == 0) {
             uint64_t timeout = SEC(1) << (t > 3 ? 3 : t);
-            if (dhcp_wait_reply(timeout, out, server_mac))
+            if (dhcp_wait_reply(cl, timeout, out, server_mac))
                 return 0;
         }
     }
@@ -397,22 +426,18 @@ static bool dhcp_mac_is_zero(const uint8_t mac[6]) {
     return true;
 }
 
-static void dhcp_idle(uint64_t ns) {
-    local_spinlock_lock(&g_rx.lock);
-    g_rx.have = false;
-    local_spinlock_unlock(&g_rx.lock);
+static void dhcp_idle(dhcp_client_t *cl, uint64_t ns) {
+    local_spinlock_lock(&cl->lock);
+    cl->have = false;
+    local_spinlock_unlock(&cl->lock);
     dhcp_sleep_ns(ns);
 }
 
 static void dhcp_task(void *arg) {
-    interface_def_t *iface = (interface_def_t *)arg;
-    if (iface == NULL)
+    dhcp_client_t *cl = (dhcp_client_t *)arg;
+    if (cl == NULL || cl->iface == NULL)
         return;
-
-    if (udp_bind(DHCP_CLIENT_PORT, dhcp_rx_handler, NULL) != 0) {
-        DEBUG_PRINT("[CoreNetwork] DHCP failed to bind port 68\r\n");
-        return;
-    }
+    interface_def_t *iface = cl->iface;
 
     static const uint8_t bcast_mac[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     uint32_t bcast_ip = IPV4_ADDR(255, 255, 255, 255);
@@ -422,7 +447,7 @@ static void dhcp_task(void *arg) {
         uint32_t xid = dhcp_next_xid(iface->mac);
         dhcp_parse_result_t offer;
         uint8_t offer_mac[6];
-        if (dhcp_exchange(iface, xid, DHCP_MSG_DISCOVER, NULL, NULL, NULL, true,
+        if (dhcp_exchange(cl, xid, DHCP_MSG_DISCOVER, NULL, NULL, NULL, true,
                           zero_ip, bcast_ip, bcast_mac, DHCP_MSG_OFFER,
                           &offer, offer_mac) != 0) {
             dhcp_sleep_ms(5000);
@@ -431,7 +456,7 @@ static void dhcp_task(void *arg) {
 
         dhcp_parse_result_t ack;
         uint8_t ack_mac[6];
-        if (dhcp_exchange(iface, xid, DHCP_MSG_REQUEST, NULL, &offer.yiaddr,
+        if (dhcp_exchange(cl, xid, DHCP_MSG_REQUEST, NULL, &offer.yiaddr,
                           offer.server_id != 0 ? &offer.server_id : NULL, true,
                           zero_ip, bcast_ip, bcast_mac, 0, &ack, ack_mac) != 0 ||
             ack.msg_type == DHCP_MSG_NAK || ack.msg_type != DHCP_MSG_ACK) {
@@ -453,7 +478,7 @@ static void dhcp_task(void *arg) {
             uint64_t half = (uint64_t)lease / 2;
             if (half == 0)
                 half = 1;
-            dhcp_idle(half * 1000000000ull);
+            dhcp_idle(cl, half * 1000000000ull);
 
             uint32_t rxid = dhcp_next_xid(iface->mac);
             uint32_t ciaddr = iface->ip;
@@ -463,7 +488,7 @@ static void dhcp_task(void *arg) {
 
             dhcp_parse_result_t rack;
             uint8_t rmac[6];
-            if (dhcp_exchange(iface, rxid, DHCP_MSG_REQUEST, &ciaddr, NULL, NULL,
+            if (dhcp_exchange(cl, rxid, DHCP_MSG_REQUEST, &ciaddr, NULL, NULL,
                               renew_bcast, ciaddr, dst_ip, dst_mac, 0,
                               &rack, rmac) != 0 ||
                 rack.msg_type != DHCP_MSG_ACK) {
@@ -494,29 +519,60 @@ int dhcp_start(interface_def_t *iface) {
     if (iface == NULL)
         return -1;
 
-    static int start_lock = 0;
-    static bool started = false;
-    local_spinlock_lock(&start_lock);
-    if (started) {
-        local_spinlock_unlock(&start_lock);
-        return 0;
+    local_spinlock_lock(&g_clients_lock);
+    for (dhcp_client_t *c = g_clients; c != NULL; c = c->next) {
+        if (c->iface == iface) {
+            local_spinlock_unlock(&g_clients_lock);
+            return 0;  // already running for this interface
+        }
     }
-    started = true;
-    local_spinlock_unlock(&start_lock);
+    if (!g_port_bound) {
+        if (udp_bind(DHCP_CLIENT_PORT, dhcp_rx_handler, NULL) != 0) {
+            local_spinlock_unlock(&g_clients_lock);
+            return -1;
+        }
+        g_port_bound = true;
+    }
+    local_spinlock_unlock(&g_clients_lock);
+
+    dhcp_client_t *cl = (dhcp_client_t *)malloc(sizeof(dhcp_client_t));
+    if (cl == NULL)
+        return -1;
+    memset(cl, 0, sizeof(*cl));
+    cl->iface = iface;
+    memcpy(cl->mac, iface->mac, 6);
+
+    local_spinlock_lock(&g_clients_lock);
+    cl->next = g_clients;
+    g_clients = cl;
+    local_spinlock_unlock(&g_clients_lock);
 
     cs_id pid = 0;
     cs_error err = task_create_kernel("corenetwork_dhcp", task_permissions_kernel, &pid);
+    if (err == CS_OK)
+        err = task_start_kernel(pid, dhcp_task, cl);
+
     if (err != CS_OK) {
-        local_spinlock_lock(&start_lock);
-        started = false;
-        local_spinlock_unlock(&start_lock);
-        return -1;
-    }
-    err = task_start_kernel(pid, dhcp_task, iface);
-    if (err != CS_OK) {
-        local_spinlock_lock(&start_lock);
-        started = false;
-        local_spinlock_unlock(&start_lock);
+        // Remove the failed client and release the shared binding if this was
+        // the only interface using it.
+        bool no_clients = false;
+        local_spinlock_lock(&g_clients_lock);
+        dhcp_client_t **pp = &g_clients;
+        while (*pp != NULL) {
+            if (*pp == cl) {
+                *pp = cl->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        if (g_clients == NULL) {
+            no_clients = true;
+            g_port_bound = false;
+        }
+        local_spinlock_unlock(&g_clients_lock);
+        if (no_clients)
+            udp_unbind(DHCP_CLIENT_PORT);
+        free(cl);
         return -1;
     }
     return 0;
