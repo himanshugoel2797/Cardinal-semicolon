@@ -119,8 +119,14 @@ char *WEAK strncpy(char *restrict dest, const char *restrict src, size_t n) {
     unsigned char *d = (unsigned char *)dest;
     unsigned char *s = (unsigned char *)src;
 
-    for (size_t i = 0; i < n && s[i] != 0; i++)
+    // Standard strncpy semantics: copy at most n bytes and NUL-pad the rest.
+    // The previous implementation stopped at the source NUL without padding,
+    // leaving stale bytes from a reused destination buffer after the copy.
+    size_t i = 0;
+    for (; i < n && s[i] != 0; i++)
         d[i] = s[i];
+    for (; i < n; i++)
+        d[i] = 0;
 
     return dest;
 }
