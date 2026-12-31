@@ -27,16 +27,16 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,406 lines C (`servers/TinyCC/src/tinycc.c`) | 120.0 KiB | Parses a practical C subset (structs/bitfields, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics, prototypes, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 21 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,432 lines C (`servers/TinyCC/src/tinycc.c`) | 121.1 KiB | Parses a practical C subset (structs/bitfields, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 22 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 723 lines C (`servers/Forth/src/forth.c` + `main.c`) | 20.1 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~7,575 lines of C and
-~176 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~7,600 lines of C and
+~177 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **180 tests, 0 failed** under KVM and TCG.
+the suite is **181 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -66,8 +66,9 @@ assembler, no linker, no external headers, and no libc dependency**:
   comma, casts, `sizeof`, array indexing, address-of/deref, `.`/`->` member
   access (including bitfield read/write/compound/inc/dec), function calls,
   struct copy assignment.
-- `static` local variables (backed by unique globals), object-like and
-  function-like `#define`/`#undef` (up to 8 params, nested expansion),
+- `static` local variables (backed by unique globals), `restrict`/inline/
+  `__attribute__((...))` qualifiers, object-like and function-like
+  `#define`/`#undef` (up to 8 params, nested expansion),
   conditional `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, and `#include`
   via a host/module-supplied resolver callback (`tinycc_compile_ex`).
 - `goto`/labels with per-function resolution and undefined-label errors.
@@ -97,7 +98,7 @@ globals.
 
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases (21) compile on-device and execute the emitted native
+`TinyCC.*` SysTest cases (22) compile on-device and execute the emitted native
 code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
@@ -140,6 +141,8 @@ code:
   bitfields, and local/global struct initializers -> 182581.
 - `designated_initializers`: local/global `.field =` struct and `[index] =`
   array designators with zero-fill of omitted elements -> 153.
+- `qualifiers_attributes`: `__attribute__((...))` on function/global
+  declarations and `restrict` pointer qualifiers -> 49.
 - `user_task_executes_compiled_elf`: compiles a prime-summation program
   (structs, loops, recursion-free helpers, switch, global pointer, `__syscall`)
   on-device, maps a result page into a fresh `task_permissions_none` address
@@ -383,5 +386,5 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 180 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 181 tests, 0 failed ============`.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.

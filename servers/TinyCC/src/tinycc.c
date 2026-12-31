@@ -1554,11 +1554,35 @@ static type_t *parse_record_type(cc_t *cc, bool is_union);
 static type_t *parse_enum_type(cc_t *cc);
 static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name_cap, int line);
 
+static void skip_attributes(cc_t *cc)
+{
+    while (is_kw(cc, "__attribute__") || is_kw(cc, "__attribute") ||
+           is_kw(cc, "__declspec")) {
+        advance(cc);
+        if (consume_punct(cc, "(")) {
+            int depth = 1;
+            while (depth > 0 && peek(cc)->kind != TK_EOF) {
+                if (is_punct(cc, "(")) { depth++; advance(cc); }
+                else if (is_punct(cc, ")")) { depth--; advance(cc); }
+                else advance(cc);
+            }
+        }
+    }
+}
+
 static void skip_type_qualifiers(cc_t *cc)
 {
-    while (is_kw(cc, "const") || is_kw(cc, "volatile") || is_kw(cc, "static") ||
-           is_kw(cc, "extern") || is_kw(cc, "register") || is_kw(cc, "inline"))
-        advance(cc);
+    for (;;) {
+        skip_attributes(cc);
+        if (is_kw(cc, "const") || is_kw(cc, "volatile") || is_kw(cc, "static") ||
+            is_kw(cc, "extern") || is_kw(cc, "register") || is_kw(cc, "inline") ||
+            is_kw(cc, "restrict") || is_kw(cc, "__restrict") || is_kw(cc, "__restrict__") ||
+            is_kw(cc, "__inline") || is_kw(cc, "__inline__") || is_kw(cc, "_Noreturn")) {
+            advance(cc);
+            continue;
+        }
+        break;
+    }
 }
 
 static type_t *parse_type(cc_t *cc)
@@ -2534,6 +2558,7 @@ static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name
         return ty;
     }
 
+    skip_attributes(cc);
     token_t *t = peek(cc);
     if (t->kind != TK_IDENT) {
         cc_error(cc, line, "expected identifier");
@@ -2544,6 +2569,7 @@ static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name
         name_out[i] = t->start[i];
     name_out[nlen] = 0;
     advance(cc);
+    skip_attributes(cc);
 
     type_t *ty = base;
     int dims[4];
