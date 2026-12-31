@@ -421,6 +421,13 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(vmacro, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 27);
 
+    const char *linefile =
+        "#define LINE __LINE__\n"
+        "int main() { int a = __LINE__; int b = LINE; return a + b + (__FILE__[0] == 0 ? 1 : 0); }\n";
+    // line 2 + line 2 + empty __FILE__[0]==0 -> 5
+    TEST_CHECK_EQ_U(ctx, compile_and_call(linefile, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 5);
+
     const char *noninvoke =
         "#define F(x) ((x) + 1)\n"
         "int main() { int F = 5; return F; }\n";

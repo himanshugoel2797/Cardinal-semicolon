@@ -585,7 +585,8 @@ static int undef_macro(cc_t *cc, const char *name)
 }
 
 static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
-                       int depth, int *block_comment)
+                       int depth, int *block_comment, int line,
+                       const char *filename)
 {
     if (depth > 16) {
         cc_error(cc, 0, "macro expansion too deep");
@@ -635,6 +636,31 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
             if (nl > 127) nl = 127;
             for (size_t j = 0; j < nl; j++) name[j] = s[start + j];
             name[nl] = 0;
+            if (strcmp(name, "__LINE__") == 0) {
+                char nb[24];
+                int v = line < 0 ? 0 : line;
+                char rev[24];
+                int rl = 0;
+                if (v == 0) rev[rl++] = '0';
+                while (v > 0 && rl < 23) { rev[rl++] = (char)('0' + v % 10); v /= 10; }
+                int pos = 0;
+                while (rl > 0) nb[pos++] = rev[--rl];
+                if (sb_putn(sb, nb, (size_t)pos) != 0) return -1;
+                continue;
+            }
+            if (strcmp(name, "__FILE__") == 0) {
+                if (sb_putc(sb, '"') != 0) return -1;
+                if (filename != NULL) {
+                    for (const char *fp = filename; *fp != 0; fp++) {
+                        if (*fp == '\\' || *fp == '"') {
+                            if (sb_putc(sb, '\\') != 0) return -1;
+                        }
+                        if (sb_putc(sb, *fp) != 0) return -1;
+                    }
+                }
+                if (sb_putc(sb, '"') != 0) return -1;
+                continue;
+            }
             macro_t *m = find_macro(cc, name);
             if (m != NULL && m->is_func) {
                 size_t j = i;
@@ -767,13 +793,13 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                     }
                     if (sb_putc(&sub, b[bi++]) != 0) { free(sub.buf); return -1; }
                 }
-                int er = expand_text(cc, sb, sub.buf, sub.len, depth + 1, block_comment);
+                int er = expand_text(cc, sb, sub.buf, sub.len, depth + 1, block_comment, line, filename);
                 free(sub.buf);
                 if (er != 0) return -1;
                 i = j;
                 continue;
             } else if (m != NULL) {
-                if (expand_text(cc, sb, m->body, strlen(m->body), depth + 1, block_comment) != 0)
+                if (expand_text(cc, sb, m->body, strlen(m->body), depth + 1, block_comment, line, filename) != 0)
                     return -1;
             } else {
                 if (sb_putn(sb, s + start, i - start) != 0) return -1;
@@ -1397,7 +1423,7 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
             if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
             continue;
         }
-        if (expand_text(cc, out, line, (size_t)(line_end - line), 0, &(*block_comment)) != 0) {
+        if (expand_text(cc, out, line, (size_t)(line_end - line), 0, block_comment, (*line_no), filename) != 0) {
             
             return -1;
         }
