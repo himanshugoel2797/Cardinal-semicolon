@@ -3191,6 +3191,7 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
     member_t *head = NULL, *tail = NULL;
     size_t cur_off = 0, max_align = 1, max_size = 0;
     int bit_active = 0;
+    int seen_flex = 0;
     size_t bit_unit_off = 0, bit_unit_size = 0, bit_pos = 0;
 
     while (!is_punct(cc, "}") && peek(cc)->kind != TK_EOF) {
@@ -3201,10 +3202,21 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
             char mname[128];
             mt = parse_declarator(cc, mt, mname, sizeof(mname), peek(cc)->line);
             if (mt == NULL) return NULL;
-            if (mt->kind == TY_VOID || (mt->kind == TY_ARRAY && mt->array_len < 0) ||
+            if (seen_flex) {
+                cc_error(cc, line, "flexible array member must be last");
+                return NULL;
+            }
+            if (mt->kind == TY_VOID ||
                 (mt->kind == TY_STRUCT && mt->size == 0 && mt->members == NULL)) {
                 cc_error(cc, line, "invalid struct member type");
                 return NULL;
+            }
+            if (mt->kind == TY_ARRAY && mt->array_len < 0) {
+                if (is_union) {
+                    cc_error(cc, line, "flexible array member in union");
+                    return NULL;
+                }
+                seen_flex = 1;
             }
             int bit_width = 0;
             if (consume_punct(cc, ":")) {
