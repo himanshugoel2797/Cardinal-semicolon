@@ -275,18 +275,20 @@ static void test_function_pointers(test_ctx_t *ctx)
         "int mul2(int a, int b) { return a * b; }\n"
         "int apply(binop f, int a, int b) { return f(a, b); }\n"
         "int apply2(int (*f)(int, int), int a, int b) { return f(a, b); }\n"
+        "binop gop = add2;\n"
         "int main() {\n"
         "  binop op = add2;\n"
         "  int r = op(3, 4);\n"
         "  op = mul2;\n"
         "  r += apply(op, 5, 6);\n"
         "  r += apply2(add2, 10, 20);\n"
+        "  r += gop(2, 3);\n"
         "  return r;\n"
         "}\n";
-    // 7 + 30 + 30 = 67
+    // 7 + 30 + 30 + 5 = 72
     long r = -1;
     TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
-    TEST_CHECK_EQ_U(ctx, r, 67);
+    TEST_CHECK_EQ_U(ctx, r, 72);
 }
 
 static void test_initializer_lists(test_ctx_t *ctx)
@@ -542,6 +544,25 @@ static void test_short_types(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 31);
 }
 
+static void test_many_args(test_ctx_t *ctx)
+{
+    const char *src =
+        "int sum8(int a, int b, int c, int d, int e, int f, int g, int h) {\n"
+        "  return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h;\n"
+        "}\n"
+        "typedef int (*sum8_fn)(int,int,int,int,int,int,int,int);\n"
+        "int main() {\n"
+        "  int r = sum8(1, 1, 1, 1, 1, 1, 1, 1);\n"
+        "  sum8_fn fp = sum8;\n"
+        "  r += fp(1, 2, 0, 0, 0, 0, 0, 0);\n"
+        "  return r;\n"
+        "}\n";
+    // sum8(1..1)=36; fp(1,2,0..)=1+4=5 => 41
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 41);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -645,6 +666,7 @@ void tinycc_register_tests(void)
         {"includes", test_includes, TEST_RUN_INLINE},
         {"unsigned_semantics", test_unsigned_semantics, TEST_RUN_INLINE},
         {"short_types", test_short_types, TEST_RUN_INLINE},
+        {"many_args", test_many_args, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };

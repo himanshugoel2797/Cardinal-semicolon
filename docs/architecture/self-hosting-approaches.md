@@ -27,16 +27,16 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,059 lines C (`servers/TinyCC/src/tinycc.c`) | 109.5 KiB | Parses a practical C subset (structs, typedefs, enums, switch, goto, function pointers, initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 17 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,119 lines C (`servers/TinyCC/src/tinycc.c`) | 111.7 KiB | Parses a practical C subset (structs, typedefs, enums, switch, goto, function pointers, initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 18 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 626 lines C (`servers/Forth/src/forth.c`) | 19.2 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output | 5 |
 
-For scale: these three implementations together are ~7,130 lines of C and
-~165 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~7,190 lines of C and
+~167 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **176 tests, 0 failed** under KVM and TCG.
+the suite is **177 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -54,9 +54,10 @@ assembler, no linker, no external headers, and no libc dependency**:
 - Type system: `char` (1), `short` (2), `int` (4), `long`/`long long` (8),
   signed/unsigned variants, `void`, pointers, multi-dimensional arrays,
   `struct`/`union`, `typedef`, `enum`, function pointer types.
-- Globals (constant, string, and brace initializer lists), string literals,
-  local variables/arrays/structs, functions with up to 6 SysV register
-  arguments, function pointers/indirect calls.
+- Globals (constant, string, function-address, and brace initializer lists),
+  string literals, local variables/arrays/structs, functions with up to 16
+  arguments (first 6 SysV registers + stack args), function pointers/indirect
+  calls.
 - Statements: blocks, declarations, `if`/`else`, `while`, `do`/`while`, `for`,
   `switch`/`case`/`default`, `return`, `break`, `continue`, `;`.
 - Expressions: assignment and compound assignment, prefix/postfix `++`/`--`,
@@ -94,7 +95,7 @@ globals.
 
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases (17) compile on-device and execute the emitted native
+`TinyCC.*` SysTest cases (18) compile on-device and execute the emitted native
 code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
@@ -113,7 +114,7 @@ code:
   struct array scaling, struct copy assignment, `do`/`while`, `long long`,
   `unsigned` -> 160.
 - `function_pointers`: function-pointer typedef, direct/indirect calls through
-  locals and parameters -> 67.
+  locals, parameters and a global function-pointer initializer -> 72.
 - `initializer_lists`: local/global array and struct brace initializers, nested
   arrays, pointer arrays, string arrays -> 611.
 - `preprocessor`: object-like and function-like macros (nested args/calls),
@@ -128,6 +129,8 @@ code:
 - `unsigned_semantics`: unsigned compare/div/mod/right-shift, zero-extension of
   `unsigned char`/`int` casts and loads -> 31.
 - `short_types`: 16-bit signed/unsigned loads/stores/casts and `sizeof(short)` -> 31.
+- `many_args`: 8-parameter function called directly and through a function
+  pointer (stack arguments + caller cleanup) -> 41.
 - `user_task_executes_compiled_elf`: compiles a prime-summation program
   (structs, loops, recursion-free helpers, switch, global pointer, `__syscall`)
   on-device, maps a result page into a fresh `task_permissions_none` address
@@ -141,7 +144,7 @@ code:
 
 This is intentionally a subset, not C11: no floating point, no variadic
 calls/macros, no token pasting/stringize, no bitfields, no designated
-initializers, no compound literals, and only up to 6 arguments/parameters.
+initializers, no compound literals, and at most 16 arguments/parameters.
 Unsigned arithmetic is evaluated in 64-bit cells (no strict 32-bit wrap on
 intermediate expressions), though loads/stores/casts truncate/zero-extend.
 `#include` is resolved before preprocessing (so an include inside an inactive
@@ -154,9 +157,9 @@ Globals need constant/string/list initializers; forward global types are assumed
 The compiler is written in C, so the incremental path is:
 
 1. Add the remaining C constructs needed by the compiler's own sources
-   (bitfields, variadic calls/macros, larger argument counts, full unsigned
-   arithmetic semantics, `#include` wired to CoreStorage/cardfs). Most of the
-   parser/type/initializer/preprocessor/include work is already in place.
+   (bitfields, variadic calls/macros, full 32-bit wrapping unsigned semantics,
+   `#include` wired to CoreStorage/cardfs). Most of the parser/type/initializer/
+   preprocessor/include/ABI work is already in place.
 2. Compile TinyCC with the host Clang once to get `TinyCC.celf`.
 3. Use on-device TinyCC to compile a second-stage compiler from source and run
    it. This is a classic tiny-compiler bootstrap; the OS never needs GCC/Clang.
@@ -357,4 +360,4 @@ cmake --build build --target image test-image
 ./scripts/run-tests-qemu.sh
 ```
 
-Expected in-OS result: `[SysTest] ============ 176 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 177 tests, 0 failed ============`.

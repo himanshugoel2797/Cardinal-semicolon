@@ -225,7 +225,7 @@ typedef struct func {
     symbol_t *sym;
     node_t *body;
     int nparams;
-    symbol_t *params[6];
+    symbol_t *params[16];
     int frame_size;
     int code_off;
     bool defined;
@@ -1993,14 +1993,14 @@ static node_t *parse_postfix(cc_t *cc)
                 n->lhs = e;
                 n->ty = ct->base->base ? ct->base->base : &ty_long_s;
             }
-            node_t *args[6];
+            node_t *args[16];
             int nargs = 0;
             if (!consume_punct(cc, ")")) {
                 for (;;) {
                     node_t *a = parse_assign(cc);
                     if (a == NULL) return NULL;
-                    if (nargs >= 6) {
-                        cc_error(cc, line, "too many arguments (max 6)");
+                    if (nargs >= 16) {
+                        cc_error(cc, line, "too many arguments (max 16)");
                         return NULL;
                     }
                     args[nargs++] = a;
@@ -3349,6 +3349,12 @@ static int parse_global_init_leaf(cc_t *cc, symbol_t *sym, type_t *ty, int off,
                                   node_t *expr, int line)
 {
     if (expr == NULL) return -1;
+    if (expr->kind == ND_VAR && expr->sym != NULL && expr->sym->is_func) {
+        if (ty->kind == TY_PTR)
+            return add_ginit(cc, sym, off, 4, 8, (int64_t)expr->sym->fid, 0);
+        cc_error(cc, line, "invalid function address initializer");
+        return -1;
+    }
     if (expr->kind == ND_STR) {
         int id = expr->str_id;
         if (ty->kind == TY_PTR) {
@@ -3440,6 +3446,15 @@ static void parse_global_initializer(cc_t *cc, symbol_t *sym, node_t *init, int 
         cc_error(cc, line, "struct global initializer unsupported");
         return;
     }
+    if (init->kind == ND_VAR && init->sym != NULL && init->sym->is_func) {
+        if (sym->ty->kind == TY_PTR) {
+            sym->init_kind = 0;
+            add_ginit(cc, sym, 0, 4, 8, (int64_t)init->sym->fid, 0);
+            return;
+        }
+        cc_error(cc, line, "invalid function address initializer");
+        return;
+    }
     if (init->kind == ND_STR) {
         int id = init->str_id;
         if (sym->ty->kind == TY_ARRAY && sym->ty->base->kind == TY_CHAR) {
@@ -3506,8 +3521,8 @@ static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
                     decl = ptr_to(cc, decl->base);
                 symbol_t *psym = declare_local(cc, pname, decl, line);
                 if (psym == NULL) return;
-                if (fn->nparams >= 6) {
-                    cc_error(cc, line, "too many parameters (max 6)");
+                if (fn->nparams >= 16) {
+                    cc_error(cc, line, "too many parameters (max 16)");
                     return;
                 }
                 fn->params[fn->nparams++] = psym;
@@ -3760,6 +3775,29 @@ static void emit_lea_rax_rbp(cc_t *cc, int disp)
 {
     emit8(cc, 0x48); emit8(cc, 0x8D); emit8(cc, 0x85);
     emit32(cc, (uint32_t)disp);
+}
+
+static void emit_load_rax_rbp(cc_t *cc, int disp)
+{
+    emit8(cc, 0x48); emit8(cc, 0x8B); emit8(cc, 0x85);
+    emit32(cc, (uint32_t)disp);
+}
+
+static void emit_load_rax_rsp_disp(cc_t *cc, int disp)
+{
+    emit8(cc, 0x48); emit8(cc, 0x8B); emit8(cc, 0x84); emit8(cc, 0x24);
+    emit32(cc, (uint32_t)disp);
+}
+
+static void emit_add_rsp(cc_t *cc, int bytes)
+{
+    if (bytes <= 0)
+        return;
+    if (bytes <= 127) {
+        emit8(cc, 0x48); emit8(cc, 0x83); emit8(cc, 0xC4); emit8(cc, (uint8_t)bytes);
+    } else {
+        emit8(cc, 0x48); emit8(cc, 0x81); emit8(cc, 0xC4); emit32(cc, (uint32_t)bytes);
+    }
 }
 
 // mov [rbp+disp32], reg64
@@ -4207,7 +4245,8 @@ static void gen_expr(cc_t *cc, node_t *n)
             emit_push_rax(cc);
         }
         static const uint8_t pop_lo[6] = {0x5F, 0x5E, 0x5A, 0x59, 0, 0}; // rdi rsi rdx rcx
-        for (int i = 0; i < n->nargs; i++) {
+        int nreg = n->nargs < 6 ? n->nargs : 6;
+        for (int i = 0; i < nreg; i++) {
             if (i < 4) {
                 emit8(cc, pop_lo[i]);
             } else if (i == 4) {
@@ -4220,6 +4259,8 @@ static void gen_expr(cc_t *cc, node_t *n)
         size_t off = cc->code_len;
         emit32(cc, 0);
         add_fixup(cc, 1, off, n->sym->fid);
+        if (n->nargs > 6)
+            emit_add_rsp(cc, (n->nargs - 6) * 8);
         return;
     }
     case ND_ICALL: {
@@ -4230,7 +4271,8 @@ static void gen_expr(cc_t *cc, node_t *n)
             emit_push_rax(cc);
         }
         static const uint8_t pop_lo[6] = {0x5F, 0x5E, 0x5A, 0x59, 0, 0};
-        for (int i = 0; i < n->nargs; i++) {
+        int nreg = n->nargs < 6 ? n->nargs : 6;
+        for (int i = 0; i < nreg; i++) {
             if (i < 4) {
                 emit8(cc, pop_lo[i]);
             } else if (i == 4) {
@@ -4239,8 +4281,10 @@ static void gen_expr(cc_t *cc, node_t *n)
                 emit8(cc, 0x41); emit8(cc, 0x59);
             }
         }
-        emit_pop_rax(cc); // callee address
+        int extra = n->nargs > 6 ? n->nargs - 6 : 0;
+        emit_load_rax_rsp_disp(cc, extra * 8); // callee address
         emit8(cc, 0xFF); emit8(cc, 0xD0); // call rax
+        emit_add_rsp(cc, (extra + 1) * 8);
         return;
     }
     case ND_SYSCALL: {
@@ -4559,6 +4603,10 @@ static void gen_function(cc_t *cc, int fid)
     static const int arg_regs[6] = {7, 6, 2, 1, 8, 9}; // rdi rsi rdx rcx r8 r9
     for (int i = 0; i < fn->nparams && i < 6; i++)
         emit_store_reg_rbp(cc, arg_regs[i], -fn->params[i]->offset);
+    for (int i = 6; i < fn->nparams; i++) {
+        emit_load_rax_rbp(cc, 16 + (i - 6) * 8);
+        emit_store_reg_rbp(cc, 0, -fn->params[i]->offset);
+    }
 
     int ep = new_label(cc);
     cc->epilogue_label = ep;
@@ -4718,6 +4766,8 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
                 if (n > e->size) n = e->size;
                 for (int j = 0; j < n; j++)
                     d[j] = (uint8_t)sl->data[j];
+            } else if (e->kind == 4) {
+                add_dfix(cc, g->data_off + e->off, 4, (int)e->val);
             }
         }
     }
@@ -4777,7 +4827,17 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     }
     for (int i = 0; i < cc->ndfixes; i++) {
         dfix_t *f = &cc->dfixes[i];
-        uint64_t addr = data_base + (uint64_t)cc->strings[f->id].off;
+        uint64_t addr = 0;
+        if (f->kind == 4) {
+            if (f->id < 0 || f->id >= cc->nfuncs || cc->funcs[f->id].code_off < 0) {
+                cc_error(cc, 0, "reference to undefined function");
+                free(data);
+                return -1;
+            }
+            addr = text_base + (uint64_t)cc->funcs[f->id].code_off;
+        } else {
+            addr = data_base + (uint64_t)cc->strings[f->id].off;
+        }
         write_le(data + f->off, addr, 8);
     }
 
