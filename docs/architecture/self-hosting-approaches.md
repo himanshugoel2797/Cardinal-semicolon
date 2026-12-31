@@ -382,7 +382,7 @@ portability", pursue WasmVM.
 ## Verification commands
 
 ```sh
-# host tests (incl. TinyCC compile/ELF checks; 126 checks) + dispatchgen
+# host tests (incl. TinyCC/WasmVM/Forth checks; 203 checks) + dispatchgen
 ./scripts/run-tests.sh
 python3 tools/dispatchgen/tests/test_dispatchgen.py
 

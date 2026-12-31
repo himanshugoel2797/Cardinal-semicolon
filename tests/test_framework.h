@@ -45,5 +45,7 @@ void test_png(void);
 void test_module(void);
 void test_time(void);
 void test_tinycc(void);
+void test_wasmvm(void);
+void test_forth(void);
 
 #endif

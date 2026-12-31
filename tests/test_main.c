@@ -20,6 +20,8 @@ int main(void) {
     test_module();
     test_time();
     test_tinycc();
+    test_wasmvm();
+    test_forth();
 
     printf("-------------------------\n");
     printf("%d checks, %d failed\n", g_checks_run, g_checks_failed);

@@ -31,9 +31,17 @@ SET(TINYCC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/src/tinycc.c")
 SET_SOURCE_FILES_PROPERTIES("${TINYCC_SRC}" PROPERTIES
     COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
     INCLUDE_DIRECTORIES "${COMMON_DIR}/inc;${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc")
+SET(WASMVM_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../servers/WasmVM/src/wasmvm.c")
+SET_SOURCE_FILES_PROPERTIES("${WASMVM_SRC}" PROPERTIES
+    COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
+    INCLUDE_DIRECTORIES "${COMMON_DIR}/inc;${CMAKE_CURRENT_SOURCE_DIR}/../servers/WasmVM/inc")
+SET(FORTH_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../servers/Forth/src/forth.c")
+SET_SOURCE_FILES_PROPERTIES("${FORTH_SRC}" PROPERTIES
+    COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
+    INCLUDE_DIRECTORIES "${COMMON_DIR}/inc;${CMAKE_CURRENT_SOURCE_DIR}/../servers/Forth/inc")
 
 ADD_EXECUTABLE(cardinal_tests "${TEST_SRCS}" "${TIME_SRC}" "${PNG_SRC}"
-    "${MINIZ_SRC}" "${MODULE_SRC}" "${TINYCC_SRC}")
+    "${MINIZ_SRC}" "${MODULE_SRC}" "${TINYCC_SRC}" "${WASMVM_SRC}" "${FORTH_SRC}")
 TARGET_INCLUDE_DIRECTORIES(cardinal_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${LIBS_DIR}/crypto"
@@ -41,7 +49,9 @@ TARGET_INCLUDE_DIRECTORIES(cardinal_tests PRIVATE
     "${LIBS_DIR}/miniz"
     "${LIBS_DIR}/module_lib"
     "${CMAKE_CURRENT_SOURCE_DIR}/../servers/CoreNetwork/inc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../servers/WasmVM/inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../servers/Forth/inc")
 TARGET_LINK_LIBRARIES(cardinal_tests crypto)
 
 ADD_TEST(NAME cardinal_tests COMMAND cardinal_tests)

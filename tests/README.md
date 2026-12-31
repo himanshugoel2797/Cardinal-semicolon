@@ -35,3 +35,10 @@ link real library sources via the `tests/CMakeLists.txt` rather than copying cod
   ET_EXEC headers/section counts, symbol lookup, includes/macros/structs/
   bitfields/designated initializers, and error paths (no x86-64 execution; the
   in-OS SysTest suite covers execution).
+
+- **`test_wasmvm.c`** — host-side WasmVM tests against the compiled wasm32
+  fixture: arithmetic/calls, recursion, strings/memory, globals, tables/
+  `call_indirect`, switch, `memory.size`/`grow`, and malformed input.
+- **`test_forth.c`** — host-side Forth runtime tests: stack/arithmetic, colon
+  definitions, recursion, `begin/until`/`while/repeat`, variables, `create`/`,`,
+  output/`."`, `words`, and error handling.
