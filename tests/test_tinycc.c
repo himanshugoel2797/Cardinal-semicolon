@@ -335,7 +335,23 @@ void test_tinycc(void)
                          "int main(void) { return 0; }\n", &res) != 0);
     CHECK(res.err[0] != 0);
     tinycc_result_free(&res);
-    CHECK_EQ_U(tinycc_compile("int f(__user int *p) { return (int)(long)p; }\n"
+    CHECK(tinycc_compile("int f(__user int *p) { return (int)(long)p; }\n"
+                         "int main(void) { return 0; }\n", &res) != 0);
+    tinycc_result_free(&res);
+    CHECK_EQ_U(tinycc_compile("int f(__user int *p) { return (int)__builtin_addrspace_raw(p); }\n"
+                              "int main(void) { return 0; }\n", &res), 0);
+    tinycc_result_free(&res);
+    CHECK(tinycc_compile("int f(__user int *p) { int *q = p; return *q; }\n"
+                         "int main(void) { return 0; }\n", &res) != 0);
+    tinycc_result_free(&res);
+    CHECK(tinycc_compile("int f(__user int *p) { int *q = (int *)p; return *q; }\n"
+                         "int main(void) { return 0; }\n", &res) != 0);
+    tinycc_result_free(&res);
+    CHECK_EQ_U(tinycc_compile("int g(__user void *q) { (void)q; return 0; }\n"
+                              "int f(__user int *p) { return g((__user void *)p); }\n"
+                              "int main(void) { return 0; }\n", &res), 0);
+    tinycc_result_free(&res);
+    CHECK_EQ_U(tinycc_compile("int f(void) { __user int *p = (__user int *)0x1000; return p != 0; }\n"
                               "int main(void) { return 0; }\n", &res), 0);
     tinycc_result_free(&res);
     CHECK_EQ_U(tinycc_compile(

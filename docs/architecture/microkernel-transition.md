@@ -264,9 +264,11 @@ not interpreted at runtime. Proposed layout:
   - a server handler table (`ipc_dispatch_entry_t`) with opcode, expected
     request/reply size, oneway flag, and handler function pointer;
   - size/bounds-checking wrappers that reject wrong sizes, invalid shared
-    buffer lengths, and unknown opcodes. `cap` fields are opaque handles
-    today (TinyCC type-checks them); grant/validation of embedded capabilities
-    and per-operation rights metadata are still future work.
+    buffer lengths, invalid embedded `in cap` handles (via
+    `ipc_cap_is_valid`), and unknown opcodes; generated headers also
+    `_Static_assert` every struct's size/alignment. `cap` fields are still
+    opaque handles (TinyCC type-checks them); grant/translation/revocation of
+    embedded capabilities and per-operation rights metadata remain future work.
 - Generated code is ordinary C compiled into the existing CELF modules, so the
   toolchain, CI, SysTest, and host tests all apply unchanged.
 

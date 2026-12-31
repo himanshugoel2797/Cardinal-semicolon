@@ -516,6 +516,28 @@ cs_error ipc_cap_release(ipc_cap_t cap)
     return CS_OK;
 }
 
+bool ipc_cap_is_valid(ipc_cap_t cap)
+{
+    if (cap == IPC_CAP_INVALID)
+        return false;
+
+    cs_id tid = task_current();
+    if (!task_id_valid(tid))
+        return false;
+
+    int irq_state = ipc_lock_acquire();
+    ipc_task_caps_t *tbl = get_task_caps_locked(tid);
+    ipc_cap_entry_t *cap_entry = find_cap_entry_locked(tbl, cap);
+    if (cap_entry == NULL || cap_entry->endpoint_idx >= IPC_MAX_ENDPOINTS) {
+        ipc_lock_release(irq_state);
+        return false;
+    }
+    ipc_endpoint_t *ep = &endpoints[cap_entry->endpoint_idx];
+    bool ok = ep->live && ep->generation == cap_entry->generation;
+    ipc_lock_release(irq_state);
+    return ok;
+}
+
 uint32_t ipc_live_endpoint_count(void)
 {
     uint32_t count = 0;

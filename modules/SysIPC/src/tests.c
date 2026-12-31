@@ -671,12 +671,18 @@ static void test_generated_dispatch(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, ipc_test_add(client, &areq, &arep), CS_OK);
     TEST_CHECK_EQ_U(ctx, arep.sum, 123);
 
-    // Capability fields round-trip through the generated IDL structs.
+    // Capability fields round-trip through the generated IDL structs; invalid
+    // or stale embedded capability handles are rejected before the handler.
+    TEST_CHECK_EQ_U(ctx, ipc_cap_is_valid(owner), 1);
+    TEST_CHECK_EQ_U(ctx, ipc_cap_is_valid(client), 1);
+    TEST_CHECK_EQ_U(ctx, ipc_cap_is_valid(IPC_CAP_INVALID), 0);
     ipc_test_cap_echo_req_t creq = { .endpoint = owner, .value = 0x1234u };
     ipc_test_cap_echo_rep_t crep = { .echoed = IPC_CAP_INVALID, .echoed_value = 0 };
     TEST_CHECK_EQ_U(ctx, ipc_test_cap_echo(client, &creq, &crep), CS_OK);
     TEST_CHECK_EQ_U(ctx, crep.echoed, owner);
     TEST_CHECK_EQ_U(ctx, crep.echoed_value, 0x1234u);
+    creq.endpoint = (ipc_cap_t)0x123456789abcdef0ull;
+    TEST_CHECK_EQ_U(ctx, ipc_test_cap_echo(client, &creq, &crep), CS_INVALIDARG);
 
     // Generated client stubs reject NULL request/reply pointers.
     TEST_CHECK_EQ_U(ctx, ipc_test_echo(client, NULL, &erep), CS_INVALIDARG);
@@ -753,7 +759,9 @@ static void test_generated_dispatch(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, ipc_test_share_bad_out(client, &boreq, &borep), CS_INVALIDARG);
 
     TEST_CHECK_EQ_U(ctx, ipc_cap_release(client), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_cap_is_valid(client), 0);
     TEST_CHECK_EQ_U(ctx, ipc_cap_release(owner), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_cap_is_valid(owner), 0);
 }
 
 #define REGISTER(nm, func)                                          \

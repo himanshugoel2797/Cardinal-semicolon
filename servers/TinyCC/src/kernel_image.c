@@ -224,16 +224,16 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
     uint8_t *ph = img + 64;
     ki_phdr(ph + 0 * 56, 1, 7, boot_off, BOOT_BASE, BOOT_BASE,
             boot_len, BOOT_MEMSZ, 0x1000);
-    ki_phdr(ph + 1 * 56, 1, 7, tramp_off, TRAMP_BASE, TRAMP_BASE,
-            tramp_len, tramp_len, 8);
-    ki_phdr(ph + 2 * 56, 1, 7, tstack_off, TRAMP_STACK_BASE, TRAMP_STACK_BASE,
-            TRAMP_STACK_SIZE, TRAMP_STACK_SIZE, 1);
-    ki_phdr(ph + 3 * 56, 1, 7, text_off, res->text_addr,
-            res->text_addr - KERNEL_VADDR, res->text_len, res->text_len, 16);
-    ki_phdr(ph + 4 * 56, 1, 7, data_off, res->data_addr,
-            res->data_addr - KERNEL_VADDR, res->data_len, res->data_len, 16);
-    ki_phdr(ph + 5 * 56, 1, 7, bss_off, res->bss_addr,
-            res->bss_addr - KERNEL_VADDR, 0, res->bss_len, 0x1000);
+    ki_phdr(ph + 1 * 56, 1, 5, tramp_off, TRAMP_BASE, TRAMP_BASE,
+            tramp_len, tramp_len, 8); // R|X
+    ki_phdr(ph + 2 * 56, 1, 6, tstack_off, TRAMP_STACK_BASE, TRAMP_STACK_BASE,
+            TRAMP_STACK_SIZE, TRAMP_STACK_SIZE, 1); // R|W
+    ki_phdr(ph + 3 * 56, 1, 5, text_off, res->text_addr,
+            res->text_addr - KERNEL_VADDR, res->text_len, res->text_len, 16); // R|X
+    ki_phdr(ph + 4 * 56, 1, 6, data_off, res->data_addr,
+            res->data_addr - KERNEL_VADDR, res->data_len, res->data_len, 16); // R|W
+    ki_phdr(ph + 5 * 56, 1, 6, bss_off, res->bss_addr,
+            res->bss_addr - KERNEL_VADDR, 0, res->bss_len, 0x1000); // R|W
 
     memcpy(img + boot_off, boot, boot_len);
     memcpy(img + tramp_off, tramp, tramp_len);
@@ -251,9 +251,9 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
             BOOT_BASE + 0x1000, boot_off + boot_len, 0x44000, 0x1000, 0, 0, 0);
     ki_shdr(sh + 3 * 64, ki_shname(shstr, ".trampoline_code"), 1, 6,
             TRAMP_BASE, tramp_off, tramp_len, 8, 0, 0, 0);
-    ki_shdr(sh + 4 * 64, ki_shname(shstr, ".trampoline_stack"), 1, 6,
+    ki_shdr(sh + 4 * 64, ki_shname(shstr, ".trampoline_stack"), 1, 3,
             TRAMP_STACK_BASE, tstack_off, TRAMP_STACK_SIZE, 1, 0, 0, 0);
-    ki_shdr(sh + 5 * 64, ki_shname(shstr, ".text"), 1, 7,
+    ki_shdr(sh + 5 * 64, ki_shname(shstr, ".text"), 1, 6,
             res->text_addr, text_off, res->text_len, 16, 0, 0, 0);
     ki_shdr(sh + 6 * 64, ki_shname(shstr, ".data"), 1, 3,
             res->data_addr, data_off, res->data_len, 16, 0, 0, 0);

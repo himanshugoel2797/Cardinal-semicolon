@@ -446,7 +446,7 @@ class InvalidInputTests(unittest.TestCase):
 
     def test_cap_and_shared_reserved_names(self):
         for name in (
-            "ipc_shared_buf_t", "ipc_call_oneway",
+            "ipc_shared_buf_t", "ipc_call_oneway", "ipc_cap_is_valid",
             "IPC_CAP_QUALIFIER", "IPC_MUST_CHECK",
             "MUST_CHECK", "INTERRUPT", "CARDINAL_EXPORT", "CARDINAL_ENTRY",
             "PERCORE", "__user", "__kernel", "__shared", "__dma", "__mmio",
@@ -682,6 +682,8 @@ class GeneratedCodeTests(unittest.TestCase):
         self.assertIn("req->buf.cap == IPC_CAP_INVALID", source)
         self.assertIn("cs_error _err = ipc_call(", source)
         self.assertIn("cs_error _err = io_handle_share(", source)
+        self.assertIn('_Static_assert(sizeof(io_share_req_t) ==', header)
+        self.assertIn('_Static_assert(_Alignof(io_share_req_t) ==', header)
 
 class CliTests(unittest.TestCase):
     def test_cli_writes_files_and_is_deterministic(self):
@@ -802,6 +804,7 @@ STUB_IPC_H = """\
 #ifndef SYSIPC_IPC_H
 #define SYSIPC_IPC_H
 #include <stdint.h>
+#include <stdbool.h>
 #include <cardinal/cs_error.h>
 typedef uint64_t ipc_cap_t;
 #define IPC_CAP_INVALID ((ipc_cap_t)0)
@@ -827,6 +830,7 @@ cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req,
                   uint32_t req_len, void *rep, uint32_t rep_len);
 cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *req,
                          uint32_t req_len);
+bool ipc_cap_is_valid(ipc_cap_t cap);
 #endif
 """
 
@@ -932,6 +936,10 @@ static uint32_t last_op;
 static uint32_t last_req_len;
 static int oneway_calls;
 
+bool ipc_cap_is_valid(ipc_cap_t cap) {
+    return cap == (ipc_cap_t)1 || cap == (ipc_cap_t)2;
+}
+
 cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *req,
                          uint32_t req_len) {
     (void)cap;
@@ -984,6 +992,10 @@ int main(void) {
     assert(io_notify(5, NULL) == CS_INVALIDARG);
     assert(io_dispatch[0].rep_size == 0);
     assert(io_dispatch[0].oneway == 1);
+    nreq.ep = (ipc_cap_t)99;
+    assert(io_notify(5, &nreq) == CS_INVALIDARG);
+    assert(io_dispatch[0].handler(NULL, &nreq, sizeof(nreq), NULL, 0) == CS_INVALIDARG);
+    nreq.ep = (ipc_cap_t)1;
 
     io_share_req_t sreq;
     memset(&sreq, 0, sizeof(sreq));
@@ -1095,6 +1107,8 @@ class CompileSmokeTest(unittest.TestCase):
                 ),
                 0,
             )
+            self.assertIn("ipc_cap_is_valid(", source.read_text())
+            self.assertIn('_Static_assert(sizeof(io_notify_req_t) ==', header.read_text())
             harness = root / "harness.c"
             harness.write_text(EXTENDED_HARNESS_C)
             exe = root / "run_ext"

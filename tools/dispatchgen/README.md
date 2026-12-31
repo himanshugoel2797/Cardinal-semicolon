@@ -61,7 +61,10 @@ type      := 'u8' | 'u16' | 'u32' | 'u64' | 'i8' | 'i16' | 'i32' | 'i64'
 - Field names must be unique within an operation, across both `in` and `out`.
 - `bytes` fields must have an explicit array length of at least `1`.
 - `cap` fields map to `ipc_cap_t` and are opaque capability handles (type
-  checked by TinyCC; plain 64-bit values on host Clang).
+  checked by TinyCC; plain 64-bit values on host Clang). `in cap` fields are
+  validated with `ipc_cap_is_valid()` by generated stubs/wrappers (invalid or
+  stale handles are rejected; `IPC_CAP_INVALID` is allowed as an absent
+  optional capability).
 - `shared bytes name[N]` maps to `ipc_shared_buf_t { cap, len, max_len }`.
   Generated stubs and wrappers reject `len > max_len`, lengths above `N`, and
   non-empty buffers with `IPC_CAP_INVALID`; both request and reply shared
@@ -105,8 +108,10 @@ interface blk version 2 {
 `in` fields become fields of the `_req_t` struct; `out` fields become fields
 of the `_rep_t` struct, both in declaration order. If an operation has no `in`
 fields (or no `out` fields), the corresponding struct contains a single
-`uint8_t reserved;` member so the C struct is never empty. Oneway operations
-do not generate a `_rep_t` struct or reply pointer parameter.
+`uint8_t reserved;` member so the C struct is never empty. Every generated
+struct is followed by `_Static_assert` checks for its computed `sizeof` and
+`_Alignof`. Oneway operations do not generate a `_rep_t` struct or reply
+pointer parameter.
 
 ## Generated API
 
@@ -239,6 +244,7 @@ IPC_MUST_CHECK cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req,
                                  uint32_t req_len, void *rep, uint32_t rep_len);
 IPC_MUST_CHECK cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op,
                                         const void *req, uint32_t req_len);
+bool ipc_cap_is_valid(ipc_cap_t cap);
 ```
 
 ## Tests

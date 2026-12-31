@@ -234,6 +234,7 @@ typedef enum {
     INTRIN_MMIO_WRITE16,
     INTRIN_MMIO_WRITE32,
     INTRIN_MMIO_WRITE64,
+    INTRIN_ADDRSPACE_RAW,
 } intrinsic_t;
 
 struct node {
@@ -617,17 +618,53 @@ static int cap_type_mismatch(type_t *to, type_t *from)
     return 0;
 }
 
+static int addr_space_mismatch_depth(type_t *to, type_t *from, int ptr_depth)
+{
+    if (to == NULL || from == NULL)
+        return 0;
+    if ((to->kind == TY_PTR || to->kind == TY_ARRAY) &&
+        (from->kind == TY_PTR || from->kind == TY_ARRAY))
+        return addr_space_mismatch_depth(to->base, from->base, ptr_depth + 1);
+    if (to->kind == TY_PTR || to->kind == TY_ARRAY ||
+        from->kind == TY_PTR || from->kind == TY_ARRAY)
+        return 0;
+    // Address-space qualifiers on pointer targets describe the pointed-to
+    // object; scalar values loaded from such a location are ordinary values.
+    if (ptr_depth == 0)
+        return 0;
+    return to->addr_space != from->addr_space;
+}
+
+static int addr_space_mismatch(type_t *to, type_t *from)
+{
+    return addr_space_mismatch_depth(to, from, 0);
+}
+
+static int ptr_base_addr_space(type_t *t)
+{
+    if (t != NULL && (t->kind == TY_PTR || t->kind == TY_ARRAY) &&
+        t->base != NULL)
+        return t->base->addr_space;
+    return 0;
+}
+
 static void check_cap_conv(cc_t *cc, type_t *to, type_t *from, int line,
                            const char *what)
 {
     if (to == NULL || from == NULL)
         return;
-    if (!cap_type_mismatch(to, from))
+    int cm = cap_type_mismatch(to, from);
+    int am = addr_space_mismatch(to, from);
+    if (!cm && !am)
         return;
-    if (what != NULL)
-        cc_error(cc, line, what);
-    else
-        cc_error(cc, line, "implicit capability conversion");
+    if (cm) {
+        if (what != NULL)
+            cc_error(cc, line, what);
+        else
+            cc_error(cc, line, "implicit capability conversion");
+    } else {
+        cc_error(cc, line, "implicit conversion between address spaces");
+    }
 }
 
 static bool type_is_user_pointer(type_t *t)
@@ -2895,6 +2932,7 @@ static int intrinsic_id(const char *name)
     if (strcmp(name, "__builtin_mmio_write16") == 0) return INTRIN_MMIO_WRITE16;
     if (strcmp(name, "__builtin_mmio_write32") == 0) return INTRIN_MMIO_WRITE32;
     if (strcmp(name, "__builtin_mmio_write64") == 0) return INTRIN_MMIO_WRITE64;
+    if (strcmp(name, "__builtin_addrspace_raw") == 0) return INTRIN_ADDRSPACE_RAW;
     return -1;
 }
 
@@ -2911,6 +2949,19 @@ static node_t *parse_primary(cc_t *cc)
             if (!expect_punct(cc, ")")) return NULL;
             node_t *op = parse_unary(cc);
             if (op == NULL) return NULL;
+            if (ty->kind != TY_VOID) {
+                int sas = ptr_base_addr_space(op->ty);
+                int tas = ptr_base_addr_space(ty);
+                bool sptr = is_ptrish(op->ty);
+                if (sas != 0 && sas != tas) {
+                    cc_error(cc, line, "invalid cast from address-space pointer");
+                    return NULL;
+                }
+                if (tas != 0 && sptr && sas == 0) {
+                    cc_error(cc, line, "invalid cast to address-space pointer");
+                    return NULL;
+                }
+            }
             node_t *n = new_node(cc, ND_CAST, line);
             if (n == NULL) return NULL;
             n->lhs = op;
@@ -3062,6 +3113,7 @@ static node_t *parse_primary(cc_t *cc)
             case INTRIN_ATOMIC_SIGNAL_FENCE:
             case INTRIN_MMIO_READ8: case INTRIN_MMIO_READ16:
             case INTRIN_MMIO_READ32: case INTRIN_MMIO_READ64:
+            case INTRIN_ADDRSPACE_RAW:
                 minargs = 1; maxargs = 1; break;
             case INTRIN_OUTB: case INTRIN_OUTW: case INTRIN_OUTL:
             case INTRIN_WRMSR: case INTRIN_SYNC_LOCK_TEST_AND_SET:
@@ -3108,7 +3160,7 @@ static node_t *parse_primary(cc_t *cc)
                 iid == INTRIN_MMIO_WRITE32 || iid == INTRIN_MMIO_WRITE64)
                 n->ty = &ty_void_s;
             else if (iid == INTRIN_RDMSR || iid == INTRIN_POPCNT64 ||
-                     iid == INTRIN_MMIO_READ64)
+                     iid == INTRIN_MMIO_READ64 || iid == INTRIN_ADDRSPACE_RAW)
                 n->ty = &ty_long_s;
             else if (iid == INTRIN_POPCNT32 || iid == INTRIN_MMIO_READ8 ||
                      iid == INTRIN_MMIO_READ16 || iid == INTRIN_MMIO_READ32)
@@ -6663,6 +6715,9 @@ static void gen_expr(cc_t *cc, node_t *n)
             break;
         case INTRIN_ATOMIC_SIGNAL_FENCE:
         case INTRIN_BARRIER:
+            break;
+        case INTRIN_ADDRSPACE_RAW:
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF8); // mov rax, rdi
             break;
         default:
             break;

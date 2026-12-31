@@ -7,6 +7,7 @@
 #define CARDINAL_SYSIPC_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include <cardinal/cs_error.h>
 
 // Capability-based synchronous IPC core.
@@ -89,6 +90,11 @@ IPC_MUST_CHECK cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *
 // Release a capability from the calling task's capability table. Endpoint stays
 // alive while the server holds it / until released. Returns CS_OK or CS_DNE.
 IPC_MUST_CHECK cs_error ipc_cap_release(ipc_cap_t cap);
+
+// Return true iff cap is a live capability owned by the calling task (valid
+// handle, live endpoint, matching generation). Used by generated wrappers to
+// validate embedded capability fields before invoking a handler.
+bool ipc_cap_is_valid(ipc_cap_t cap);
 
 // Optional diagnostics useful for tests/debug: number of live endpoints and
 // caps for current task.

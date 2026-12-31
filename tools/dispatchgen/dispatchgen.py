@@ -112,8 +112,8 @@ RESERVED_IDENTIFIERS = frozenset(
         "IPC_CAP_INVALID", "IPC_CAP_QUALIFIER", "IPC_MUST_CHECK",
         "IPC_MAX_OPS", "IPC_MAX_NAME",
         "ipc_endpoint_create", "ipc_endpoint_lookup", "ipc_call",
-        "ipc_call_oneway", "ipc_cap_release", "ipc_live_endpoint_count",
-        "ipc_current_task_cap_count",
+        "ipc_call_oneway", "ipc_cap_release", "ipc_cap_is_valid",
+        "ipc_live_endpoint_count", "ipc_current_task_cap_count",
         # common/inc/types.h dialect macros/qualifiers and compiler macros
         "MUST_CHECK", "INTERRUPT", "CARDINAL_EXPORT", "CARDINAL_ENTRY",
         "PERCORE", "__user", "__kernel", "__shared", "__dma", "__mmio",
@@ -146,14 +146,14 @@ class Field:
     line: int = dataclass_field(default=0, compare=False, repr=False)
 
 
-def _struct_size(fields: Tuple[Field, ...]) -> int:
-    """Compute the generated C struct size for a field list.
+def _struct_layout(fields: Tuple[Field, ...]) -> Tuple[int, int]:
+    """Compute (size, alignment) for a generated C struct field list.
 
-    Mirrors the natural alignment rules of the generated scalar/array members.
-    An empty field list still emits a uint8_t reserved member (size 1).
+    Mirrors the natural alignment rules of the generated scalar/array/shared
+    members. An empty field list still emits a uint8_t reserved member.
     """
     if not fields:
-        return 1
+        return (1, 1)
     offset = 0
     max_align = 1
     for field in fields:
@@ -169,7 +169,12 @@ def _struct_size(fields: Tuple[Field, ...]) -> int:
         if align > max_align:
             max_align = align
     offset = (offset + max_align - 1) & ~(max_align - 1)
-    return offset
+    return (offset, max_align)
+
+
+def _struct_size(fields: Tuple[Field, ...]) -> int:
+    """Compute the generated C struct size for a field list."""
+    return _struct_layout(fields)[0]
 
 
 @dataclass(frozen=True)
@@ -609,6 +614,7 @@ def _field_decl(field: Field) -> str:
 
 def _emit_struct(prefix: str, op: Operation, kind: str, fields: Tuple[Field, ...]) -> List[str]:
     name = _struct_name(prefix, op, kind)
+    size, align = _struct_layout(fields)
     lines = [f"typedef struct {name} {{"]
     if fields:
         lines.extend(_field_decl(f) for f in fields)
@@ -617,6 +623,8 @@ def _emit_struct(prefix: str, op: Operation, kind: str, fields: Tuple[Field, ...
         # type is valid and sizeof() is well-defined.
         lines.append("    uint8_t reserved;")
     lines.append(f"}} {name};")
+    lines.append(f'_Static_assert(sizeof({name}) == {size}, "{name} size");')
+    lines.append(f'_Static_assert(_Alignof({name}) == {align}, "{name} align");')
     return lines
 
 
@@ -712,6 +720,19 @@ def generate_source(interface: Interface, header_basename: str) -> str:
     lines.append(f'#include "{header_basename}"')
     lines.append("")
 
+    def _cap_checks(fields, expr_prefix, indent):
+        checks = []
+        for field in fields:
+            if field.direction != "in" or field.c_type != "ipc_cap_t":
+                continue
+            ref = f"{expr_prefix}->{field.name}"
+            checks.append(
+                f"{indent}if ({ref} != IPC_CAP_INVALID && !ipc_cap_is_valid({ref})) {{"
+            )
+            checks.append(f"{indent}    return CS_INVALIDARG;")
+            checks.append(f"{indent}}}")
+        return checks
+
     def _shared_checks(fields, expr_prefix, indent):
         checks = []
         for field in fields:
@@ -743,6 +764,7 @@ def generate_source(interface: Interface, header_basename: str) -> str:
             lines.append("    if (req == NULL) {")
             lines.append("        return CS_INVALIDARG;")
             lines.append("    }")
+            lines.extend(_cap_checks(op.in_fields, "req", "    "))
             lines.extend(_shared_checks(op.in_fields, "req", "    "))
             lines.append(
                 f"    return ipc_call_oneway(cap, {upper}_OP_{op_upper}, req, "
@@ -756,6 +778,7 @@ def generate_source(interface: Interface, header_basename: str) -> str:
             lines.append("    if (req == NULL || rep == NULL) {")
             lines.append("        return CS_INVALIDARG;")
             lines.append("    }")
+            lines.extend(_cap_checks(op.in_fields, "req", "    "))
             lines.extend(_shared_checks(op.in_fields, "req", "    "))
             out_shared = _shared_checks(op.out_fields, "rep", "    ")
             if out_shared:
@@ -797,6 +820,8 @@ def generate_source(interface: Interface, header_basename: str) -> str:
             )
             lines.append("        return CS_INVALIDARG;")
             lines.append("    }")
+            lines.extend(_cap_checks(
+                op.in_fields, f"((const {req_t} *)req)", "    "))
             lines.extend(_shared_checks(
                 op.in_fields, f"((const {req_t} *)req)", "    "))
             lines.append(
@@ -814,10 +839,13 @@ def generate_source(interface: Interface, header_basename: str) -> str:
             )
             lines.append("        return CS_INVALIDARG;")
             lines.append("    }")
+            in_caps = _cap_checks(
+                op.in_fields, f"((const {req_t} *)req)", "    ")
             in_shared = _shared_checks(
                 op.in_fields, f"((const {req_t} *)req)", "    ")
             out_shared = _shared_checks(
                 op.out_fields, f"(({rep_t} *)rep)", "    ")
+            lines.extend(in_caps)
             lines.extend(in_shared)
             if out_shared:
                 lines.append(

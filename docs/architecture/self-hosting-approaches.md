@@ -355,21 +355,26 @@ capability-oriented dialect for the microkernel (implemented in
   using static per-core globals (`mp_tls_alloc` currently starts at offset 0).
 - **Address-space annotations:** `__user`, `__kernel`, `__shared`, `__dma`,
   `__mmio` are parsed as qualifiers and preserved in type metadata. Direct
-  dereference of `__user` pointers is rejected (copy-in/copy-out helpers must
-  be used); `__mmio` regions use the narrow
-  `__builtin_mmio_{read,write}{8,16,32,64}` intrinsics. Existing privileged
-  intrinsics (`__syscall`, port I/O, MSR, cli/sti, halt, pause, popcnt) are
-  unchanged.
+  dereference of `__user` pointers is rejected, implicit conversions between
+  address-space pointers are diagnosed, and explicit casts from an
+  address-space pointer to an ordinary pointer/integer are rejected; audited
+  extraction goes through `__builtin_addrspace_raw()`. `__mmio` regions use
+  the narrow `__builtin_mmio_{read,write}{8,16,32,64}` intrinsics. Existing
+  privileged intrinsics (`__syscall`, port I/O, MSR, cli/sti, halt, pause,
+  popcnt) are unchanged.
 - **IDL/SysIPC extensions:** `dispatchgen.py` accepts `cap` fields (mapped to
   `ipc_cap_t`), `oneway` operations (no reply struct; generated stubs call
   `ipc_call_oneway`; dispatch entry `rep_size = 0`), and `shared bytes`
   fields (mapped to bounded `ipc_shared_buf_t { cap, len, max_len }` with
   `len <= max_len`, IDL-bound, and non-invalid-cap checks in both generated
-  client stubs and server wrappers). SysIPC runtime APIs and generated client
-  stubs that return `cs_error`/capabilities are marked `MUST_CHECK` (host
-  compilers map this to `warn_unused_result`). `cap` fields are opaque
-  handles today: TinyCC type-checks them, but embedded-capability grant and
-  runtime validation are future work.
+  client stubs and server wrappers). Generated headers emit `_Static_assert`
+  checks for every request/reply struct's size and alignment, and `in cap`
+  fields are validated with `ipc_cap_is_valid()` before a handler runs.
+  SysIPC runtime APIs and generated client stubs that return
+  `cs_error`/capabilities are marked `MUST_CHECK` (host compilers map this to
+  `warn_unused_result`). `cap` fields remain opaque handles today: ownership
+  validation is implemented, while grant/translation/revocation semantics are
+  future work.
 - **Explicit freestanding module rules:** no libc, constructors/destructors,
   dynamic loader, RTTI/exceptions or ambient global registries; module entry
   and exports are explicit (`module_init` plus `__attribute__((entry))` /
