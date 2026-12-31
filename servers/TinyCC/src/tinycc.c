@@ -64,12 +64,18 @@ typedef struct type {
     int array_len; // -1 = incomplete
     member_t *members;
     int is_union;
+    int is_unsigned;
 } type_t;
 
-static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0, NULL, 0};
-static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0};
-static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0, NULL, 0};
-static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0};
+static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0, NULL, 0, 0};
+static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 0};
+static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 0};
+static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 0};
+static type_t ty_uchar_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1};
+static type_t ty_uint_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 1};
+static type_t ty_ulong_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 1};
+static type_t ty_short_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 0};
+static type_t ty_ushort_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 1};
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -1753,6 +1759,13 @@ static int add_string(cc_t *cc, const char *s, int len)
     return id;
 }
 
+static type_t *arith_type(type_t *a, type_t *b)
+{
+    if ((a && a->is_unsigned) || (b && b->is_unsigned))
+        return &ty_ulong_s;
+    return &ty_long_s;
+}
+
 static node_t *new_binary(cc_t *cc, node_kind_t kind, node_t *lhs, node_t *rhs, int line)
 {
     if (lhs == NULL || rhs == NULL)
@@ -1774,7 +1787,7 @@ static node_t *new_binary(cc_t *cc, node_kind_t kind, node_t *lhs, node_t *rhs, 
         else if (rp && is_intish(lt))
             n->ty = decay_type(cc, rt);
         else if (is_intish(lt) && is_intish(rt))
-            n->ty = &ty_long_s;
+            n->ty = arith_type(lt, rt);
         else {
             cc_error(cc, line, "invalid operands to +");
             return NULL;
@@ -1785,7 +1798,7 @@ static node_t *new_binary(cc_t *cc, node_kind_t kind, node_t *lhs, node_t *rhs, 
         else if (lp && rp)
             n->ty = &ty_long_s;
         else if (is_intish(lt) && is_intish(rt))
-            n->ty = &ty_long_s;
+            n->ty = arith_type(lt, rt);
         else {
             cc_error(cc, line, "invalid operands to -");
             return NULL;
@@ -1795,7 +1808,7 @@ static node_t *new_binary(cc_t *cc, node_kind_t kind, node_t *lhs, node_t *rhs, 
                kind == ND_LOGAND || kind == ND_LOGOR) {
         n->ty = &ty_int_s;
     } else {
-        n->ty = &ty_long_s;
+        n->ty = arith_type(lt, rt);
     }
     return n;
 }
@@ -2421,13 +2434,20 @@ static type_t *parse_base_type(cc_t *cc)
         if (consume_kw(cc, "short")) { is_short = true; continue; }
         break;
     }
-    (void)is_unsigned; (void)is_signed;
-    if (consume_kw(cc, "int")) return is_short ? &ty_int_s : &ty_int_s;
-    if (consume_kw(cc, "long")) { (void)consume_kw(cc, "long"); return &ty_long_s; }
-    if (consume_kw(cc, "char")) return &ty_char_s;
+    (void)is_signed;
+    if (consume_kw(cc, "int")) {
+        if (is_short) return is_unsigned ? &ty_ushort_s : &ty_short_s;
+        return is_unsigned ? &ty_uint_s : &ty_int_s;
+    }
+    if (consume_kw(cc, "long")) {
+        (void)consume_kw(cc, "long");
+        return is_unsigned ? &ty_ulong_s : &ty_long_s;
+    }
+    if (consume_kw(cc, "char")) return is_unsigned ? &ty_uchar_s : &ty_char_s;
     if (consume_kw(cc, "void")) return &ty_void_s;
-    if (is_unsigned || is_signed || is_short)
-        return is_short ? &ty_int_s : &ty_int_s;
+    if (is_short) return is_unsigned ? &ty_ushort_s : &ty_short_s;
+    if (is_unsigned || is_signed)
+        return is_unsigned ? &ty_uint_s : &ty_int_s;
 
     token_t *t = peek(cc);
     if (t->kind == TK_IDENT) {
@@ -3756,12 +3776,19 @@ static void emit_store_reg_rbp(cc_t *cc, int reg, int disp)
 static void emit_load_from_rax(cc_t *cc, type_t *ty)
 {
     size_t sz = ty ? ty->size : 8;
+    bool uns = ty && ty->is_unsigned;
     if (sz == 1) {
-        emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, 0xBE); emit8(cc, 0x00); // movsbq (%rax),%rax
+        emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, uns ? 0xB6 : 0xBE); emit8(cc, 0x00); // movzbq/movsbq
+    } else if (sz == 2) {
+        emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, uns ? 0xB7 : 0xBF); emit8(cc, 0x00); // movzwq/movswq
     } else if (sz == 4) {
-        emit8(cc, 0x48); emit8(cc, 0x63); emit8(cc, 0x00); // movslq (%rax),%rax
+        if (uns) {
+            emit8(cc, 0x8B); emit8(cc, 0x00); // mov eax,(%rax) zero-extends
+        } else {
+            emit8(cc, 0x48); emit8(cc, 0x63); emit8(cc, 0x00); // movslq
+        }
     } else {
-        emit8(cc, 0x48); emit8(cc, 0x8B); emit8(cc, 0x00); // mov (%rax),%rax
+        emit8(cc, 0x48); emit8(cc, 0x8B); emit8(cc, 0x00);
     }
 }
 
@@ -3770,6 +3797,8 @@ static void emit_store_rax_to_rcx(cc_t *cc, type_t *ty)
     size_t sz = ty ? ty->size : 8;
     if (sz == 1) {
         emit8(cc, 0x88); emit8(cc, 0x01); // mov %al,(%rcx)
+    } else if (sz == 2) {
+        emit8(cc, 0x66); emit8(cc, 0x89); emit8(cc, 0x01); // mov %ax,(%rcx)
     } else if (sz == 4) {
         emit8(cc, 0x89); emit8(cc, 0x01); // mov %eax,(%rcx)
     } else {
@@ -3862,17 +3891,28 @@ static void emit_binop(cc_t *cc, node_kind_t kind, type_t *lty, type_t *rty)
         emit8(cc, 0x48); emit8(cc, 0x29); emit8(cc, 0xC8);
         return;
     }
+    bool uns = (lty && lty->is_unsigned) || (rty && rty->is_unsigned);
     switch (kind) {
     case ND_MUL:
         emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, 0xAF); emit8(cc, 0xC1); // imul rcx, rax
         break;
     case ND_DIV:
-        emit8(cc, 0x48); emit8(cc, 0x99); // cqo
-        emit8(cc, 0x48); emit8(cc, 0xF7); emit8(cc, 0xF9); // idiv rcx
+        if (uns) {
+            emit8(cc, 0x31); emit8(cc, 0xD2); // xor edx,edx
+            emit8(cc, 0x48); emit8(cc, 0xF7); emit8(cc, 0xF1); // div rcx
+        } else {
+            emit8(cc, 0x48); emit8(cc, 0x99); // cqo
+            emit8(cc, 0x48); emit8(cc, 0xF7); emit8(cc, 0xF9); // idiv rcx
+        }
         break;
     case ND_MOD:
-        emit8(cc, 0x48); emit8(cc, 0x99);
-        emit8(cc, 0x48); emit8(cc, 0xF7); emit8(cc, 0xF9);
+        if (uns) {
+            emit8(cc, 0x31); emit8(cc, 0xD2);
+            emit8(cc, 0x48); emit8(cc, 0xF7); emit8(cc, 0xF1);
+        } else {
+            emit8(cc, 0x48); emit8(cc, 0x99);
+            emit8(cc, 0x48); emit8(cc, 0xF7); emit8(cc, 0xF9);
+        }
         emit_mov_rdx_rax(cc);
         break;
     case ND_BITAND:
@@ -3888,7 +3928,7 @@ static void emit_binop(cc_t *cc, node_kind_t kind, type_t *lty, type_t *rty)
         emit8(cc, 0x48); emit8(cc, 0xD3); emit8(cc, 0xE0); // shl rax, cl
         break;
     case ND_SHR:
-        emit8(cc, 0x48); emit8(cc, 0xD3); emit8(cc, 0xF8); // sar rax, cl
+        emit8(cc, 0x48); emit8(cc, 0xD3); emit8(cc, uns ? 0xE8 : 0xF8); // shr/sar rax, cl
         break;
     default:
         break;
@@ -4004,10 +4044,17 @@ static void gen_expr(cc_t *cc, node_t *n)
     case ND_CAST:
         gen_expr(cc, n->lhs);
         if (n->ty != NULL) {
+            bool uns = n->ty->is_unsigned != 0;
             if (n->ty->size == 1) {
-                emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, 0xBE); emit8(cc, 0xC0); // movsbq al,rax
+                emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, uns ? 0xB6 : 0xBE); emit8(cc, 0xC0); // movzbq/movsbq al,rax
+            } else if (n->ty->size == 2) {
+                emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, uns ? 0xB7 : 0xBF); emit8(cc, 0xC0); // movzwq/movswq ax,rax
             } else if (n->ty->size == 4) {
-                emit8(cc, 0x48); emit8(cc, 0x63); emit8(cc, 0xC0); // movslq eax,rax
+                if (uns) {
+                    emit8(cc, 0x89); emit8(cc, 0xC0); // mov eax,eax zero-extends
+                } else {
+                    emit8(cc, 0x48); emit8(cc, 0x63); emit8(cc, 0xC0); // movslq eax,rax
+                }
             }
         }
         return;
@@ -4081,12 +4128,14 @@ static void gen_expr(cc_t *cc, node_t *n)
         emit_mov_rcx_rax(cc);
         emit_pop_rax(cc);
         emit8(cc, 0x48); emit8(cc, 0x39); emit8(cc, 0xC8); // cmp rax, rcx
+        bool uns = (n->lhs->ty && n->lhs->ty->is_unsigned) ||
+                   (n->rhs->ty && n->rhs->ty->is_unsigned);
         uint8_t code = 0x94;
         if (n->kind == ND_NE) code = 0x95;
-        else if (n->kind == ND_LT) code = 0x9C;
-        else if (n->kind == ND_LE) code = 0x9E;
-        else if (n->kind == ND_GT) code = 0x9F;
-        else if (n->kind == ND_GE) code = 0x9D;
+        else if (n->kind == ND_LT) code = uns ? 0x92 : 0x9C;
+        else if (n->kind == ND_LE) code = uns ? 0x96 : 0x9E;
+        else if (n->kind == ND_GT) code = uns ? 0x97 : 0x9F;
+        else if (n->kind == ND_GE) code = uns ? 0x93 : 0x9D;
         emit8(cc, 0x0F); emit8(cc, code); emit8(cc, 0xC0); // setcc al
         emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, 0xB6); emit8(cc, 0xC0);
         return;

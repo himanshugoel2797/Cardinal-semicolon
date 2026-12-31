@@ -27,16 +27,16 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,010 lines C (`servers/TinyCC/src/tinycc.c`) | 107.2 KiB | Parses a practical C subset (structs, typedefs, enums, switch, goto, function pointers, initializers, static locals, function-like macros/conditionals/includes), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 15 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,059 lines C (`servers/TinyCC/src/tinycc.c`) | 109.5 KiB | Parses a practical C subset (structs, typedefs, enums, switch, goto, function pointers, initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 17 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 626 lines C (`servers/Forth/src/forth.c`) | 19.2 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output | 5 |
 
-For scale: these three implementations together are ~7,100 lines of C and
-~163 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~7,130 lines of C and
+~165 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **174 tests, 0 failed** under KVM and TCG.
+the suite is **176 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -51,9 +51,9 @@ machine-code emitter and its own ELF writer. It deliberately has **no
 assembler, no linker, no external headers, and no libc dependency**:
 
 - Lexer + parser for a practical C subset.
-- Type system: `char` (1), `int` (4), `long`/`long long` (8), `void`, pointers,
-  multi-dimensional arrays, `struct`/`union`, `typedef`, `enum`, function
-  pointer types.
+- Type system: `char` (1), `short` (2), `int` (4), `long`/`long long` (8),
+  signed/unsigned variants, `void`, pointers, multi-dimensional arrays,
+  `struct`/`union`, `typedef`, `enum`, function pointer types.
 - Globals (constant, string, and brace initializer lists), string literals,
   local variables/arrays/structs, functions with up to 6 SysV register
   arguments, function pointers/indirect calls.
@@ -94,7 +94,7 @@ globals.
 
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases (15) compile on-device and execute the emitted native
+`TinyCC.*` SysTest cases (17) compile on-device and execute the emitted native
 code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
@@ -125,6 +125,9 @@ code:
 - `includes`: virtual `#include "..."`/`<...>` resolver callback with nested
   include, macro sharing across headers and execution of the resulting program
   (-> 16), plus missing-include error.
+- `unsigned_semantics`: unsigned compare/div/mod/right-shift, zero-extension of
+  `unsigned char`/`int` casts and loads -> 31.
+- `short_types`: 16-bit signed/unsigned loads/stores/casts and `sizeof(short)` -> 31.
 - `user_task_executes_compiled_elf`: compiles a prime-summation program
   (structs, loops, recursion-free helpers, switch, global pointer, `__syscall`)
   on-device, maps a result page into a fresh `task_permissions_none` address
@@ -139,6 +142,8 @@ code:
 This is intentionally a subset, not C11: no floating point, no variadic
 calls/macros, no token pasting/stringize, no bitfields, no designated
 initializers, no compound literals, and only up to 6 arguments/parameters.
+Unsigned arithmetic is evaluated in 64-bit cells (no strict 32-bit wrap on
+intermediate expressions), though loads/stores/casts truncate/zero-extend.
 `#include` is resolved before preprocessing (so an include inside an inactive
 `#if 0` block is still resolved), and there is no OS filesystem integration yet.
 Globals need constant/string/list initializers; forward global types are assumed
@@ -352,4 +357,4 @@ cmake --build build --target image test-image
 ./scripts/run-tests-qemu.sh
 ```
 
-Expected in-OS result: `[SysTest] ============ 174 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 176 tests, 0 failed ============`.

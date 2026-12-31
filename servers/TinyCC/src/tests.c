@@ -502,6 +502,46 @@ static void test_includes(test_ctx_t *ctx)
     tinycc_result_free(&res);
 }
 
+static void test_unsigned_semantics(test_ctx_t *ctx)
+{
+    const char *src =
+        "int main() {\n"
+        "  unsigned int a = 4000000000;\n"
+        "  int s = -1;\n"
+        "  int r = 0;\n"
+        "  if ((unsigned int)s > 5) r += 1;\n"
+        "  if (a / 1000000 == 4000) r += 2;\n"
+        "  if ((a >> 24) == 238) r += 4;\n"
+        "  if ((unsigned char)300 == 44) r += 8;\n"
+        "  if (((unsigned int)-1 >> 1) == 2147483647) r += 16;\n"
+        "  return r;\n"
+        "}\n";
+    // 1 + 2 + 4 + 8 + 16 = 31
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 31);
+}
+
+static void test_short_types(test_ctx_t *ctx)
+{
+    const char *src =
+        "int main() {\n"
+        "  short sh = -2;\n"
+        "  unsigned short ush = 65535;\n"
+        "  int r = 0;\n"
+        "  if (sh == -2) r += 1;\n"
+        "  if (ush == 65535) r += 2;\n"
+        "  if (sizeof(short) == 2) r += 4;\n"
+        "  if (ush > 5) r += 8;\n"
+        "  if ((short)70000 == 4464) r += 16;\n"
+        "  return r;\n"
+        "}\n";
+    // 1 + 2 + 4 + 8 + 16 = 31
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 31);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -603,6 +643,8 @@ void tinycc_register_tests(void)
         {"static_locals", test_static_locals, TEST_RUN_INLINE},
         {"goto_labels", test_goto_labels, TEST_RUN_INLINE},
         {"includes", test_includes, TEST_RUN_INLINE},
+        {"unsigned_semantics", test_unsigned_semantics, TEST_RUN_INLINE},
+        {"short_types", test_short_types, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };
