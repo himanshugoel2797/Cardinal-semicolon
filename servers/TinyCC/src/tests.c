@@ -406,6 +406,21 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(fmacro, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 45);
 
+    const char *vmacro =
+        "#define APPLY2(f, a, ...) f(a, __VA_ARGS__)\n"
+        "#define FIRST(...) __VA_ARGS__\n"
+        "#define PICK(x, ...) (x)\n"
+        "int add2(int a, int b) { return a + b; }\n"
+        "int add3(int a, int b, int c) { return a + b + c; }\n"
+        "int main() {\n"
+        "  int r = APPLY2(add2, 2, 3) + APPLY2(add3, 1, 2, 3);\n"
+        "  r += FIRST(4 + 5) + PICK(7);\n"
+        "  return r;\n"
+        "}\n";
+    // 5 + 6 + 9 + 7 = 27
+    TEST_CHECK_EQ_U(ctx, compile_and_call(vmacro, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 27);
+
     const char *noninvoke =
         "#define F(x) ((x) + 1)\n"
         "int main() { int F = 5; return F; }\n";

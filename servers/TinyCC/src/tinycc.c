@@ -31,6 +31,7 @@ typedef struct macro {
     char *params[8];
     int nparams;
     int is_func;
+    int is_variadic;
     struct macro *next;
 } macro_t;
 
@@ -546,19 +547,21 @@ static int define_macro(cc_t *cc, const char *name, const char *body, int line)
     m->body = arena_strndup(cc, body, (int)strlen(body));
     if (m->body == NULL) return -1;
     m->is_func = 0;
+    m->is_variadic = 0;
     m->nparams = 0;
     (void)line;
     return 0;
 }
 
 static int define_func_macro(cc_t *cc, const char *name, char params[][64],
-                             int nparams, const char *body, int line)
+                             int nparams, int is_variadic, const char *body, int line)
 {
     macro_t *m = get_macro_slot(cc, name);
     if (m == NULL) return -1;
     m->body = arena_strndup(cc, body, (int)strlen(body));
     if (m->body == NULL) return -1;
     m->is_func = 1;
+    m->is_variadic = is_variadic;
     m->nparams = nparams;
     for (int i = 0; i < nparams; i++) {
         m->params[i] = arena_strndup(cc, params[i], (int)strlen(params[i]));
@@ -641,8 +644,8 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                     continue;
                 }
                 j++; // '('
-                const char *astart[8];
-                const char *aend[8];
+                const char *astart[16];
+                const char *aend[16];
                 int nargs = 0;
                 bool saw_any = false;
                 int paren = 1;
@@ -671,7 +674,7 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                         if (paren == 0) {
                             const char *ae = s + j;
                             while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
-                            if (nargs < 8) { astart[nargs] = arg_s; aend[nargs] = ae; nargs++; }
+                            if (nargs < 16) { astart[nargs] = arg_s; aend[nargs] = ae; nargs++; }
                             j++;
                             break;
                         }
@@ -681,7 +684,7 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                     if (c == ',' && paren == 1) {
                         const char *ae = s + j;
                         while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
-                        if (nargs < 8) { astart[nargs] = arg_s; aend[nargs] = ae; nargs++; }
+                        if (nargs < 16) { astart[nargs] = arg_s; aend[nargs] = ae; nargs++; }
                         else { cc_error(cc, 0, "too many macro arguments"); return -1; }
                         j++;
                         arg_s = s + j;
@@ -700,9 +703,20 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                     astart[0] = aend[0];
                     nargs = 0;
                 }
-                if (nargs != m->nparams) {
+                if (m->is_variadic) {
+                    if (nargs < m->nparams) {
+                        cc_error(cc, 0, "too few macro arguments");
+                        return -1;
+                    }
+                } else if (nargs != m->nparams) {
                     cc_error(cc, 0, "wrong number of macro arguments");
                     return -1;
+                }
+                const char *va_s = NULL;
+                const char *va_e = NULL;
+                if (m->is_variadic && nargs > m->nparams) {
+                    va_s = astart[m->nparams];
+                    va_e = aend[nargs - 1];
                 }
                 // Substitute params in the macro body.
                 sbuf_t sub;
@@ -739,6 +753,12 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                         if (found >= 0) {
                             if (sb_putn(&sub, astart[found], (size_t)(aend[found] - astart[found])) != 0) {
                                 free(sub.buf); return -1;
+                            }
+                        } else if (m->is_variadic && strcmp(pname, "__VA_ARGS__") == 0) {
+                            if (va_s != NULL && va_e != NULL && va_e > va_s) {
+                                if (sb_putn(&sub, va_s, (size_t)(va_e - va_s)) != 0) {
+                                    free(sub.buf); return -1;
+                                }
                             }
                         } else {
                             if (sb_putn(&sub, b + bs, bi - bs) != 0) { free(sub.buf); return -1; }
@@ -1303,12 +1323,21 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                 char params[8][64];
                 int nparams = 0;
                 bool is_func_macro = false;
+                bool is_variadic = false;
                 if (q < line_end && *q == '(') {
                     is_func_macro = true;
                     q++;
                     for (;;) {
                         while (q < line_end && (*q == ' ' || *q == '\t')) q++;
                         if (q < line_end && *q == ')') { q++; break; }
+                        if (q + 3 <= line_end && strncmp(q, "...", 3) == 0) {
+                            is_variadic = true;
+                            q += 3;
+                            while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                            if (q < line_end && *q == ')') { q++; break; }
+                            cc_error(cc, (*line_no), "bad variadic macro parameter list");
+                            return -1;
+                        }
                         const char *ps = q;
                         while (q < line_end && is_ident_char((unsigned char)*q)) q++;
                         if (q == ps || nparams >= 8) {
@@ -1337,7 +1366,7 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                 if (bl > 255) bl = 255;
                 for (int i = 0; i < bl; i++) body[i] = bs[i];
                 body[bl] = 0;
-                int dr = is_func_macro ? define_func_macro(cc, name, params, nparams, body, (*line_no))
+                int dr = is_func_macro ? define_func_macro(cc, name, params, nparams, is_variadic, body, (*line_no))
                                        : define_macro(cc, name, body, (*line_no));
                 if (dr != 0) {
                     
