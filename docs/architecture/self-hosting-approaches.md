@@ -27,7 +27,7 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 6,481 lines C (`servers/TinyCC/src/tinycc.c`) + 291 lines selfhost runtime/driver/probe | 123.4 KiB compiler-core `.text` (module includes embedded bootstrap/kernel source) | Parses a practical C subset (structs/unions/bitfields/packed structs/flexible array members/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like/variadic macros, `#`/`##`, `#if` expressions, `#include`/`#pragma once`, `_Bool`/unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, `_Generic`, `__builtin_offsetof`/`__builtin_expect`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task; **on-device two-stage bootstrap**: stage-1 compiles stage-2, stage-2 compiles stage-3, stage-3 compiles a probe program; **kernel C compilation**: compiles the real `kernel/src` + `platform/x86_64/pc` + `common/src` amalgamation on-device with OS headers, intrinsics and `.bss` | 32 |
+| A. Tiny native C compiler | `TinyCC.celf` | 6,481 lines C (`servers/TinyCC/src/tinycc.c`) + 303 lines image linker + 291 lines selfhost runtime/driver/probe | 123.4 KiB compiler-core `.text` (module includes embedded bootstrap/kernel source) | Parses a practical C subset (structs/unions/bitfields/packed structs/flexible array members/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like/variadic macros, `#`/`##`, `#if` expressions, `#include`/`#pragma once`, `_Bool`/unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, `_Generic`, `__builtin_offsetof`/`__builtin_expect`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task; **on-device two-stage bootstrap**: stage-1 compiles stage-2, stage-2 compiles stage-3, stage-3 compiles a probe program; **kernel compilation + boot image**: compiles the real `kernel/src` + `platform/x86_64/pc` + `common/src` amalgamation on-device with OS headers, intrinsics and `.bss`, and builds a bootable ELF image; a TinyCC-built kernel image boots the full OS and passes the in-OS test suite | 32 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 830 lines C (`servers/Forth/src/forth.c` + `main.c`) | 22.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, stack words (`2dup`/`2drop`/`2swap`/`pick`), memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
@@ -214,7 +214,9 @@ code:
   headers on-device. It verifies ELF symbols (`main`, `elf_load`,
   `ParseAndSaveBootInformation`, `bootstrap_malloc`, `memset`, `itoa`) and
   checks that the 128 MiB `bootstrap_alloc_area` lands in a compact `.bss`
-  section rather than bloating the ELF file.
+  section rather than bloating the ELF file. It then runs the shared kernel
+  image linker to emit a bootable ELF image and verifies its entry point,
+  program-header count, patched main address and `.bss` end symbol.
 - `selfhost_bootstrap`: compiles the embedded stage-2 compiler source on-device
   with stage-1, maps its heap/output regions, loads and runs stage-2 as a
   `task_permissions_none` ring-3 task. Stage-2 compiles the embedded compiler
@@ -263,15 +265,45 @@ stage's source without an embedded blob, and an optional relocatable
 object/linker path for separate compilation. Whole-program compilation and
 direct ELF emission already avoid needing an assembler/linker.
 
-Kernel C now compiles on-device, but a **bootable TinyCC-built kernel image**
-is the next milestone: the current boot image still links host-built
-`boot.S`/`trampoline.S` with lld and places `main`/trampoline symbols via the
-linker script. TinyCC needs section-attribute placement (`.entry_point`,
-`.tramp_handler`, `.tramp_handler_code`), external/linker-symbol resolution, and
-ELF program headers or a tiny on-device image linker to replace that final
-assembly/link step. The kernel C dialect work above is the prerequisite; the
-remaining work is image layout and boot assembly integration, not C language
-coverage.
+### Kernel image linking and boot (verified)
+
+`servers/TinyCC/src/kernel_image.c` is a tiny image linker shared by the
+on-device test and the host build tool. It takes the TinyCC-compiled kernel
+result plus the small boot/trampoline assembly blobs and emits an ELF64 image
+with:
+
+- six loadable program headers (boot code/stack at `0x100000`, trampoline code
+  at `0xf000`, trampoline stack at `0x10000`, kernel `.text` at
+  `0xffffffff80200000`, `.data` and a NOBITS `.bss` segment);
+- `.symtab`/`.strtab` built from TinyCC's result symbols, with kernel weak
+  symbols marked `STB_WEAK` so module overrides (e.g. SysMemory's `malloc`)
+  work;
+- patches for the boot stub's `main` jump, the trampoline's `tramp_stack` and
+  `smp_bootstrap` absolute references, and the `tinycc_kernel_end_phys`
+  sentinel used by the TinyCC branch of `multiboot2.c`;
+- correct section headers for GRUB and the kernel's own symbol/ELF loader.
+
+`scripts/gen-tinycc-boot-blobs.py` extracts the 411-byte `.multiboot` boot blob
+and 238-byte `.trampoline_code` blob from the normal boot-linked kernel ELF at
+build time. The on-device `kernel_compile` test embeds them and builds the image
+in memory; the host tool `utils/tinycc_kernel_image` uses the same
+`kernel_image.c` to produce `build/kernel/kernel-tinycc.bin`:
+
+```sh
+cmake --build build --target tinycc-kernel-image
+# or: ./scripts/build-tinycc-kernel.sh
+```
+
+A QEMU boot of an ISO with `build/kernel/kernel-tinycc.bin` replacing
+`kernel.bin` boots the full OS and passes the complete in-OS suite
+(**191 tests, 0 failed**). The kernel C is compiled by TinyCC; only the tiny
+boot/trampoline assembly stubs are still host-assembled and embedded as blobs.
+
+Remaining work for a fully self-sustaining toolchain: filesystem-backed
+headers/sources (CoreStorage/cardfs) so each stage can read the previous
+stage's source without an embedded blob, an on-device assembler for the boot
+stubs if even those should not be host-prebuilt, and an optional relocatable
+object/linker path for separate compilation.
 
 ---
 
@@ -445,10 +477,10 @@ observable output:
 These are complementary, not mutually exclusive:
 
 - Keep host Clang/lld for kernel, core servers and drivers (build-time only).
-- Use **TinyCC** as the primary on-device native path for user programs and
-  optional modules; it is the only approach here that produces native ELF with
-  no host compiler and now completes an on-device two-stage self-compilation
-  bootstrap.
+- Use **TinyCC** as the primary on-device native path for user programs,
+  optional modules, and kernel C; it produces native ELF with no host compiler,
+  completes an on-device two-stage self-compilation bootstrap, and builds a
+  bootable kernel image from TinyCC-compiled kernel C.
 - Use **WasmVM** for portable/sandboxed applications and as a safe execution
   target when a native compiler is not desired; it leverages the existing host
   Clang with only ~31 KiB of trusted interpreter code in the OS.
@@ -457,8 +489,9 @@ These are complementary, not mutually exclusive:
   extensible runtime at ~20 KiB.
 
 If the goal is specifically "OS builds its own C code on-device with no GCC/
-Clang port", pursue TinyCC; its on-device bootstrap already works, with
-filesystem-backed sources and broader C coverage as the next steps. If the
+Clang port", pursue TinyCC; its on-device bootstrap and bootable TinyCC-built
+kernel image already work, with filesystem-backed sources and broader C
+coverage as the next steps. If the
 goal is "run C-authored apps on-device with minimal trusted code and maximum
 portability", pursue WasmVM.
 
@@ -473,6 +506,9 @@ python3 tools/dispatchgen/tests/test_dispatchgen.py
 source ./scripts/devenv/activate.sh
 ./scripts/build.sh
 cmake --build build --target image test-image
+
+# Build a bootable kernel image whose C is compiled by TinyCC
+cmake --build build --target tinycc-kernel-image
 
 # QEMU KVM (or ACCEL=tcg on machines without KVM)
 ./scripts/run-tests-qemu.sh

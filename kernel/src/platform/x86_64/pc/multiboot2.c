@@ -25,10 +25,16 @@ typedef struct multiboot_tag_new_acpi multiboot_tag_new_acpi;
 typedef struct multiboot_tag_elf_sections multiboot_tag_elf_sections;
 typedef struct multiboot_tag_module multiboot_tag_module;
 
+#ifdef __TINYC__
+// TinyCC-built kernel images are laid out by the in-tree image builder; it
+// patches this sentinel with the end of .bss (physical address).
+uint64_t tinycc_kernel_end_phys = 0x1111111111111111ULL;
+#else
 extern uint64_t _region_kernel_start_, _region_kernel_end_,
        _bootstrap_region_start, _bootstrap_region_end,
        _trampoline_region_start, _trampoline_region_end;
 extern uint64_t KERNEL_VADDR;
+#endif
 
 static uint64_t kernel_start_phys, kernel_end_phys;
 
@@ -40,8 +46,13 @@ void ParseAndSaveBootInformation(void *boot_info, uint32_t magic) {
     if (boot_info == NULL)
         PANIC("Multiboot2 boot information is NULL.");
 
+#ifdef __TINYC__
+    kernel_start_phys = 0x200000UL;
+    kernel_end_phys = tinycc_kernel_end_phys;
+#else
     kernel_start_phys = (uint64_t)(&_region_kernel_start_);
     kernel_end_phys = (uint64_t)(&_region_kernel_end_);
+#endif
 
     uint8_t *hdr_8 = (uint8_t *)boot_info;
     uint32_t total_size = *(uint32_t *)boot_info;

@@ -16,6 +16,8 @@
 #include "tinycc_selfhost.h"
 #include "tinycc_selfhost_generated.h"
 #include "tinycc_kernel_generated.h"
+#include "tinycc_kernel_image.h"
+#include "tinycc_boot_blobs_generated.h"
 #include "SysTest/test.h"
 #include "SysTaskMgr/task.h"
 #include "SysVirtualMemory/vmem.h"
@@ -1127,6 +1129,29 @@ static void test_kernel_compile(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, size, 128UL * 1024 * 1024);
     TEST_CHECK(ctx, addr >= res.bss_addr &&
                     addr + size <= res.bss_addr + res.bss_len);
+
+    uint8_t *image = NULL;
+    size_t image_len = 0;
+    tinycc_kernel_image_info_t info;
+    TEST_CHECK_EQ_U(ctx, tinycc_kernel_image_build(
+                            &res, tinycc_boot_blob, TINYCC_BOOT_BLOB_LEN,
+                            tinycc_tramp_blob, TINYCC_TRAMP_BLOB_LEN,
+                            &image, &image_len, &info), 0);
+    if (image != NULL) {
+        uint64_t main_addr = 0;
+        TEST_CHECK_EQ_U(ctx, tinycc_find_symbol(&res, "main", &main_addr, NULL, NULL), 0);
+        TEST_CHECK_EQ_U(ctx, info.entry, 0x10002eUL);
+        TEST_CHECK_EQ_U(ctx, info.main_addr, main_addr);
+        TEST_CHECK_EQ_U(ctx, info.kernel_end_phys,
+                        res.bss_addr + res.bss_len - 0xFFFFFFFF80000000ULL);
+        TEST_CHECK(ctx, image_len > 0 && image_len < 1024UL * 1024);
+        TEST_CHECK_EQ_U(ctx, image[0], 0x7f);
+        TEST_CHECK_EQ_U(ctx, image[1], 'E');
+        TEST_CHECK_EQ_U(ctx, image[2], 'L');
+        TEST_CHECK_EQ_U(ctx, image[3], 'F');
+        TEST_CHECK_EQ_U(ctx, (uint64_t)image[56] | ((uint64_t)image[57] << 8), 6);
+        free(image);
+    }
     tinycc_result_free(&res);
 }
 
