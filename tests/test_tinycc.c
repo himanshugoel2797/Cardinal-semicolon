@@ -90,6 +90,25 @@ void test_tinycc(void)
     }
     tinycc_result_free(&res);
 
+    const char *advanced =
+        "#define CAT(a, b) a ## b\n"
+        "#define STR(x) #x\n"
+        "#define LOG(f, ...) f(__VA_ARGS__)\n"
+        "_Bool gb = 7;\n"
+        "struct BF { unsigned a : 3; };\n"
+        "int add2(int a, int b) { return a + b; }\n"
+        "int main() {\n"
+        "  int CAT(var, 1) = LOG(add2, 2, 3);\n"
+        "  return var1 + __builtin_expect(gb, 1) + (int)(long)STR(x)[0]\n"
+        "       + __builtin_offsetof(struct BF, a) + __LINE__;\n"
+        "}\n";
+    CHECK_EQ_U(tinycc_compile(advanced, &res), 0);
+    if (res.elf != NULL) {
+        uint64_t addr = 0;
+        CHECK_EQ_U(tinycc_find_symbol(&res, "main", &addr, NULL, NULL), 0);
+    }
+    tinycc_result_free(&res);
+
     CHECK(tinycc_compile_ex("#include \"nope.h\"\nint main(){return 0;}\n",
                             0x400000ULL, host_include, NULL, &res) != 0);
     CHECK(res.err[0] != 0);
