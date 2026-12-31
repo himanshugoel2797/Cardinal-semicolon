@@ -16,6 +16,9 @@ LOAD:./usb_hub.celf
 LOAD:./usb_serial.celf
 LOAD:./CoreDriver.celf
 CALL:coredisplay_postinit
+LOAD:./TinyCC.celf
+LOAD:./WasmVM.celf
+LOAD:./Forth.celf
 #USER:./mana.celf
 CALL:task_release_aps
 CALL:test_run_all

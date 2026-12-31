@@ -1,0 +1,269 @@
+// Copyright (c) 2026 Himanshu Goel
+// MIT License
+//
+// In-OS tests for TinyCC: compile C-subset programs on-device, execute the
+// emitted native code (mapped into the kernel's executable vmalloc range) and
+// validate the emitted ELF image with the real user_elf_load().
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <types.h>
+
+#include "tinycc.h"
+#include "SysTest/test.h"
+#include "SysTaskMgr/task.h"
+#include "SysVirtualMemory/vmem.h"
+#include "SysPhysicalMemory/phys_mem.h"
+
+extern int user_elf_load(cs_id task_id, void *elf, size_t elf_len,
+                         void (**entry_point)(void *));
+
+#define EXEC_REGION (64u * 1024u)
+#define MAX_MAP_PAGES 64
+
+typedef struct {
+    uint64_t va;
+    uintptr_t phys;
+    bool used;
+} map_rec_t;
+
+static void unmap_recs(map_rec_t *recs, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (!recs[i].used)
+            continue;
+        vmem_unmap(NULL, (intptr_t)recs[i].va, 4096);
+        vmem_shootdown((intptr_t)recs[i].va, 4096, -1);
+        physmem_free(recs[i].phys, 4096);
+        recs[i].used = false;
+    }
+}
+
+// Map [addr, addr+len) as kernel RWX pages and copy src there.
+static int map_and_copy(map_rec_t *recs, int *nrec, uint64_t addr,
+                        const uint8_t *src, size_t len)
+{
+    uint64_t start = addr & ~(uint64_t)4095;
+    uint64_t end = (addr + len + 4095) & ~(uint64_t)4095;
+    for (uint64_t va = start; va < end; va += 4096) {
+        if (*nrec >= MAX_MAP_PAGES)
+            return -1;
+        uintptr_t phys = physmem_alloc(0, 0,
+            physmem_alloc_flags_data | physmem_alloc_flags_zero, 4096);
+        if (phys == PHYSMEM_NO_ALLOC)
+            return -1;
+        cs_error err = vmem_map(NULL, (intptr_t)va, (intptr_t)phys, 4096,
+                                vmem_flags_kernel | vmem_flags_rw |
+                                vmem_flags_exec | vmem_flags_cachewriteback, 0);
+        if (err != CS_OK) {
+            physmem_free(phys, 4096);
+            return -1;
+        }
+        recs[*nrec].va = va;
+        recs[*nrec].phys = phys;
+        recs[*nrec].used = true;
+        (*nrec)++;
+    }
+    if (len > 0)
+        memcpy((void *)(uintptr_t)addr, src, len);
+    return 0;
+}
+
+// Compile src for kernel execution at a vmalloc base, call symbol with 0-2
+// args, return its result. Returns 0 on success.
+static int compile_and_call(const char *src, const char *sym, long a1, long a2,
+                            long *out)
+{
+    intptr_t base = vmem_vmalloc(EXEC_REGION);
+    tinycc_result_t res;
+    if (tinycc_compile_at(src, (uint64_t)base, &res) != 0) {
+        DEBUG_PRINT("[TinyCC] compile failed: ");
+        DEBUG_PRINT(res.err);
+        DEBUG_PRINT("\r\n");
+        tinycc_result_free(&res);
+        return -1;
+    }
+    uint64_t fn = 0;
+    if (tinycc_find_symbol(&res, sym, &fn, NULL, NULL) != 0) {
+        tinycc_result_free(&res);
+        vmem_vfree(base, EXEC_REGION);
+        return -1;
+    }
+
+    map_rec_t recs[MAX_MAP_PAGES];
+    memset(recs, 0, sizeof(recs));
+    int nrec = 0;
+    int rc = -1;
+    if (map_and_copy(recs, &nrec, res.text_addr, res.text, res.text_len) != 0)
+        goto done;
+    if (map_and_copy(recs, &nrec, res.data_addr, res.data, res.data_len) != 0)
+        goto done;
+
+    long (*f)(long, long) = (long (*)(long, long))(uintptr_t)fn;
+    *out = f(a1, a2);
+    rc = 0;
+
+done:
+    unmap_recs(recs, nrec);
+    tinycc_result_free(&res);
+    vmem_vfree(base, EXEC_REGION);
+    return rc;
+}
+
+static void test_add_main(test_ctx_t *ctx)
+{
+    const char *src =
+        "int add(int a, int b) { return a + b; }\n"
+        "int main() { return add(40, 2); }\n";
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 42);
+}
+
+static void test_recursion_loop_globals(test_ctx_t *ctx)
+{
+    const char *src =
+        "int g;\n"
+        "int fib(int n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\n"
+        "int sum(int n) { int s = 0; for (int i = 1; i <= n; i++) { s += i; } return s; }\n"
+        "int main() { g = 7; return fib(10) + sum(10) + g; }\n";
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 55 + 55 + 7);
+}
+
+static void test_arrays_pointers_strings(test_ctx_t *ctx)
+{
+    const char *src =
+        "char msg[] = \"cardinal\";\n"
+        "int arr[4];\n"
+        "int main() {\n"
+        "  int i;\n"
+        "  int s = 0;\n"
+        "  for (i = 0; i < 4; i++) arr[i] = i * i;\n"
+        "  for (i = 0; i < 4; i++) s += arr[i];\n"
+        "  char *p = msg;\n"
+        "  while (*p) { s += *p; p++; }\n"
+        "  return s;\n"
+        "}\n";
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 14 + 830);
+}
+
+static void test_control_flow_ops(test_ctx_t *ctx)
+{
+    const char *src =
+        "int f(int x) {\n"
+        "  int s = 0; int i = 0;\n"
+        "  while (i < 10) {\n"
+        "    i++;\n"
+        "    if (i % 2 == 0) continue;\n"
+        "    if (i > 7) break;\n"
+        "    s += i;\n"
+        "  }\n"
+        "  int z = 0;\n"
+        "  int t = (x > 0) ? x : -x;\n"
+        "  int b = (1 << 4) + (255 >> 2) + (5 & 3) + (5 | 2) + (5 ^ 1);\n"
+        "  int l = !0 + (z && f(1)) + (1 || f(1));\n"
+        "  return s + t + b + l;\n"
+        "}\n"
+        "int main() { return f(-3); }\n";
+    // s = 1+3+5+7 = 16; t=3; b=16+63+1+7+4=91; l=1+0+1=2 => 112
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 112);
+}
+
+static void test_increment_char_cast(test_ctx_t *ctx)
+{
+    const char *src =
+        "char buf[8];\n"
+        "int main() {\n"
+        "  int i = 0;\n"
+        "  char c = 'A';\n"
+        "  buf[i++] = c;\n"
+        "  buf[i++] = c + 1;\n"
+        "  buf[i] = 0;\n"
+        "  int n = 0; char *p = buf; while (*p) { n++; p++; }\n"
+        "  int a = 5; int b = a++; int d = ++a;\n"
+        "  return n + b + d + (buf[0] == 'A') + (buf[1] == 'B');\n"
+        "}\n";
+    // n=2, b=5, d=7, buf checks 1+1 => 16
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, (uint64_t)r, 16);
+}
+
+static void test_elf_loader_accepts_image(test_ctx_t *ctx)
+{
+    const char *src =
+        "int val = 123;\n"
+        "char s[] = \"hi\";\n"
+        "int main() { return val + s[0]; }\n";
+    tinycc_result_t res;
+    TEST_CHECK_EQ_U(ctx, tinycc_compile(src, &res), 0);
+    if (res.elf == NULL) {
+        tinycc_result_free(&res);
+        return;
+    }
+    TEST_CHECK(ctx, res.entry != 0);
+    TEST_CHECK_EQ_U(ctx, res.elf[0], 0x7F);
+    TEST_CHECK_EQ_U(ctx, res.elf[1], 'E');
+
+    cs_id tid = 0;
+    cs_error err = task_create_kernel("tinycc_elf", task_permissions_none, &tid);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err == CS_OK) {
+        void (*entry)(void *) = NULL;
+        int lr = user_elf_load(tid, res.elf, res.elf_len, &entry);
+        TEST_CHECK_EQ_U(ctx, lr, 0);
+        TEST_CHECK_EQ_U(ctx, (uint64_t)(uintptr_t)entry, res.entry);
+        task_end_kernel(tid);
+    }
+    tinycc_result_free(&res);
+}
+
+static void test_error_reporting(test_ctx_t *ctx)
+{
+    tinycc_result_t res;
+    TEST_CHECK(ctx, tinycc_compile("int main() { return missing; }", &res) != 0);
+    TEST_CHECK(ctx, res.err[0] != 0);
+    tinycc_result_free(&res);
+
+    TEST_CHECK(ctx, tinycc_compile("int main( {", &res) != 0);
+    TEST_CHECK(ctx, res.err[0] != 0);
+    tinycc_result_free(&res);
+}
+
+void tinycc_register_tests(void)
+{
+    static const struct { const char *name; test_fn_t fn; } tests[] = {
+        {"add_main", test_add_main},
+        {"recursion_loop_globals", test_recursion_loop_globals},
+        {"arrays_pointers_strings", test_arrays_pointers_strings},
+        {"control_flow_ops", test_control_flow_ops},
+        {"increment_char_cast", test_increment_char_cast},
+        {"elf_loader_accepts_image", test_elf_loader_accepts_image},
+        {"error_reporting", test_error_reporting},
+    };
+    for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        test_def_t d;
+        memset(&d, 0, sizeof(d));
+        d.suite = "TinyCC";
+        d.name = tests[i].name;
+        d.fn = tests[i].fn;
+        d.run = TEST_RUN_INLINE;
+        d.flags = TEST_FLAG_NONE;
+        test_register(&d);
+    }
+}
+
+int module_init(void)
+{
+    tinycc_register_tests();
+    return 0;
+}

@@ -111,3 +111,19 @@ tooling is `scripts/cardinal-net.py ping|upload` and the QEMU regressions
 - `servers/inc/CoreNetwork/corenetwork.iface` wraps the CoreNetwork UDP-send API;
   CoreNetDebug uses the generated client stub.
 - See `docs/architecture/microkernel-transition.md` for the phased plan.
+
+## Self-hosting experiments (branch `selfhost-experiments`)
+
+Rather than porting GCC/Clang, this branch prototypes three small in-OS
+approaches, each a loadable CELF module with SysTest coverage:
+
+- **TinyCC** (`servers/TinyCC`): a ~3k-line C-subset compiler that emits native
+  x86-64 ELF directly (no assembler/linker) and runs compiled code on-device.
+- **WasmVM** (`servers/WasmVM`): a ~1.4k-line wasm32 interpreter; host Clang
+  compiles C to wasm32 and the OS executes it with a small sandboxed VM.
+- **Forth** (`servers/Forth`): a ~600-line extensible stack-language runtime
+  for scripting/shell-style on-device development.
+
+See `docs/architecture/self-hosting-approaches.md` for design, measured sizes,
+verified capabilities, limitations and recommendations.
+

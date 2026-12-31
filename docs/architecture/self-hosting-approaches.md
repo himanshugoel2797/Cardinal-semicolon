@@ -1,0 +1,288 @@
+# Self-hosting without porting GCC/Clang
+
+Branch: `selfhost-experiments` (based on `arch-rethink`).
+
+## The problem
+
+"Self-hosting" for Cardinal can mean several different things:
+
+1. the OS can compile its own C sources and produce native binaries/modules;
+2. a developer can write and build programs while running the OS;
+3. the OS can run programs written in a portable language compiled elsewhere;
+4. the OS has an extensible scripting/development environment for shell,
+   configuration, and small tools.
+
+Porting GCC or Clang to satisfy all of these is an enormous amount of baggage:
+LLVM/Clang is millions of lines of C++, needs a C++ standard library, a large
+libc/headers, an assembler and linker, a build system that can build itself, and
+it creates a huge trusted/attack surface inside a security-oriented microkernel.
+It also creates a permanent maintenance burden tracking upstream.
+
+This branch instead prototypes three radically smaller approaches and measures
+what each one can actually do inside Cardinal today. All three are real,
+loadable CELF modules with in-OS SysTest suites, built by the normal
+`./scripts/build.sh` flow.
+
+## Measured results
+
+| Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
+|---|---|---|---|---|---|
+| A. Tiny native C compiler | `TinyCC.celf` | 3,080 lines C (`servers/TinyCC/src/tinycc.c`) | 57.7 KiB | Parses a practical C subset, emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS | 7 |
+| B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 30.9 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow, calls, globals, tables/`call_indirect`, linear memory/data segments | 3 |
+| C. Extensible Forth runtime | `Forth.celf` | 626 lines C (`servers/Forth/src/forth.c`) | 19.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output | 5 |
+
+For scale: these three implementations together are ~5,150 lines of C and
+~108 KiB of executable text. A Clang/LLVM port is measured in millions of
+lines and hundreds of megabytes, before libc/binutils.
+
+All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
+the suite is **165 tests, 0 failed** under KVM (and TCG).
+
+---
+
+## Approach A: TinyCC -- a tiny on-device native C compiler
+
+Location: `servers/TinyCC/` (`inc/tinycc.h`, `src/tinycc.c`, `src/tests.c`).
+
+### Design
+
+`TinyCC` is a single-pass recursive-descent compiler with a direct x86-64
+machine-code emitter and its own ELF writer. It deliberately has **no
+assembler, no linker, no external headers, and no libc dependency**:
+
+- Lexer + parser for a practical C subset.
+- Type system: `char` (1), `int` (4), `long` (8), `void`, pointers, arrays.
+- Globals (with constant or string initializers), string literals, local
+  variables/arrays, functions with up to 6 SysV register arguments.
+- Statements: blocks, declarations, `if`/`else`, `while`, `for`, `return`,
+  `break`, `continue`, `;`.
+- Expressions: assignment and compound assignment, prefix/postfix `++`/`--`,
+  arithmetic, bitwise, shifts, comparisons, short-circuit `&&`/`||`, ternary,
+  comma, casts, `sizeof`, array indexing, address-of/deref, function calls.
+- Emits an ELF `ET_EXEC` with `.text` and `.data` sections (page-separated so
+  the kernel's `user_elf_load()` applies executable vs writable permissions),
+  plus a `_start` stub that calls `main` and ends the task through the syscall
+  ABI.
+- Also supports compiling at an explicit `.text` base, which the tests use to
+  map the emitted text/data as kernel RWX pages and execute generated code
+  directly in-OS.
+
+API (`tinycc.h`):
+
+```c
+int tinycc_compile(const char *src, tinycc_result_t *out);
+int tinycc_compile_at(const char *src, uint64_t text_base, tinycc_result_t *out);
+void tinycc_result_free(tinycc_result_t *res);
+int tinycc_find_symbol(const tinycc_result_t *res, const char *name,
+                       uint64_t *addr, uint64_t *size, int *kind);
+```
+
+The result carries the ELF image, section metadata, and a symbol table
+(function/global addresses) so a loader or shell can resolve entry points and
+globals.
+
+### Verified in-OS
+
+`TinyCC.*` SysTest cases compile on-device and execute the emitted native code:
+
+- `add_main`: `int add(int,int)` + `main` returns 42.
+- `recursion_loop_globals`: recursive `fib(10)`, `for` loop `sum(10)`, mutable
+  global -> 117.
+- `arrays_pointers_strings`: global `char msg[]`, global `int arr[4]`,
+  pointer/array indexing and string walk -> 844.
+- `control_flow_ops`: `while`/`continue`/`break`, ternary, shifts, bitwise,
+  short-circuit logic -> 112.
+- `increment_char_cast`: char array stores, `i++`/`++a`, char/pointer casts -> 16.
+- `elf_loader_accepts_image`: compiles with default user base `0x400000`,
+  creates a real `task_permissions_none` task and loads the image through
+  `user_elf_load()` (entry point matches).
+- `error_reporting`: undefined identifiers and syntax errors fail cleanly with
+  an error message instead of crashing.
+
+### Limitations / honest gaps
+
+This is intentionally a subset, not C11: no `struct`/`union`/`enum`/`typedef`,
+no `switch`, no preprocessor, no multi-dimensional arrays, no function pointers,
+no floating point, no variadic calls, and only up to 6 arguments/parameters.
+Globals need constant/string initializers; forward global types are assumed
+`long` until declared.
+
+### Path to actual self-compilation
+
+The compiler is written in C, so the incremental path is:
+
+1. Add `typedef`, `struct`, `enum`, `switch`, initializer lists, `unsigned`
+   and simple `#define`/`#include` handling (still a few thousand lines, not
+   millions).
+2. Compile TinyCC with the host Clang once to get `TinyCC.celf`.
+3. Use on-device TinyCC to compile a second-stage compiler from source and run
+   it. This is a classic tiny-compiler bootstrap; the OS never needs GCC/Clang.
+4. Optional: a small on-device assembler/linker later if inline asm or
+   separate compilation is needed; TinyCC already avoids that for whole-program
+   builds.
+
+---
+
+## Approach B: Host Clang -> wasm32 + WasmVM in-OS interpreter
+
+Location: `servers/WasmVM/` (`inc/wasmvm.h`, `src/wasmvm.c`, `src/tests.c`,
+`testdata/prog.c`, `tools/wasm/embed.py`).
+
+### Design
+
+The existing host Clang already knows how to target `wasm32`. We use it as a
+cross-compiler for C (no new compiler port):
+
+```sh
+clang --target=wasm32 -nostdlib -O1 -Wl,--no-entry -Wl,--export-all prog.c -o prog.wasm
+```
+
+The OS ships only a small interpreter (~1.4k lines C):
+
+- Parses wasm binary sections: type, function, table, memory, global, export,
+  start, element, code, data (custom sections ignored, imports rejected so
+  modules are freestanding).
+- Precomputes block/loop/if matching at load time.
+- Interprets an MVP subset: `block`/`loop`/`if`/`else`/`end`/`br`/`br_if`/
+  `br_table`/`return`, `call`/`call_indirect`, locals/globals, `select`, `drop`,
+  i32/i64 constants, comparisons, arithmetic/division/remainder, bitwise,
+  shifts/rotates, sign-extension, `i32.wrap_i64`, `i64.extend_i32_s/u`, loads
+  and stores of 8/16/32/64-bit widths, `memory.size`/`memory.grow`, data
+  segments, and function tables via element segments.
+- Bounds-checks linear memory, table indices, stack, locals, and recursion depth;
+  malformed modules and traps return errors cleanly.
+- Exposes `wasm_load`, `wasm_call(export_name, args...)`, `wasm_memory`,
+  `wasm_free`.
+
+The CMake target builds the test fixture with host Clang's wasm32 target and
+embeds it as a C header via `tools/wasm/embed.py`, so the in-OS test uses a
+real Clang-produced wasm module, not hand-written bytes.
+
+### Verified in-OS
+
+Fixture `testdata/prog.c` includes globals, static data, arrays, strings, loops,
+recursion, `select`, memory loads/stores, and function-pointer dispatch:
+
+- `add(40,2) = 42`, `fib(10) = 55`, `sum(10) = 55`
+- `strings() = 844` (array writes + string byte loads)
+- `ops(-3) = 112` (control flow, shifts, bitwise, short-circuit)
+- `main(0,0) = 117` (global store + calls)
+- `indirect(0,41) = 42`, `indirect(1,21) = 42` (`table`/`element`/
+  `call_indirect`)
+- Memory/data check: 2 pages (128 KiB), data segment contains `"cardinal"` at
+  offset 1024.
+- Bad magic / truncated module / missing export / wrong arg count are rejected
+  cleanly.
+
+### Limitations / roadmap
+
+- i32/i64 only (no f32/f64, SIMD, threads, GC, exceptions, bulk-memory ops).
+- Interpreter speed, not native; good for portability/sandboxing and medium
+  workloads, not drivers or hot loops.
+- No WASI/imports yet. Next step would be a small host-import table mapping
+  WASI-like calls (console, clock, files via CoreStorage) to Cardinal IPC.
+- Later a baseline JIT or AOT translator could reuse TinyCC's emitter style to
+  turn wasm functions into native x86-64 while keeping the same compiler
+  frontend and security model.
+
+---
+
+## Approach C: Forth runtime -- tiny extensible on-device environment
+
+Location: `servers/Forth/` (`inc/forth.h`, `src/forth.c`, `src/tests.c`).
+
+### Design
+
+A ~600-line Forth with a cell stack, return stack, dictionary, data space, and
+a threaded-code colon compiler:
+
+- Builtins for stack manipulation, arithmetic, comparisons, bitwise ops,
+  memory (`@ ! +! c@ c!`), output (`emit . .s cr space`), return stack, and data
+  space (`here , allot`).
+- Interpreter and colon compiler: `: ... ;`, `variable`, `constant`, numbers
+  (decimal/hex/negative), `\` and `( ... )` comments.
+- Compile-time control words: `if`/`else`/`then`, `begin`/`until`/`again`,
+  `begin`/`while`/`repeat`, with unmatched-structure detection.
+- Recursion, runtime bounds checks, and clean error reporting.
+- API: `forth_create/destroy`, `forth_eval`, `forth_depth/pop`,
+  `forth_output`, `forth_error`.
+
+### Verified in-OS
+
+`Forth.*` tests evaluate source strings and check stack/output:
+
+- arithmetic/hex/shift/bitwise and return stack (`5 >r r@ r> + .` -> 10)
+- colon definitions and recursion (`square`, recursive `fact(6)` -> 720)
+- `begin/until`, `begin/while/repeat` loops
+- variables, constants, memory, `emit`/`cr`, `.s`
+- errors: divide-by-zero, undefined words, unmatched control structures
+
+### Limitations / roadmap
+
+- Not a native-code compiler; words are threaded bytecode, so it is for
+  scripting/shell/config/small tools, not drivers or compute-heavy apps.
+- No file/console integration yet; hooking `emit`/input to CoreDisplay/
+  CoreConsole and CoreStorage would make it an interactive OS shell.
+- Forth is traditionally self-hosting via a metacompiler: the next experiment
+  would be to add defining words/immediate words and a save/load image format,
+  letting Forth extend its own compiler at runtime.
+
+---
+
+## Other approaches considered (not implemented here)
+
+1. **Tiny C interpreter** (no codegen): parse and evaluate a C subset directly.
+   Simpler than TinyCC (no ELF/machine code) and useful for configuration/
+   scripting, but much slower and still needs a parser; shares most frontend
+   work with TinyCC.
+2. **Self-hosting bootstrap compiler** (T3X / c4 / M2-Planet style): a tiny
+   compiler written in its own tiny language, bootstrapped once on the host.
+   This is the most literal route to "the OS compiles itself" with low baggage,
+   but usually needs an assembler/linker or a direct-ELF backend like TinyCC's;
+   TinyCC already demonstrates the direct-ELF part.
+3. **Split toolchain / on-device assembler+linker**: keep Clang on the host to
+   emit assembly or a simple IR, and ship only an assembler/linker on-device.
+   Less baggage than a compiler port, but still requires a host at build time
+   and does not let the OS build itself independently.
+4. **Wasm AOT/JIT**: use Clang's wasm32 output as the portable frontend, then
+   translate wasm to native x86-64 on-device. Combines Approach A's native
+   execution with Approach B's existing compiler frontend; a strong follow-up
+   if WasmVM is chosen as the primary portable app format.
+
+## Recommendation
+
+These are complementary, not mutually exclusive:
+
+- Keep host Clang/lld for kernel, core servers and drivers (build-time only).
+- Use **TinyCC** as the primary on-device native path for user programs and
+  optional modules; it is the only approach here that produces native ELF with
+  no host compiler and has the clearest path to true self-compilation.
+- Use **WasmVM** for portable/sandboxed applications and as a safe execution
+  target when a native compiler is not desired; it leverages the existing host
+  Clang with only ~31 KiB of trusted interpreter code in the OS.
+- Use **Forth** (or a tiny shell built on it) for interactive/scripted system
+  tasks, configuration, and bring-up experiments; it is the smallest and most
+  extensible runtime at ~20 KiB.
+
+If the goal is specifically "OS builds its own C code on-device with no GCC/
+Clang port", pursue TinyCC and grow its subset toward self-compilation. If the
+goal is "run C-authored apps on-device with minimal trusted code and maximum
+portability", pursue WasmVM.
+
+## Verification commands
+
+```sh
+# host tests + dispatchgen
+./scripts/run-tests.sh
+python3 tools/dispatchgen/tests/test_dispatchgen.py
+
+# build + in-OS test ISO (includes TinyCC/WasmVM/Forth suites)
+source ./scripts/devenv/activate.sh
+./scripts/build.sh
+cmake --build build --target image test-image
+
+# QEMU KVM (or ACCEL=tcg on machines without KVM)
+./scripts/run-tests-qemu.sh
+```
+
+Expected in-OS result: `[SysTest] ============ 165 tests, 0 failed ============`.
