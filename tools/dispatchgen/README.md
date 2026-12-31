@@ -65,10 +65,12 @@ type      := 'u8' | 'u16' | 'u32' | 'u64' | 'i8' | 'i16' | 'i32' | 'i64'
   validated with `ipc_cap_is_valid()` by generated stubs/wrappers (invalid or
   stale handles are rejected; `IPC_CAP_INVALID` is allowed as an absent
   optional capability).
-- `shared bytes name[N]` maps to `ipc_shared_buf_t { cap, len, max_len }`.
-  Generated stubs and wrappers reject `len > max_len`, lengths above `N`, and
-  non-empty buffers with `IPC_CAP_INVALID`; both request and reply shared
-  buffers are validated.
+- `shared bytes name[N]` maps to `ipc_shared_buf_t { cap, len, max_len }`,
+  where `cap` must be a live shared-memory region capability created with
+  `ipc_region_create()` and mapped with `ipc_region_map()`. Generated stubs
+  and wrappers reject `len > max_len`, lengths above `N`, and non-empty
+  buffers whose cap fails `ipc_region_cap_validate(cap, max_len)`; both
+  request and reply shared buffers are validated.
 - `oneway` operations cannot have `out` fields; they generate a request-only
   handler/client signature and dispatch entries with `rep_size = 0` and
   `oneway = 1`. The current in-kernel runtime still executes the handler
@@ -245,6 +247,9 @@ IPC_MUST_CHECK cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req,
 IPC_MUST_CHECK cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op,
                                         const void *req, uint32_t req_len);
 bool ipc_cap_is_valid(ipc_cap_t cap);
+IPC_MUST_CHECK cs_error ipc_region_create(uint32_t size, ipc_cap_t *out_cap);
+IPC_MUST_CHECK cs_error ipc_region_map(ipc_cap_t cap, void **out_ptr, uint32_t *out_len);
+bool ipc_region_cap_validate(ipc_cap_t cap, uint32_t max_len);
 ```
 
 ## Tests

@@ -1023,6 +1023,19 @@ static void test_naked_and_cap_dialect(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(cap_src, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 7);
 
+    const char *canary_src =
+        "int work(void) {\n"
+        "  char buf[16];\n"
+        "  for (int i = 0; i < 16; i++) buf[i] = (char)(i + 1);\n"
+        "  int sum = 0;\n"
+        "  for (int i = 0; i < 16; i++) sum += buf[i];\n"
+        "  return sum;\n"
+        "}\n"
+        "int main(void) { return work(); }\n";
+    r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(canary_src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 136); // 1+...+16
+
     tinycc_result_t res;
     TEST_CHECK(ctx, tinycc_compile("int f(__user int *p) { return *p; }\n"
                                    "int main(void) { return 0; }\n", &res) != 0);

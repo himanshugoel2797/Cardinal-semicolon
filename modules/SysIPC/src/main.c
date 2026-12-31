@@ -14,10 +14,17 @@
 
 #include "ipc.h"
 #include "SysTaskMgr/task.h"
+#include "SysVirtualMemory/vmem.h"
+#include "SysPhysicalMemory/phys_mem.h"
 
 #define IPC_MAX_ENDPOINTS 64
+#define IPC_MAX_REGIONS 32
 #define IPC_MAX_CAPS_PER_TASK 64
 #define IPC_MAX_TASKS 1024
+#define IPC_PAGE_SIZE 4096u
+#define IPC_MAX_REGION_SIZE (16u * 1024u * 1024u)
+#define IPC_CAP_KIND_ENDPOINT 1u
+#define IPC_CAP_KIND_REGION 2u
 
 typedef struct ipc_call_frame {
     uint32_t endpoint_idx;
@@ -39,9 +46,18 @@ typedef struct {
 } ipc_endpoint_t;
 
 typedef struct {
+    bool live;
+    uint64_t generation;
+    uintptr_t phys;
+    size_t size;
+    void *kva;
+} ipc_region_t;
+
+typedef struct {
     bool in_use;
     ipc_cap_t handle;
-    uint32_t endpoint_idx;
+    uint32_t kind; // IPC_CAP_KIND_ENDPOINT or IPC_CAP_KIND_REGION
+    uint32_t endpoint_idx; // endpoint index or region index depending on kind
     uint64_t generation;
     bool is_owner;
 } ipc_cap_entry_t;
@@ -55,6 +71,7 @@ typedef struct {
 } ipc_task_caps_t;
 
 static ipc_endpoint_t endpoints[IPC_MAX_ENDPOINTS];
+static ipc_region_t regions[IPC_MAX_REGIONS];
 static ipc_task_caps_t *task_caps[IPC_MAX_TASKS];
 static int ipc_lock = 0;
 static uint64_t next_handle = 1;
@@ -239,6 +256,7 @@ cs_error ipc_endpoint_create(const char *name, const ipc_dispatch_entry_t *dispa
     ipc_cap_t handle = alloc_handle_locked();
     cap_entry->in_use = true;
     cap_entry->handle = handle;
+    cap_entry->kind = IPC_CAP_KIND_ENDPOINT;
     cap_entry->endpoint_idx = ep_idx;
     cap_entry->generation = ep->generation;
     cap_entry->is_owner = true;
@@ -291,6 +309,7 @@ cs_error ipc_endpoint_lookup(const char *name, ipc_cap_t *out_cap)
     ipc_cap_t handle = alloc_handle_locked();
     cap_entry->in_use = true;
     cap_entry->handle = handle;
+    cap_entry->kind = IPC_CAP_KIND_ENDPOINT;
     cap_entry->endpoint_idx = ep_idx;
     cap_entry->generation = ep->generation;
     cap_entry->is_owner = false;
@@ -325,7 +344,8 @@ static cs_error ipc_call_internal(ipc_cap_t cap, uint32_t op, const void *req,
         return CS_DNE;
     }
 
-    if (cap_entry->endpoint_idx >= IPC_MAX_ENDPOINTS) {
+    if (cap_entry->kind != IPC_CAP_KIND_ENDPOINT ||
+        cap_entry->endpoint_idx >= IPC_MAX_ENDPOINTS) {
         ipc_lock_release(irq_state);
         return CS_DNE;
     }
@@ -442,17 +462,47 @@ cs_error ipc_cap_release(ipc_cap_t cap)
         return CS_DNE;
     }
 
+    uint32_t kind = cap_entry->kind;
     uint32_t ep_idx = cap_entry->endpoint_idx;
     uint64_t gen = cap_entry->generation;
     bool is_owner = cap_entry->is_owner;
 
     cap_entry->in_use = false;
     cap_entry->handle = IPC_CAP_INVALID;
+    cap_entry->kind = 0;
     cap_entry->endpoint_idx = 0;
     cap_entry->generation = 0;
     cap_entry->is_owner = false;
 
-    if (!is_owner || ep_idx >= IPC_MAX_ENDPOINTS) {
+    if (kind == IPC_CAP_KIND_REGION) {
+        if (!is_owner || ep_idx >= IPC_MAX_REGIONS) {
+            ipc_lock_release(irq_state);
+            return CS_OK;
+        }
+        ipc_region_t *reg = &regions[ep_idx];
+        if (!reg->live || reg->generation != gen) {
+            ipc_lock_release(irq_state);
+            return CS_OK;
+        }
+        uintptr_t phys = reg->phys;
+        size_t size = reg->size;
+        void *kva = reg->kva;
+        reg->live = false;
+        reg->generation++;
+        reg->phys = 0;
+        reg->size = 0;
+        reg->kva = NULL;
+        ipc_lock_release(irq_state);
+        if (kva != NULL)
+            vmem_unmap(NULL, (intptr_t)kva, size);
+        if (kva != NULL)
+            vmem_vfree((intptr_t)kva, size);
+        physmem_free(phys, size);
+        return CS_OK;
+    }
+
+    if (kind != IPC_CAP_KIND_ENDPOINT || !is_owner ||
+        ep_idx >= IPC_MAX_ENDPOINTS) {
         ipc_lock_release(irq_state);
         return CS_OK;
     }
@@ -516,6 +566,142 @@ cs_error ipc_cap_release(ipc_cap_t cap)
     return CS_OK;
 }
 
+cs_error ipc_region_create(uint32_t size, ipc_cap_t *out_cap)
+{
+    if (out_cap == NULL)
+        return CS_INVALIDARG;
+    *out_cap = IPC_CAP_INVALID;
+    if (size == 0 || size > IPC_MAX_REGION_SIZE)
+        return CS_INVALIDARG;
+
+    size_t alloc_size = ((size_t)size + IPC_PAGE_SIZE - 1) &
+                        ~(size_t)(IPC_PAGE_SIZE - 1);
+    cs_id tid = task_current();
+    if (!task_id_valid(tid))
+        return CS_DNE;
+
+    ipc_task_caps_t *tbl = ensure_task_caps(tid);
+    if (tbl == NULL)
+        return CS_OUTOFMEM;
+
+    uintptr_t phys = physmem_alloc(0, 0,
+        physmem_alloc_flags_data | physmem_alloc_flags_zero, alloc_size);
+    if (phys == PHYSMEM_NO_ALLOC)
+        return CS_OUTOFMEM;
+
+    intptr_t kva = vmem_vmalloc(alloc_size);
+    if (kva == 0) {
+        physmem_free(phys, alloc_size);
+        return CS_OUTOFMEM;
+    }
+    cs_error map_err = vmem_map(NULL, kva, (intptr_t)phys, alloc_size,
+        vmem_flags_kernel | vmem_flags_rw | vmem_flags_cachewriteback, 0);
+    if (map_err != CS_OK) {
+        vmem_vfree(kva, alloc_size);
+        physmem_free(phys, alloc_size);
+        return map_err;
+    }
+    memset((void *)kva, 0, alloc_size);
+
+    int irq_state = ipc_lock_acquire();
+    uint32_t reg_idx = IPC_MAX_REGIONS;
+    for (uint32_t i = 0; i < IPC_MAX_REGIONS; i++) {
+        if (!regions[i].live) {
+            reg_idx = i;
+            break;
+        }
+    }
+    ipc_cap_entry_t *cap_entry = find_free_cap_entry_locked(tbl);
+    if (reg_idx == IPC_MAX_REGIONS || cap_entry == NULL) {
+        ipc_lock_release(irq_state);
+        vmem_unmap(NULL, kva, alloc_size);
+        vmem_vfree(kva, alloc_size);
+        physmem_free(phys, alloc_size);
+        return CS_OUTOFMEM;
+    }
+
+    ipc_region_t *reg = &regions[reg_idx];
+    reg->generation++;
+    reg->live = true;
+    reg->phys = phys;
+    reg->size = alloc_size;
+    reg->kva = (void *)kva;
+
+    ipc_cap_t handle = alloc_handle_locked();
+    cap_entry->in_use = true;
+    cap_entry->handle = handle;
+    cap_entry->kind = IPC_CAP_KIND_REGION;
+    cap_entry->endpoint_idx = reg_idx;
+    cap_entry->generation = reg->generation;
+    cap_entry->is_owner = true;
+
+    *out_cap = handle;
+    ipc_lock_release(irq_state);
+    return CS_OK;
+}
+
+cs_error ipc_region_map(ipc_cap_t cap, void **out_ptr, uint32_t *out_len)
+{
+    if (out_ptr == NULL)
+        return CS_INVALIDARG;
+    *out_ptr = NULL;
+    if (out_len != NULL)
+        *out_len = 0;
+    if (cap == IPC_CAP_INVALID)
+        return CS_DNE;
+
+    cs_id tid = task_current();
+    if (!task_id_valid(tid))
+        return CS_DNE;
+
+    int irq_state = ipc_lock_acquire();
+    ipc_task_caps_t *tbl = get_task_caps_locked(tid);
+    ipc_cap_entry_t *cap_entry = find_cap_entry_locked(tbl, cap);
+    if (cap_entry == NULL) {
+        ipc_lock_release(irq_state);
+        return CS_DNE;
+    }
+    if (cap_entry->kind != IPC_CAP_KIND_REGION ||
+        cap_entry->endpoint_idx >= IPC_MAX_REGIONS) {
+        ipc_lock_release(irq_state);
+        return CS_TYPEMISMATCH;
+    }
+    ipc_region_t *reg = &regions[cap_entry->endpoint_idx];
+    if (!reg->live || reg->generation != cap_entry->generation) {
+        ipc_lock_release(irq_state);
+        return CS_DNE;
+    }
+    *out_ptr = reg->kva;
+    if (out_len != NULL)
+        *out_len = (uint32_t)reg->size;
+    ipc_lock_release(irq_state);
+    return CS_OK;
+}
+
+bool ipc_region_cap_validate(ipc_cap_t cap, uint32_t max_len)
+{
+    if (cap == IPC_CAP_INVALID)
+        return false;
+
+    cs_id tid = task_current();
+    if (!task_id_valid(tid))
+        return false;
+
+    int irq_state = ipc_lock_acquire();
+    ipc_task_caps_t *tbl = get_task_caps_locked(tid);
+    ipc_cap_entry_t *cap_entry = find_cap_entry_locked(tbl, cap);
+    if (cap_entry == NULL || cap_entry->kind != IPC_CAP_KIND_REGION ||
+        cap_entry->endpoint_idx >= IPC_MAX_REGIONS) {
+        ipc_lock_release(irq_state);
+        return false;
+    }
+    ipc_region_t *reg = &regions[cap_entry->endpoint_idx];
+    bool ok = reg->live && reg->generation == cap_entry->generation &&
+              (size_t)max_len <= reg->size;
+    ipc_lock_release(irq_state);
+    return ok;
+}
+
 bool ipc_cap_is_valid(ipc_cap_t cap)
 {
     if (cap == IPC_CAP_INVALID)
@@ -528,12 +714,20 @@ bool ipc_cap_is_valid(ipc_cap_t cap)
     int irq_state = ipc_lock_acquire();
     ipc_task_caps_t *tbl = get_task_caps_locked(tid);
     ipc_cap_entry_t *cap_entry = find_cap_entry_locked(tbl, cap);
-    if (cap_entry == NULL || cap_entry->endpoint_idx >= IPC_MAX_ENDPOINTS) {
+    if (cap_entry == NULL) {
         ipc_lock_release(irq_state);
         return false;
     }
-    ipc_endpoint_t *ep = &endpoints[cap_entry->endpoint_idx];
-    bool ok = ep->live && ep->generation == cap_entry->generation;
+    bool ok = false;
+    if (cap_entry->kind == IPC_CAP_KIND_ENDPOINT &&
+        cap_entry->endpoint_idx < IPC_MAX_ENDPOINTS) {
+        ipc_endpoint_t *ep = &endpoints[cap_entry->endpoint_idx];
+        ok = ep->live && ep->generation == cap_entry->generation;
+    } else if (cap_entry->kind == IPC_CAP_KIND_REGION &&
+               cap_entry->endpoint_idx < IPC_MAX_REGIONS) {
+        ipc_region_t *reg = &regions[cap_entry->endpoint_idx];
+        ok = reg->live && reg->generation == cap_entry->generation;
+    }
     ipc_lock_release(irq_state);
     return ok;
 }
@@ -574,6 +768,7 @@ void sysipc_register_tests(void);
 int module_init()
 {
     memset(endpoints, 0, sizeof(endpoints));
+    memset(regions, 0, sizeof(regions));
     for (uint32_t i = 0; i < IPC_MAX_TASKS; i++)
         task_caps[i] = NULL;
     next_handle = 1;

@@ -44,9 +44,11 @@ typedef IPC_CAP_QUALIFIER uint64_t ipc_cap_t;
 
 #define IPC_MAX_NAME 64
 
-// A shared-buffer field in the IDL carries a capability for the backing
-// region plus its active and maximum byte lengths. The generator validates
-// lengths against the IDL bound; no raw pointer crosses the interface.
+// A shared-buffer field in the IDL carries a region capability for the
+// backing memory plus its active and maximum byte lengths. Generated stubs
+// validate the cap via ipc_region_cap_validate() and bounds-check lengths; no
+// raw pointer crosses the interface. Call ipc_region_map() on the cap to get
+// the kernel mapping for the region.
 typedef struct ipc_shared_buf {
     ipc_cap_t cap;
     uint32_t len;
@@ -92,9 +94,21 @@ IPC_MUST_CHECK cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *
 IPC_MUST_CHECK cs_error ipc_cap_release(ipc_cap_t cap);
 
 // Return true iff cap is a live capability owned by the calling task (valid
-// handle, live endpoint, matching generation). Used by generated wrappers to
-// validate embedded capability fields before invoking a handler.
+// handle, live endpoint or region, matching generation). Used by generated
+// wrappers to validate embedded capability fields before invoking a handler.
 bool ipc_cap_is_valid(ipc_cap_t cap);
+
+// Shared-memory region capabilities. ipc_region_create() allocates zeroed
+// page-backed memory and returns an owner capability; releasing the owner
+// capability unmaps and frees it and invalidates any other capabilities to the
+// same region. ipc_region_map() returns the kernel mapping and byte size for a
+// live region capability owned by the calling task.
+IPC_MUST_CHECK cs_error ipc_region_create(uint32_t size, ipc_cap_t *out_cap);
+IPC_MUST_CHECK cs_error ipc_region_map(ipc_cap_t cap, void **out_ptr, uint32_t *out_len);
+
+// Return true iff cap is a live region capability owned by the calling task
+// and max_len fits within the region's size.
+bool ipc_region_cap_validate(ipc_cap_t cap, uint32_t max_len);
 
 // Optional diagnostics useful for tests/debug: number of live endpoints and
 // caps for current task.

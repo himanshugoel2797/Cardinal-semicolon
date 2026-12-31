@@ -113,6 +113,7 @@ RESERVED_IDENTIFIERS = frozenset(
         "IPC_MAX_OPS", "IPC_MAX_NAME",
         "ipc_endpoint_create", "ipc_endpoint_lookup", "ipc_call",
         "ipc_call_oneway", "ipc_cap_release", "ipc_cap_is_valid",
+        "ipc_region_create", "ipc_region_map", "ipc_region_cap_validate",
         "ipc_live_endpoint_count", "ipc_current_task_cap_count",
         # common/inc/types.h dialect macros/qualifiers and compiler macros
         "MUST_CHECK", "INTERRUPT", "CARDINAL_EXPORT", "CARDINAL_ENTRY",
@@ -743,7 +744,7 @@ def generate_source(interface: Interface, header_basename: str) -> str:
             checks.append(
                 f"{indent}if ({ref}.len > {ref}.max_len || "
                 f"{ref}.len > {max_len}u || {ref}.max_len > {max_len}u || "
-                f"({ref}.len > 0 && {ref}.cap == IPC_CAP_INVALID)) {{"
+                f"({ref}.len > 0 && !ipc_region_cap_validate({ref}.cap, {ref}.max_len))) {{"
             )
             checks.append(f"{indent}    return CS_INVALIDARG;")
             checks.append(f"{indent}}}")

@@ -148,6 +148,17 @@ int VerifyModule(ModuleHeader *hdr, size_t buf_len, const char *key) {
     return 0;
 }
 
+int VerifyModuleWithKeys(ModuleHeader *hdr, size_t buf_len,
+                         const char *key1, const char *key2) {
+    if (hdr == NULL)
+        return -1;
+    if (key1 != NULL && VerifyModule(hdr, buf_len, key1) == 0)
+        return 0;
+    if (key2 != NULL && VerifyModule(hdr, buf_len, key2) == 0)
+        return 0;
+    return -1;
+}
+
 int BuildModuleHeader(ModuleHeader *hdr, const char *module_name,
                       const char *dev_name, const char *dev_name2,
                       const char *min_ver, const char *maj_ver, const char *key,

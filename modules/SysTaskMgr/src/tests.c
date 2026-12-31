@@ -8,6 +8,7 @@
 #include <stdlib.h>
 
 #include <types.h>
+#include <cardinal/local_spinlock.h>
 
 #include "SysTest/test.h"
 #include "SysTaskMgr/task.h"
@@ -130,6 +131,47 @@ static void test_percpu_current(test_ctx_t *ctx) {
     }
 }
 
+// --- multi-core atomics / spinlock stress -----------------------------------
+
+#define SMP_STRESS_ITERS 20000
+
+static volatile int g_stress_atomic;
+static volatile int g_stress_locked;
+static int g_stress_lock;
+static volatile int g_stress_arrived;
+
+// PERCPU: every online core hammers one shared atomic counter and one
+// spinlock-protected counter, then meets at an atomic barrier and verifies the
+// exact total. This catches lost updates, broken lock ordering, and barriers
+// that do not order the counter increments before the final check.
+static void test_smp_concurrency_percpu(test_ctx_t *ctx) {
+    int cores = task_corecount();
+    if (cores < 1)
+        cores = 1;
+
+    for (int i = 0; i < SMP_STRESS_ITERS; i++) {
+        __atomic_fetch_add(&g_stress_atomic, 1, __ATOMIC_SEQ_CST);
+        local_spinlock_lock(&g_stress_lock);
+        g_stress_locked++;
+        local_spinlock_unlock(&g_stress_lock);
+    }
+
+    __atomic_fetch_add(&g_stress_arrived, 1, __ATOMIC_SEQ_CST);
+    for (int spins = 0;
+         spins < 200000000 &&
+         __atomic_load_n(&g_stress_arrived, __ATOMIC_ACQUIRE) < cores;
+         spins++) {
+        __asm__ volatile("pause");
+    }
+
+    TEST_CHECK_MSG(ctx,
+                   __atomic_load_n(&g_stress_arrived, __ATOMIC_ACQUIRE) >= cores,
+                   "all cores reached the concurrency barrier");
+    uint64_t expected = (uint64_t)cores * (uint64_t)SMP_STRESS_ITERS;
+    TEST_CHECK_EQ_U(ctx, __atomic_load_n(&g_stress_atomic, __ATOMIC_ACQUIRE), expected);
+    TEST_CHECK_EQ_U(ctx, __atomic_load_n(&g_stress_locked, __ATOMIC_ACQUIRE), expected);
+}
+
 // --- registration ------------------------------------------------------------
 
 void systaskmgr_register_tests(void) {
@@ -171,4 +213,13 @@ void systaskmgr_register_tests(void) {
         .flags = TEST_FLAG_NONE,
     };
     test_register(&percpu);
+
+    test_def_t stress = {
+        .suite = "SysTaskMgr",
+        .name = "smp_atomics_spinlock_stress",
+        .fn = test_smp_concurrency_percpu,
+        .run = TEST_RUN_PERCPU,
+        .flags = TEST_FLAG_NONE,
+    };
+    test_register(&stress);
 }

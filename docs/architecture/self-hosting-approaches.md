@@ -37,7 +37,7 @@ Clang/LLVM port is measured in millions of lines and hundreds of megabytes,
 before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **194 tests, 0 failed** under KVM and TCG.
+the suite is **195 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -303,7 +303,7 @@ cmake --build build --target tinycc-kernel-image
 
 A QEMU boot of an ISO with `build/kernel/kernel-tinycc.bin` replacing
 `kernel.bin` boots the full OS and passes the complete in-OS suite
-(**194 tests, 0 failed** under KVM and TCG). The kernel C is compiled by
+(**195 tests, 0 failed** under KVM and TCG). The kernel C is compiled by
 TinyCC and the boot/trampoline stubs are assembled by the in-tree mini
 assembler; no host assembler is involved.
 
@@ -318,6 +318,10 @@ The compiler keeps its freestanding C subset but adds a small,
 capability-oriented dialect for the microkernel (implemented in
 `servers/TinyCC/src/tinycc.c`):
 
+- **Stack canaries:** non-naked TinyCC functions with a stack frame store a
+  per-function canary at `-8(%rbp)` (derived from text base and function
+  offset), check it on every return path before restoring `rbp`, and execute
+  `ud2` on mismatch (kernel/user exception -> panic/kill).
 - **Capability handles as a type:** `__cap` qualifies a 64-bit integer type
   (e.g. `typedef __cap uint64_t ipc_cap_t;` in `SysIPC/ipc.h` under TinyCC;
   host Clang defines `ipc_cap_t` as a plain `uint64_t`). Capability values have
@@ -365,16 +369,18 @@ capability-oriented dialect for the microkernel (implemented in
 - **IDL/SysIPC extensions:** `dispatchgen.py` accepts `cap` fields (mapped to
   `ipc_cap_t`), `oneway` operations (no reply struct; generated stubs call
   `ipc_call_oneway`; dispatch entry `rep_size = 0`), and `shared bytes`
-  fields (mapped to bounded `ipc_shared_buf_t { cap, len, max_len }` with
-  `len <= max_len`, IDL-bound, and non-invalid-cap checks in both generated
-  client stubs and server wrappers). Generated headers emit `_Static_assert`
-  checks for every request/reply struct's size and alignment, and `in cap`
-  fields are validated with `ipc_cap_is_valid()` before a handler runs.
-  SysIPC runtime APIs and generated client stubs that return
-  `cs_error`/capabilities are marked `MUST_CHECK` (host compilers map this to
-  `warn_unused_result`). `cap` fields remain opaque handles today: ownership
-  validation is implemented, while grant/translation/revocation semantics are
-  future work.
+  fields backed by real page-backed region capabilities
+  (`ipc_region_create`/`ipc_region_map`/`ipc_region_cap_validate`), mapped
+  into the kernel with `vmem_map` and freed on owner-capability release.
+  Generated client stubs and server wrappers enforce `len <= max_len`,
+  IDL bounds, and `ipc_region_cap_validate(cap, max_len)` in both directions.
+  Generated headers emit `_Static_assert` checks for every request/reply
+  struct's size and alignment, and `in cap` fields are validated with
+  `ipc_cap_is_valid()` before a handler runs. SysIPC runtime APIs and
+  generated client stubs that return `cs_error`/capabilities are marked
+  `MUST_CHECK` (host compilers map this to `warn_unused_result`). `cap`
+  fields remain opaque handles today: ownership validation is implemented,
+  while grant/translation semantics are future work.
 - **Explicit freestanding module rules:** no libc, constructors/destructors,
   dynamic loader, RTTI/exceptions or ambient global registries; module entry
   and exports are explicit (`module_init` plus `__attribute__((entry))` /
@@ -382,7 +388,12 @@ capability-oriented dialect for the microkernel (implemented in
   convenience macros), and the compiler emits whole-program ELF images
   directly. `__user` dereference rejection, `INTERRUPT` codegen and `__cap`
   type checking are TinyCC-side rules; host Clang builds see annotation-only
-  shims.
+  shims. Module and user-image loading now verify the CELF HMAC signature
+  (`VerifyModuleWithKeys`) against keys generated from `KMOD_HMAC_Key.txt` /
+  `SERV_HMAC_Key.txt` before mapping anything; a tampered module panics.
+- **Runtime concurrency tests:** `SysTaskMgr.smp_atomics_spinlock_stress`
+  runs on every online core, hammering a shared atomic counter and a
+  spinlock-protected counter and checking exact totals at an SMP barrier.
 
 Host tests cover the type rules, attributes/ELF sections, qualifiers,
 per-core metadata and intrinsic compilation; in-OS SysTest covers naked
@@ -603,6 +614,6 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 194 tests, 0 failed ============`
+Expected in-OS result: `[SysTest] ============ 195 tests, 0 failed ============`
 and `TINYCC-SELFHOST-OK` in the serial log.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.

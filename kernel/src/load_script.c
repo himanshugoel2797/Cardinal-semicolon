@@ -3,11 +3,23 @@
 #include "module_def.h"
 
 #include "initrd.h"
+#include <cardinal/module_keys.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <types.h>
+
+static void verify_module_or_panic(ModuleHeader *hdr, size_t len)
+{
+    if (hdr == NULL || hdr->elf_len == 0 ||
+        hdr->elf_len != hdr->uncompressed_len ||
+        (size_t)hdr->elf_len != len - sizeof(ModuleHeader))
+        PANIC("[Kernel] Invalid module size/header.");
+    if (VerifyModuleWithKeys(hdr, len, CARDINAL_KMOD_HMAC_KEY,
+                             CARDINAL_SERV_HMAC_KEY) != 0)
+        PANIC("[Kernel] Module signature verification failed.");
+}
 
 int module_load(char *name)
 {
@@ -27,6 +39,7 @@ int module_load(char *name)
     if (hdr->uncompressed_len == 0 ||
         (size_t)hdr->uncompressed_len > len - sizeof(ModuleHeader))
         PANIC("[Kernel] Invalid module size.");
+    verify_module_or_panic(hdr, len);
 
     // elf_load places each section in-place at base + sh_offset and relies on it
     // landing at the alignment the linker assumed -- e.g. .rodata is 16-aligned so
@@ -74,6 +87,7 @@ void module_user_load(char *name)
     if (hdr->uncompressed_len == 0 ||
         (size_t)hdr->uncompressed_len > len - sizeof(ModuleHeader))
         PANIC("[Kernel] Invalid module size.");
+    verify_module_or_panic(hdr, len);
 
     void (*task_startnew_user)(void *, size_t) = (void (*)(void *, size_t))elf_resolvefunction("task_startnew_user");
     if (task_startnew_user == NULL)

@@ -106,8 +106,11 @@ tooling is `scripts/cardinal-net.py ping|upload` and the QEMU regressions
 
 - `modules/SysIPC` provides capability handles (`__cap`-typed when compiled by
   TinyCC, plain `uint64_t` on host Clang), per-task capability tables, named
-  endpoints, oneway calls, and shared-buffer fields with generated dispatch
-  tables.
+  endpoints, oneway calls, shared-memory region capabilities with mapped
+  shared-buffer fields, and generated dispatch tables.
+- CELF modules and user images are HMAC-verified before mapping; TinyCC emits
+  stack canaries for framed functions; SysTest includes SMP concurrency stress
+  coverage.
 - `tools/dispatchgen/dispatchgen.py` generates C request/reply structs, client
   stubs, and server dispatch tables from `.iface` IDL (including `cap`,
   `oneway`, and bounded `shared bytes` fields).

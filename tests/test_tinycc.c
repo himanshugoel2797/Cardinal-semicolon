@@ -405,6 +405,23 @@ void test_tinycc(void)
                          "int main(void) { return 0; }\n", &res) != 0);
     tinycc_result_free(&res);
 
+    // ---- Stack canary codegen -----------------------------------------------
+    const char *canary_src =
+        "int f(void) { char buf[16]; buf[0] = 7; return buf[0]; }\n"
+        "int main(void) { return f(); }\n";
+    CHECK_EQ_U(tinycc_compile(canary_src, &res), 0);
+    if (res.elf != NULL) {
+        int saw_ud2 = 0;
+        for (size_t i = 0; i + 1 < res.text_len; i++) {
+            if (res.text[i] == 0x0F && res.text[i + 1] == 0x0B) {
+                saw_ud2 = 1;
+                break;
+            }
+        }
+        CHECK(saw_ud2);
+    }
+    tinycc_result_free(&res);
+
     // ---- Atomic, barrier and MMIO intrinsics compile ------------------------
     const char *atomic_src =
         "long ga;\n"

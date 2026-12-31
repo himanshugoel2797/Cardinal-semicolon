@@ -610,12 +610,27 @@ cs_error ipc_test_handle_notify(void *ctx, const ipc_test_notify_req_t *req) {
     return CS_OK;
 }
 
+static ipc_cap_t g_share_region_cap = IPC_CAP_INVALID;
+
 cs_error ipc_test_handle_share_len(void *ctx, const ipc_test_share_len_req_t *req,
                                    ipc_test_share_len_rep_t *rep) {
     (void)ctx;
     if (req == NULL || rep == NULL)
         return CS_INVALIDARG;
-    rep->sum = req->buf.len;
+    if (req->buf.len == 0) {
+        rep->sum = 0;
+        return CS_OK;
+    }
+    void *ptr = NULL;
+    uint32_t rlen = 0;
+    cs_error err = ipc_region_map(req->buf.cap, &ptr, &rlen);
+    if (err != CS_OK || ptr == NULL || rlen < req->buf.len)
+        return CS_INVALIDARG;
+    uint8_t *bytes = (uint8_t *)ptr;
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < req->buf.len; i++)
+        sum += bytes[i];
+    rep->sum = sum;
     return CS_OK;
 }
 
@@ -625,7 +640,7 @@ cs_error ipc_test_handle_share_out(void *ctx, const ipc_test_share_out_req_t *re
     (void)req;
     if (rep == NULL)
         return CS_INVALIDARG;
-    rep->data.cap = (ipc_cap_t)1;
+    rep->data.cap = g_share_region_cap;
     rep->data.len = 128;
     rep->data.max_len = 128;
     return CS_OK;
@@ -637,7 +652,7 @@ cs_error ipc_test_handle_share_bad_out(void *ctx, const ipc_test_share_bad_out_r
     (void)req;
     if (rep == NULL)
         return CS_INVALIDARG;
-    rep->data.cap = (ipc_cap_t)1;
+    rep->data.cap = g_share_region_cap;
     rep->data.len = 129; // exceeds the IDL bound of 128
     rep->data.max_len = 129;
     return CS_OK;
@@ -719,15 +734,36 @@ static void test_generated_dispatch(test_ctx_t *ctx)
         TEST_CHECK_EQ_U(ctx, ipc_cap_release(notify_owner), CS_OK);
     }
 
-    // Shared-buffer bounds are enforced by the generated wrapper.
+    // Shared-memory region capability: allocate, map, use as shared buffer.
+    ipc_cap_t region = IPC_CAP_INVALID;
+    cs_error rerr = ipc_region_create(4096, &region);
+    TEST_CHECK_EQ_U(ctx, rerr, CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_cap_is_valid(region), 1);
+    TEST_CHECK_EQ_U(ctx, ipc_region_cap_validate(region, 4096), 1);
+    TEST_CHECK_EQ_U(ctx, ipc_region_cap_validate(region, 4097), 0);
+    TEST_CHECK_EQ_U(ctx, ipc_region_cap_validate(IPC_CAP_INVALID, 1), 0);
+    void *rptr = NULL;
+    uint32_t rlen = 0;
+    TEST_CHECK_EQ_U(ctx, ipc_region_map(region, &rptr, &rlen), CS_OK);
+    TEST_CHECK_EQ_U(ctx, rlen, 4096);
+    TEST_CHECK(ctx, rptr != NULL);
+    if (rptr != NULL) {
+        uint8_t *rb = (uint8_t *)rptr;
+        for (int i = 0; i < 12; i++)
+            rb[i] = (uint8_t)(i + 1);
+        TEST_CHECK_EQ_U(ctx, rb[11], 12);
+    }
+    g_share_region_cap = region;
+
+    // Shared-buffer bounds and region capability are enforced by the wrappers.
     ipc_test_share_len_req_t sreq;
     memset(&sreq, 0, sizeof(sreq));
-    sreq.buf.cap = client;
+    sreq.buf.cap = region;
     sreq.buf.len = 12;
     sreq.buf.max_len = 64;
     ipc_test_share_len_rep_t srep = { .sum = 0 };
     TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_OK);
-    TEST_CHECK_EQ_U(ctx, srep.sum, 12);
+    TEST_CHECK_EQ_U(ctx, srep.sum, 78); // 1+2+...+12
     sreq.buf.len = 65;
     TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_INVALIDARG);
     sreq.buf.len = 1;
@@ -740,6 +776,9 @@ static void test_generated_dispatch(test_ctx_t *ctx)
     sreq.buf.max_len = 64;
     sreq.buf.cap = IPC_CAP_INVALID;
     TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_INVALIDARG);
+    sreq.buf.cap = client; // endpoint cap is not a region capability
+    TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_INVALIDARG);
+    sreq.buf.cap = region;
     sreq.buf.len = 0;
     sreq.buf.max_len = 0;
     TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_OK);
@@ -751,12 +790,25 @@ static void test_generated_dispatch(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, ipc_test_share_out(client, &oreq, &orep), CS_OK);
     TEST_CHECK_EQ_U(ctx, orep.data.len, 128);
     TEST_CHECK_EQ_U(ctx, orep.data.max_len, 128);
+    TEST_CHECK_EQ_U(ctx, orep.data.cap, region);
 
     ipc_test_share_bad_out_req_t boreq;
     memset(&boreq, 0, sizeof(boreq));
     ipc_test_share_bad_out_rep_t borep;
     memset(&borep, 0, sizeof(borep));
     TEST_CHECK_EQ_U(ctx, ipc_test_share_bad_out(client, &boreq, &borep), CS_INVALIDARG);
+
+    // Region release invalidates all handles and frees the mapping.
+    TEST_CHECK_EQ_U(ctx, ipc_cap_release(region), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ipc_cap_is_valid(region), 0);
+    TEST_CHECK_EQ_U(ctx, ipc_region_cap_validate(region, 1), 0);
+    TEST_CHECK_EQ_U(ctx, ipc_region_map(region, &rptr, &rlen), CS_DNE);
+    g_share_region_cap = IPC_CAP_INVALID;
+    ipc_cap_t bad_region = IPC_CAP_INVALID;
+    TEST_CHECK_EQ_U(ctx, ipc_region_create(0, &bad_region), CS_INVALIDARG);
+    TEST_CHECK_EQ_U(ctx, bad_region, IPC_CAP_INVALID);
+    TEST_CHECK_EQ_U(ctx, ipc_region_create(4096, NULL), CS_INVALIDARG);
+    TEST_CHECK_EQ_U(ctx, ipc_region_map(client, &rptr, &rlen), CS_TYPEMISMATCH);
 
     TEST_CHECK_EQ_U(ctx, ipc_cap_release(client), CS_OK);
     TEST_CHECK_EQ_U(ctx, ipc_cap_is_valid(client), 0);

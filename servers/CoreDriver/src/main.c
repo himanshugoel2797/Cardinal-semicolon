@@ -12,6 +12,7 @@
 #include "SysReg/registry.h"
 #include "SysTaskMgr/task.h"
 #include "module_lib/module_def.h"
+#include <cardinal/module_keys.h>
 
 #include "initrd.h"
 #include "elf.h"
@@ -133,6 +134,11 @@ int module_init()
             if (hdr->uncompressed_len == 0 ||
                 (size_t)hdr->uncompressed_len > len - sizeof(ModuleHeader))
                 PANIC("[CoreDriver] Invalid module size");
+            if (hdr->elf_len == 0 || hdr->elf_len != hdr->uncompressed_len ||
+                (size_t)hdr->elf_len != len - sizeof(ModuleHeader) ||
+                VerifyModuleWithKeys(hdr, len, CARDINAL_KMOD_HMAC_KEY,
+                                     CARDINAL_SERV_HMAC_KEY) != 0)
+                PANIC("[CoreDriver] Module signature verification failed");
 
             // Align the in-place-loaded ELF as module_load() does.
             enum { MOD_ALIGN = 64 };

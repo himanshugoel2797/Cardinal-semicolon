@@ -45,6 +45,11 @@ typedef struct {
 // rejected rather than silently zero-extended.
 int VerifyModule(ModuleHeader *hdr, size_t buf_len, const char *key);
 
+// Verify against up to two signing keys (e.g. kernel-module and service keys).
+// Returns 0 if either key verifies the header+payload.
+int VerifyModuleWithKeys(ModuleHeader *hdr, size_t buf_len,
+                         const char *key1, const char *key2);
+
 int BuildModuleHeader(ModuleHeader *hdr, const char *module_name,
                       const char *dev_name, const char *dev_name2,
                       const char *min_ver, const char *maj_ver, const char *key,

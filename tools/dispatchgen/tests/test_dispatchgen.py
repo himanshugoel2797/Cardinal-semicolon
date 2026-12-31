@@ -447,6 +447,7 @@ class InvalidInputTests(unittest.TestCase):
     def test_cap_and_shared_reserved_names(self):
         for name in (
             "ipc_shared_buf_t", "ipc_call_oneway", "ipc_cap_is_valid",
+            "ipc_region_create", "ipc_region_map", "ipc_region_cap_validate",
             "IPC_CAP_QUALIFIER", "IPC_MUST_CHECK",
             "MUST_CHECK", "INTERRUPT", "CARDINAL_EXPORT", "CARDINAL_ENTRY",
             "PERCORE", "__user", "__kernel", "__shared", "__dma", "__mmio",
@@ -679,7 +680,7 @@ class GeneratedCodeTests(unittest.TestCase):
         self.assertIn("req->buf.len > 64u", source)
         self.assertIn("rep->data.len > rep->data.max_len", source)
         self.assertIn("rep->data.len > 128u", source)
-        self.assertIn("req->buf.cap == IPC_CAP_INVALID", source)
+        self.assertIn("ipc_region_cap_validate(req->buf.cap, req->buf.max_len)", source)
         self.assertIn("cs_error _err = ipc_call(", source)
         self.assertIn("cs_error _err = io_handle_share(", source)
         self.assertIn('_Static_assert(sizeof(io_share_req_t) ==', header)
@@ -831,6 +832,9 @@ cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req,
 cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *req,
                          uint32_t req_len);
 bool ipc_cap_is_valid(ipc_cap_t cap);
+cs_error ipc_region_create(uint32_t size, ipc_cap_t *out_cap);
+cs_error ipc_region_map(ipc_cap_t cap, void **out_ptr, uint32_t *out_len);
+bool ipc_region_cap_validate(ipc_cap_t cap, uint32_t max_len);
 #endif
 """
 
@@ -940,6 +944,10 @@ bool ipc_cap_is_valid(ipc_cap_t cap) {
     return cap == (ipc_cap_t)1 || cap == (ipc_cap_t)2;
 }
 
+bool ipc_region_cap_validate(ipc_cap_t cap, uint32_t max_len) {
+    return (cap == (ipc_cap_t)1 || cap == (ipc_cap_t)2) && max_len <= 128;
+}
+
 cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *req,
                          uint32_t req_len) {
     (void)cap;
@@ -1016,6 +1024,8 @@ int main(void) {
     assert(io_share(6, &sreq, &srep) == CS_INVALIDARG);
     sreq.buf.max_len = 64;
     sreq.buf.cap = IPC_CAP_INVALID;
+    assert(io_share(6, &sreq, &srep) == CS_INVALIDARG);
+    sreq.buf.cap = (ipc_cap_t)99;
     assert(io_share(6, &sreq, &srep) == CS_INVALIDARG);
     sreq.buf.cap = (ipc_cap_t)2;
     sreq.buf.len = 77; /* stub returns out-of-bounds out shared buffer */

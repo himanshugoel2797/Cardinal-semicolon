@@ -29,6 +29,10 @@ ENDFUNCTION(SET_PLATFORM)
 
 file(STRINGS "KMOD_HMAC_Key.txt" KMOD_HMAC_Key)
 file(STRINGS "SERV_HMAC_Key.txt" SERV_HMAC_Key)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernel/inc/cardinal/module_keys.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/cardinal/module_keys.h"
+    @ONLY)
 STRING(TIMESTAMP CURRENT_YEAR "%Y")
 SET(LIBS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libs")
 SET(LOAD_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/loadscript.txt")

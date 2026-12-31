@@ -39,6 +39,9 @@ void test_module(void) {
     CHECK(VerifyModule(&img.hdr, total, module_key) == 0);
     CHECK(VerifyModule(&img.hdr, total, module_wrong_key) != 0);
     CHECK(VerifyModule(&img.hdr, sizeof(ModuleHeader), module_key) != 0);
+    CHECK(VerifyModuleWithKeys(&img.hdr, total, module_wrong_key, module_key) == 0);
+    CHECK(VerifyModuleWithKeys(&img.hdr, total, module_wrong_key, module_wrong_key) != 0);
+    CHECK(VerifyModuleWithKeys(&img.hdr, total, NULL, NULL) != 0);
 
     // Payload tampering must invalidate the HMAC.
     img.payload[0] ^= 0x01;

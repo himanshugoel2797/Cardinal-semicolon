@@ -37,8 +37,13 @@ SET(TINYCC_KERNEL_SRCS
     "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/queue.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/stdlib.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/time.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../libs/module_lib/module.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../libs/crypto/sha256.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../libs/crypto/hmac.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/boot.S"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/trampoline.S")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/trampoline.S"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../KMOD_HMAC_Key.txt"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../SERV_HMAC_Key.txt")
 SET(TINYCC_KERNEL_HEADER "${TINYCC_SELFHOST_GEN_DIR}/tinycc_kernel_generated.h")
 ADD_CUSTOM_COMMAND(
     OUTPUT "${TINYCC_KERNEL_HEADER}"

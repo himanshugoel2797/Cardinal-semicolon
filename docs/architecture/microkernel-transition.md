@@ -161,8 +161,11 @@ callbacks and global lists:
 4. No capability enforcement: registry (`SysReg`) and object store (`SysObj`)
    are ambient global key-value stores; IRQs, MMIO, and DMA are ambient
    resources.
-5. Module signature verification is not wired into the loader; user image loading
-   bypasses the CELF header entirely.
+5. Module signature verification is now wired into `module_load`,
+   `module_user_load` and CoreDriver's driver loader (HMAC with the dev keys
+   generated from `KMOD_HMAC_Key.txt`/`SERV_HMAC_Key.txt`; a public-key or
+   rotation scheme and per-module key policy are still future work). Direct
+   test/tool calls to `user_elf_load`/`elf_load` bypass the CELF header.
 6. Syscall numbering is inconsistent and the syscall table is a flat global
    function-pointer table; there is no per-task syscall gating beyond a stub.
 7. Boot-time `devices.txt` binding is hard-coded in `CoreDriver`; the service
@@ -266,9 +269,15 @@ not interpreted at runtime. Proposed layout:
   - size/bounds-checking wrappers that reject wrong sizes, invalid shared
     buffer lengths, invalid embedded `in cap` handles (via
     `ipc_cap_is_valid`), and unknown opcodes; generated headers also
-    `_Static_assert` every struct's size/alignment. `cap` fields are still
-    opaque handles (TinyCC type-checks them); grant/translation/revocation of
+    `_Static_assert` every struct's size/alignment. Shared buffers are backed
+    by real region capabilities (`ipc_region_create`/`ipc_region_map`) mapped
+    into the kernel and validated via `ipc_region_cap_validate`. `cap` fields
+    are still opaque handles (TinyCC type-checks them); grant/translation of
     embedded capabilities and per-operation rights metadata remain future work.
+  - CELF module and user-image loading verifies the HMAC signature against
+    the generated kernel/service keys before mapping; tampered modules are
+    rejected. TinyCC emits per-function stack canaries with `ud2` on
+    corruption, and SysTaskMgr has an SMP atomics/spinlock stress test.
 - Generated code is ordinary C compiled into the existing CELF modules, so the
   toolchain, CI, SysTest, and host tests all apply unchanged.
 

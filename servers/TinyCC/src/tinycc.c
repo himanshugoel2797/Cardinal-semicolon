@@ -5303,7 +5303,8 @@ static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line,
     fsym->defined = false;
 
     cc->cur_func = fid;
-    cc->local_offset = 0;
+    // Reserve the slot at -8(%rbp) for the stack canary; locals start below it.
+    cc->local_offset = 8;
     cc->scope = NULL;
     push_scope(cc);
 
@@ -7027,7 +7028,7 @@ static void gen_function(cc_t *cc, int fid)
         cc_error(cc, 0, "interrupt handler cannot take parameters");
         return;
     }
-    if (naked && (fn->nparams > 0 || fn->frame_size > 0)) {
+    if (naked && (fn->nparams > 0 || fn->frame_size > 8)) {
         cc_error(cc, 0, "naked function cannot have parameters or locals");
         return;
     }
@@ -7038,7 +7039,10 @@ static void gen_function(cc_t *cc, int fid)
     fn->code_off = (int)cc->code_len;
     cc->cur_func = fid;
 
-    size_t frame = align_up((size_t)fn->frame_size, 16);
+    bool use_canary = !naked && fn->frame_size > 8;
+    uint64_t canary = 0x595e9fbd94fda766ULL ^ cc->text_base ^
+                      (uint64_t)fn->code_off;
+    size_t frame = use_canary ? align_up((size_t)fn->frame_size, 16) : 0;
     if (!naked) {
         if (interrupt) {
             // Save all general-purpose registers; the CPU interrupt frame sits
@@ -7055,12 +7059,20 @@ static void gen_function(cc_t *cc, int fid)
                 emit8(cc, 0x48); emit8(cc, 0x81); emit8(cc, 0xEC);
                 emit32(cc, (uint32_t)frame);
             }
+            if (use_canary) {
+                emit_movabs_rax_imm(cc, canary);
+                emit_store_reg_rbp(cc, 0, -8);
+            }
         } else {
             emit8(cc, 0x55); // push rbp
             emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xE5); // mov rbp, rsp
             if (frame > 0) {
                 emit8(cc, 0x48); emit8(cc, 0x81); emit8(cc, 0xEC);
                 emit32(cc, (uint32_t)frame);
+            }
+            if (use_canary) {
+                emit_movabs_rax_imm(cc, canary);
+                emit_store_reg_rbp(cc, 0, -8);
             }
             static const int arg_regs[6] = {7, 6, 2, 1, 8, 9}; // rdi rsi rdx rcx r8 r9
             for (int i = 0; i < fn->nparams && i < 6; i++)
@@ -7095,6 +7107,18 @@ static void gen_function(cc_t *cc, int fid)
 
     emit8(cc, 0x31); emit8(cc, 0xC0); // xor eax,eax
     bind_label(cc, ep);
+    if (use_canary) {
+        // Preserve rax (return value); check rbp-8 against the per-function
+        // canary and trap with ud2 on mismatch.
+        emit8(cc, 0x48); emit8(cc, 0x8B); emit8(cc, 0x95);
+        emit32(cc, (uint32_t)-8); // mov rdx, [rbp-8]
+        emit_movabs_rcx_imm(cc, canary);
+        emit8(cc, 0x48); emit8(cc, 0x39); emit8(cc, 0xCA); // cmp rdx, rcx
+        int canary_ok = new_label(cc);
+        emit_jcc_label(cc, 0x84, canary_ok);
+        emit8(cc, 0x0F); emit8(cc, 0x0B); // ud2
+        bind_label(cc, canary_ok);
+    }
     if (naked) {
         emit8(cc, 0xC3); // ret
         return;
