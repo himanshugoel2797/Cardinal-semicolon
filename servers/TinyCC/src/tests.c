@@ -837,6 +837,25 @@ static void test_language_edge_cases(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 23);
 }
 
+static void test_bool_type(test_ctx_t *ctx)
+{
+    const char *src =
+        "_Bool gb = 7;\n"
+        "int main() {\n"
+        "  _Bool b = 5; _Bool c = 0;\n"
+        "  b = 2; c = 9;\n"
+        "  int r = b + c + gb;\n"
+        "  _Bool d = (int)16; r += d;\n"
+        "  _Bool e = (_Bool)0; r += e;\n"
+        "  r += sizeof(_Bool);\n"
+        "  return r;\n"
+        "}\n";
+    // 1 + 1 + 1 + 1 + 0 + 1 = 5
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 5);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -947,6 +966,7 @@ void tinycc_register_tests(void)
         {"qualifiers_attributes", test_qualifiers_attributes, TEST_RUN_INLINE},
         {"forward_structs", test_forward_structs, TEST_RUN_INLINE},
         {"unions", test_unions, TEST_RUN_INLINE},
+        {"bool_type", test_bool_type, TEST_RUN_INLINE},
         {"language_edge_cases", test_language_edge_cases, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},

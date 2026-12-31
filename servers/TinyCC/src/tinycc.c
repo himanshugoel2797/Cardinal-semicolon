@@ -73,17 +73,19 @@ typedef struct type {
     member_t *members;
     int is_union;
     int is_unsigned;
+    int is_bool;
 } type_t;
 
-static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0, NULL, 0, 0};
-static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 0};
-static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 0};
-static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 0};
-static type_t ty_uchar_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1};
-static type_t ty_uint_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 1};
-static type_t ty_ulong_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 1};
-static type_t ty_short_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 0};
-static type_t ty_ushort_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 1};
+static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0, NULL, 0, 0, 0};
+static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 0, 0};
+static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 0, 0};
+static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 0, 0};
+static type_t ty_uchar_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 0};
+static type_t ty_uint_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 1, 0};
+static type_t ty_ulong_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 1, 0};
+static type_t ty_short_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 0, 0};
+static type_t ty_ushort_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 1, 0};
+static type_t ty_bool_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 1};
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -1926,7 +1928,7 @@ static bool is_type_start(cc_t *cc)
     return is_kw(cc, "int") || is_kw(cc, "long") || is_kw(cc, "char") ||
            is_kw(cc, "void") || is_kw(cc, "struct") || is_kw(cc, "union") ||
            is_kw(cc, "enum") || is_kw(cc, "unsigned") || is_kw(cc, "signed") ||
-           is_kw(cc, "short") || is_kw(cc, "const") || is_kw(cc, "volatile") ||
+           is_kw(cc, "short") || is_kw(cc, "_Bool") || is_kw(cc, "const") || is_kw(cc, "volatile") ||
            is_kw(cc, "static") || is_kw(cc, "extern") || is_kw(cc, "register") ||
            is_kw(cc, "typeof") || is_kw(cc, "__typeof__") || is_kw(cc, "__typeof") ||
            is_kw(cc, "_Alignas") || is_kw(cc, "alignas") ||
@@ -2942,6 +2944,7 @@ static type_t *parse_base_type(cc_t *cc)
         return is_unsigned ? &ty_ulong_s : &ty_long_s;
     }
     if (consume_kw(cc, "char")) return is_unsigned ? &ty_uchar_s : &ty_char_s;
+    if (consume_kw(cc, "_Bool")) return &ty_bool_s;
     if (consume_kw(cc, "void")) return &ty_void_s;
     if (is_short) return is_unsigned ? &ty_ushort_s : &ty_short_s;
     if (is_unsigned || is_signed)
@@ -4035,6 +4038,8 @@ static int parse_global_init_leaf(cc_t *cc, symbol_t *sym, type_t *ty, int off,
         cc_error(cc, line, "global initializer is not constant");
         return -1;
     }
+    if (ty->is_bool)
+        v = (v != 0) ? 1 : 0;
     return add_ginit(cc, sym, off, 1, (int)ty->size, v, 0);
 }
 
@@ -4186,7 +4191,7 @@ static void parse_global_initializer(cc_t *cc, symbol_t *sym, node_t *init, int 
         return;
     }
     sym->init_kind = 1;
-    sym->init_val = v;
+    sym->init_val = (sym->ty->is_bool && v != 0) ? 1 : v;
 }
 
 static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
@@ -4708,6 +4713,13 @@ static node_kind_t compound_to_kind(int op)
     }
 }
 
+static void emit_bool_normalize(cc_t *cc)
+{
+    emit8(cc, 0x48); emit8(cc, 0x85); emit8(cc, 0xC0); // test rax,rax
+    emit8(cc, 0x0F); emit8(cc, 0x95); emit8(cc, 0xC0); // setne al
+    emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, 0xB6); emit8(cc, 0xC0); // movzbq al,rax
+}
+
 static void emit_bitfield_load(cc_t *cc, node_t *m)
 {
     type_t uty = *m->ty;
@@ -4849,6 +4861,8 @@ static void gen_expr(cc_t *cc, node_t *n)
         return;
     case ND_CAST:
         gen_expr(cc, n->lhs);
+        if (n->ty != NULL && n->ty->is_bool)
+            emit_bool_normalize(cc);
         if (n->ty != NULL) {
             bool uns = n->ty->is_unsigned != 0;
             if (n->ty->size == 1) {
@@ -4988,6 +5002,8 @@ static void gen_expr(cc_t *cc, node_t *n)
         emit_push_rax(cc);
         if (n->op == OP_NONE) {
             gen_expr(cc, n->rhs);
+            if (n->lhs->ty->is_bool)
+                emit_bool_normalize(cc);
             emit_pop_rcx(cc);
             emit_store_rax_to_rcx(cc, n->lhs->ty);
         } else {
@@ -4997,6 +5013,8 @@ static void gen_expr(cc_t *cc, node_t *n)
             emit_mov_rcx_rax(cc);
             emit_pop_rax(cc);
             emit_binop(cc, compound_to_kind(n->op), n->lhs->ty, n->rhs->ty);
+            if (n->lhs->ty->is_bool)
+                emit_bool_normalize(cc);
             emit_pop_rcx(cc);
             emit_store_rax_to_rcx(cc, n->lhs->ty);
         }
@@ -5390,6 +5408,8 @@ static void gen_vardecl(cc_t *cc, node_t *n)
     emit_push_rax(cc);
     if (n->lhs != NULL) {
         gen_expr(cc, n->lhs);
+        if (sym->ty->is_bool)
+            emit_bool_normalize(cc);
     } else {
         emit8(cc, 0x31); emit8(cc, 0xC0); // xor eax,eax
     }
