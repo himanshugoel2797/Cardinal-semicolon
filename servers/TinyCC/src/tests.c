@@ -440,6 +440,12 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(strmacro, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 253);
 
+    const char *paste =
+        "#define CAT(a, b) a ## b\n"
+        "int main() { int foobar = 7; return CAT(foo, bar) + CAT(1, 2); }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(paste, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 19);
+
     const char *noninvoke =
         "#define F(x) ((x) + 1)\n"
         "int main() { int F = 5; return F; }\n";

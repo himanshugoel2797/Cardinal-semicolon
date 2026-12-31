@@ -700,7 +700,11 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                         if (paren == 0) {
                             const char *ae = s + j;
                             while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
-                            if (nargs < 16) { astart[nargs] = arg_s; aend[nargs] = ae; nargs++; }
+                            if (nargs < 16) {
+                                const char *as = arg_s;
+                                while (as < ae && (*as == ' ' || *as == '\t')) as++;
+                                astart[nargs] = as; aend[nargs] = ae; nargs++;
+                            }
                             j++;
                             break;
                         }
@@ -710,8 +714,11 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                     if (c == ',' && paren == 1) {
                         const char *ae = s + j;
                         while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
-                        if (nargs < 16) { astart[nargs] = arg_s; aend[nargs] = ae; nargs++; }
-                        else { cc_error(cc, 0, "too many macro arguments"); return -1; }
+                        if (nargs < 16) {
+                            const char *as = arg_s;
+                            while (as < ae && (*as == ' ' || *as == '\t')) as++;
+                            astart[nargs] = as; aend[nargs] = ae; nargs++;
+                        } else { cc_error(cc, 0, "too many macro arguments"); return -1; }
                         j++;
                         arg_s = s + j;
                         saw_any = true;
@@ -762,6 +769,14 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                                 if (sb_putc(&sub, b[bi++]) != 0) { free(sub.buf); return -1; }
                             } else if (c == q) break;
                         }
+                        continue;
+                    }
+                    if (b[bi] == '#' && bi + 1 < blen && b[bi + 1] == '#') {
+                        bi += 2;
+                        while (bi < blen && (b[bi] == ' ' || b[bi] == '\t')) bi++;
+                        while (sub.len > 0 && (sub.buf[sub.len - 1] == ' ' || sub.buf[sub.len - 1] == '\t'))
+                            sub.len--;
+                        sub.buf[sub.len] = 0;
                         continue;
                     }
                     if (b[bi] == '#' && !(bi + 1 < blen && b[bi + 1] == '#')) {
