@@ -607,6 +607,24 @@ static void test_bitfields(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 182581);
 }
 
+static void test_designated_initializers(test_ctx_t *ctx)
+{
+    const char *src =
+        "struct D { int a; int b; int c; };\n"
+        "struct D gd = { .c = 30, .a = 10 };\n"
+        "int garr[5] = { [2] = 22, [4] = 44 };\n"
+        "int main() {\n"
+        "  struct D d = { .b = 2, .a = 1 };\n"
+        "  int a[4] = { [1] = 11, [3] = 33 };\n"
+        "  return gd.a + gd.b + gd.c + garr[0] + garr[2] + garr[4]\n"
+        "       + d.a + d.b + d.c + a[0] + a[1] + a[2] + a[3];\n"
+        "}\n";
+    // 40 + 66 + 3 + 44 = 153
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 153);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -713,6 +731,7 @@ void tinycc_register_tests(void)
         {"many_args", test_many_args, TEST_RUN_INLINE},
         {"prototypes_string_concat", test_prototypes_and_string_concat, TEST_RUN_INLINE},
         {"bitfields", test_bitfields, TEST_RUN_INLINE},
+        {"designated_initializers", test_designated_initializers, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };

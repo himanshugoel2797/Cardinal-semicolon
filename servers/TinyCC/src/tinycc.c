@@ -2859,7 +2859,25 @@ static int parse_local_init_rec(cc_t *cc, type_t *ty, node_t *base, int line,
                 return -1;
             }
             int i = 0;
-            while (i < ty->array_len && !is_punct(cc, "}")) {
+            while (!is_punct(cc, "}") && peek(cc)->kind != TK_EOF) {
+                bool designated = false;
+                if (is_punct(cc, "[")) {
+                    advance(cc);
+                    node_t *ie = parse_cond(cc);
+                    int64_t iv = 0;
+                    if (ie == NULL || !eval_const(ie, &iv) || iv < 0 || iv >= ty->array_len) {
+                        cc_error(cc, line, "bad array designator");
+                        return -1;
+                    }
+                    if (!expect_punct(cc, "]") || !expect_punct(cc, "="))
+                        return -1;
+                    i = (int)iv;
+                    designated = true;
+                }
+                if (i < 0 || i >= ty->array_len) {
+                    if (designated) { cc_error(cc, line, "array designator out of range"); return -1; }
+                    break;
+                }
                 node_t *idx = new_num(cc, i, line);
                 node_t *add = new_binary(cc, ND_ADD, base, idx, line);
                 if (add == NULL) return -1;
@@ -2881,7 +2899,28 @@ static int parse_local_init_rec(cc_t *cc, type_t *ty, node_t *base, int line,
         }
         if (ty->kind == TY_STRUCT) {
             member_t *m = ty->members;
-            while (m != NULL && !is_punct(cc, "}")) {
+            while (!is_punct(cc, "}") && peek(cc)->kind != TK_EOF) {
+                if (is_punct(cc, ".")) {
+                    advance(cc);
+                    token_t *mt = peek(cc);
+                    if (mt->kind != TK_IDENT) {
+                        cc_error(cc, line, "expected field designator");
+                        return -1;
+                    }
+                    char fname[128];
+                    int fn = mt->len < 127 ? mt->len : 127;
+                    for (int k = 0; k < fn; k++) fname[k] = mt->start[k];
+                    fname[fn] = 0;
+                    advance(cc);
+                    member_t *found = find_member(ty, fname);
+                    if (found == NULL) {
+                        cc_error(cc, line, "unknown field designator");
+                        return -1;
+                    }
+                    if (!expect_punct(cc, "=")) return -1;
+                    m = found;
+                }
+                if (m == NULL) break;
                 node_t *mem = new_node(cc, ND_MEMBER, line);
                 if (mem == NULL) return -1;
                 mem->lhs = base;
@@ -3476,7 +3515,25 @@ static int parse_global_init_rec(cc_t *cc, symbol_t *sym, type_t *ty, int base_o
                 return -1;
             }
             int i = 0;
-            while (i < ty->array_len && !is_punct(cc, "}")) {
+            while (!is_punct(cc, "}") && peek(cc)->kind != TK_EOF) {
+                bool designated = false;
+                if (is_punct(cc, "[")) {
+                    advance(cc);
+                    node_t *ie = parse_cond(cc);
+                    int64_t iv = 0;
+                    if (ie == NULL || !eval_const(ie, &iv) || iv < 0 || iv >= ty->array_len) {
+                        cc_error(cc, line, "bad array designator");
+                        return -1;
+                    }
+                    if (!expect_punct(cc, "]") || !expect_punct(cc, "="))
+                        return -1;
+                    i = (int)iv;
+                    designated = true;
+                }
+                if (i < 0 || i >= ty->array_len) {
+                    if (designated) { cc_error(cc, line, "array designator out of range"); return -1; }
+                    break;
+                }
                 if (parse_global_init_rec(cc, sym, ty->base,
                                           base_off + i * (int)ty->base->size, line) != 0)
                     return -1;
@@ -3492,7 +3549,28 @@ static int parse_global_init_rec(cc_t *cc, symbol_t *sym, type_t *ty, int base_o
         }
         if (ty->kind == TY_STRUCT) {
             member_t *m = ty->members;
-            while (m != NULL && !is_punct(cc, "}")) {
+            while (!is_punct(cc, "}") && peek(cc)->kind != TK_EOF) {
+                if (is_punct(cc, ".")) {
+                    advance(cc);
+                    token_t *mt = peek(cc);
+                    if (mt->kind != TK_IDENT) {
+                        cc_error(cc, line, "expected field designator");
+                        return -1;
+                    }
+                    char fname[128];
+                    int fn = mt->len < 127 ? mt->len : 127;
+                    for (int k = 0; k < fn; k++) fname[k] = mt->start[k];
+                    fname[fn] = 0;
+                    advance(cc);
+                    member_t *found = find_member(ty, fname);
+                    if (found == NULL) {
+                        cc_error(cc, line, "unknown field designator");
+                        return -1;
+                    }
+                    if (!expect_punct(cc, "=")) return -1;
+                    m = found;
+                }
+                if (m == NULL) break;
                 if (m->bit_width > 0) {
                     node_t *expr = parse_assign(cc);
                     int64_t v = 0;

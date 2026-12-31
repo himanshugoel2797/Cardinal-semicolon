@@ -27,16 +27,16 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,328 lines C (`servers/TinyCC/src/tinycc.c`) | 117.6 KiB | Parses a practical C subset (structs/bitfields, typedefs, enums, switch, goto, function pointers, initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics, prototypes, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 20 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,406 lines C (`servers/TinyCC/src/tinycc.c`) | 120.0 KiB | Parses a practical C subset (structs/bitfields, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics, prototypes, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 21 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 723 lines C (`servers/Forth/src/forth.c` + `main.c`) | 20.1 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~7,500 lines of C and
-~174 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~7,575 lines of C and
+~176 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **179 tests, 0 failed** under KVM and TCG.
+the suite is **180 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -55,10 +55,10 @@ assembler, no linker, no external headers, and no libc dependency**:
   signed/unsigned variants, `void`, pointers, multi-dimensional arrays,
   `struct`/`union` (including integer bitfields), `typedef`, `enum`, function
   pointer types.
-- Globals (constant, string, function-address, and brace initializer lists),
-  string literals, local variables/arrays/structs, functions with up to 16
-  arguments (first 6 SysV registers + stack args), function pointers/indirect
-  calls.
+- Globals (constant, string, function-address, and brace/designated initializer
+  lists), string literals, local variables/arrays/structs, functions with up to
+  16 arguments (first 6 SysV registers + stack args), function
+  pointers/indirect calls.
 - Statements: blocks, declarations, `if`/`else`, `while`, `do`/`while`, `for`,
   `switch`/`case`/`default`, `return`, `break`, `continue`, `;`.
 - Expressions: assignment and compound assignment, prefix/postfix `++`/`--`,
@@ -97,7 +97,7 @@ globals.
 
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases (20) compile on-device and execute the emitted native
+`TinyCC.*` SysTest cases (21) compile on-device and execute the emitted native
 code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
@@ -138,6 +138,8 @@ code:
 - `bitfields`: packed unsigned/signed bitfields, signed extraction, assignment,
   wrapping compound assignment, postfix/prefix inc/dec, normal member after
   bitfields, and local/global struct initializers -> 182581.
+- `designated_initializers`: local/global `.field =` struct and `[index] =`
+  array designators with zero-fill of omitted elements -> 153.
 - `user_task_executes_compiled_elf`: compiles a prime-summation program
   (structs, loops, recursion-free helpers, switch, global pointer, `__syscall`)
   on-device, maps a result page into a fresh `task_permissions_none` address
@@ -150,8 +152,8 @@ code:
 ### Limitations / honest gaps
 
 This is intentionally a subset, not C11: no floating point, no variadic
-calls/macros, no token pasting/stringize, no designated initializers, no
-compound literals, and at most 16 arguments/parameters.
+calls/macros, no token pasting/stringize, no compound literals, and at most 16
+arguments/parameters.
 Unsigned arithmetic is evaluated in 64-bit cells (no strict 32-bit wrap on
 intermediate expressions), though loads/stores/casts truncate/zero-extend.
 `#include` is resolved before preprocessing (so an include inside an inactive
@@ -381,5 +383,5 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 179 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 180 tests, 0 failed ============`.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.
