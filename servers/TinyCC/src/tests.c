@@ -17,6 +17,7 @@
 #include "SysTaskMgr/task.h"
 #include "SysVirtualMemory/vmem.h"
 #include "SysPhysicalMemory/phys_mem.h"
+#include "SysTimer/timer.h"
 
 extern int user_elf_load(cs_id task_id, void *elf, size_t elf_len,
                          void (**entry_point)(void *));
@@ -227,6 +228,54 @@ static void test_elf_loader_accepts_image(test_ctx_t *ctx)
     tinycc_result_free(&res);
 }
 
+// End-to-end ring-3 test: compile a user ELF on-device, load it into a real
+// user task, start it, and verify it wrote a result into a page mapped into
+// that task's address space (proves the generated ELF executes as user code).
+static void test_user_task_executes_compiled_elf(test_ctx_t *ctx)
+{
+    const char *src =
+        "long *p = (long *)0x2000000;\n"
+        "int main() { *p = 42; while (1) { } return 0; }\n";
+    tinycc_result_t res;
+    TEST_CHECK_EQ_U(ctx, tinycc_compile(src, &res), 0);
+    if (res.elf == NULL) {
+        tinycc_result_free(&res);
+        return;
+    }
+
+    cs_id tid = 0;
+    cs_error err = task_create_kernel("tinycc_user_run", task_permissions_none, &tid);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err == CS_OK) {
+        cs_id shmid = 0;
+        err = task_map(tid, NULL, (intptr_t)0x2000000, 4096, task_map_none,
+                       task_map_perm_writeonly, task_map_perm_writeonly, 0, &shmid);
+        TEST_CHECK_EQ_U(ctx, err, CS_OK);
+
+        void (*entry)(void *) = NULL;
+        TEST_CHECK_EQ_U(ctx, user_elf_load(tid, res.elf, res.elf_len, &entry), 0);
+        TEST_CHECK_EQ_U(ctx, task_start_kernel(tid, (void *)entry, NULL), CS_OK);
+
+        intptr_t phys = 0;
+        uint64_t *alias = NULL;
+        if (task_virttophys(tid, (intptr_t)0x2000000, &phys) == CS_OK) {
+            intptr_t kv = vmem_phystovirt(phys, 4096, vmem_flags_cachewriteback);
+            alias = (uint64_t *)(uintptr_t)kv;
+        }
+        TEST_CHECK(ctx, alias != NULL);
+        if (alias != NULL) {
+            *alias = 0;
+            timer_timeout_t to;
+            timer_timeout_start(&to, SEC(2));
+            while (*alias != 42 && !timer_timeout_expired(&to))
+                task_yield();
+            TEST_CHECK_EQ_U(ctx, *alias, 42);
+        }
+        task_end_kernel(tid);
+    }
+    tinycc_result_free(&res);
+}
+
 static void test_error_reporting(test_ctx_t *ctx)
 {
     tinycc_result_t res;
@@ -241,14 +290,15 @@ static void test_error_reporting(test_ctx_t *ctx)
 
 void tinycc_register_tests(void)
 {
-    static const struct { const char *name; test_fn_t fn; } tests[] = {
-        {"add_main", test_add_main},
-        {"recursion_loop_globals", test_recursion_loop_globals},
-        {"arrays_pointers_strings", test_arrays_pointers_strings},
-        {"control_flow_ops", test_control_flow_ops},
-        {"increment_char_cast", test_increment_char_cast},
-        {"elf_loader_accepts_image", test_elf_loader_accepts_image},
-        {"error_reporting", test_error_reporting},
+    static const struct { const char *name; test_fn_t fn; test_run_t run; } tests[] = {
+        {"add_main", test_add_main, TEST_RUN_INLINE},
+        {"recursion_loop_globals", test_recursion_loop_globals, TEST_RUN_INLINE},
+        {"arrays_pointers_strings", test_arrays_pointers_strings, TEST_RUN_INLINE},
+        {"control_flow_ops", test_control_flow_ops, TEST_RUN_INLINE},
+        {"increment_char_cast", test_increment_char_cast, TEST_RUN_INLINE},
+        {"elf_loader_accepts_image", test_elf_loader_accepts_image, TEST_RUN_INLINE},
+        {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
+        {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };
     for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         test_def_t d;
@@ -256,7 +306,7 @@ void tinycc_register_tests(void)
         d.suite = "TinyCC";
         d.name = tests[i].name;
         d.fn = tests[i].fn;
-        d.run = TEST_RUN_INLINE;
+        d.run = tests[i].run;
         d.flags = TEST_FLAG_NONE;
         test_register(&d);
     }

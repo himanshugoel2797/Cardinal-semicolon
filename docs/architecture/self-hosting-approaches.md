@@ -27,7 +27,7 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 3,080 lines C (`servers/TinyCC/src/tinycc.c`) | 57.7 KiB | Parses a practical C subset, emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS | 7 |
+| A. Tiny native C compiler | `TinyCC.celf` | 3,080 lines C (`servers/TinyCC/src/tinycc.c`) | 57.7 KiB | Parses a practical C subset, emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 8 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 30.9 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow, calls, globals, tables/`call_indirect`, linear memory/data segments | 3 |
 | C. Extensible Forth runtime | `Forth.celf` | 626 lines C (`servers/Forth/src/forth.c`) | 19.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output | 5 |
 
@@ -36,7 +36,7 @@ For scale: these three implementations together are ~5,150 lines of C and
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **165 tests, 0 failed** under KVM (and TCG).
+the suite is **166 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -96,6 +96,10 @@ globals.
 - `elf_loader_accepts_image`: compiles with default user base `0x400000`,
   creates a real `task_permissions_none` task and loads the image through
   `user_elf_load()` (entry point matches).
+- `user_task_executes_compiled_elf`: compiles a user program on-device, maps a
+  result page into a fresh `task_permissions_none` address space, loads and
+  starts the ELF as a ring-3 user task, and verifies the program wrote `42` to
+  the mapped page before the test ends the task.
 - `error_reporting`: undefined identifiers and syntax errors fail cleanly with
   an error message instead of crashing.
 
@@ -285,4 +289,4 @@ cmake --build build --target image test-image
 ./scripts/run-tests-qemu.sh
 ```
 
-Expected in-OS result: `[SysTest] ============ 165 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 166 tests, 0 failed ============`.
