@@ -471,6 +471,21 @@ static bool is_intish(type_t *t)
     return t != NULL && (t->kind == TY_CHAR || t->kind == TY_INT || t->kind == TY_LONG);
 }
 
+static bool types_compatible(type_t *a, type_t *b)
+{
+    if (a == NULL || b == NULL)
+        return false;
+    if (a == b)
+        return true;
+    if (a->kind != b->kind)
+        return false;
+    if (a->kind == TY_PTR || a->kind == TY_ARRAY)
+        return types_compatible(a->base, b->base);
+    if (a->kind == TY_STRUCT)
+        return false;
+    return a->size == b->size && a->is_unsigned == b->is_unsigned;
+}
+
 static size_t align_up(size_t v, size_t a)
 {
     if (a == 0)
@@ -2332,6 +2347,44 @@ static node_t *parse_primary(cc_t *cc)
         n->str_id = id;
         n->ty = ptr_to(cc, &ty_char_s);
         return n;
+    }
+
+    if (is_kw(cc, "_Generic") && peek_n(cc, 1)->kind == TK_PUNCT &&
+        tok_text_is(peek_n(cc, 1), "(")) {
+        advance(cc); // _Generic
+        advance(cc); // (
+        node_t *ctrl = parse_assign(cc);
+        if (ctrl == NULL) return NULL;
+        if (!expect_punct(cc, ",")) return NULL;
+        type_t *ct = decay_type(cc, ctrl->ty);
+        node_t *chosen = NULL;
+        node_t *def = NULL;
+        for (;;) {
+            type_t *aty = NULL;
+            int is_default = 0;
+            if (consume_kw(cc, "default")) {
+                is_default = 1;
+            } else {
+                aty = parse_type(cc);
+                if (aty == NULL) return NULL;
+            }
+            if (!expect_punct(cc, ":")) return NULL;
+            node_t *val = parse_assign(cc);
+            if (val == NULL) return NULL;
+            if (is_default) {
+                def = val;
+            } else if (chosen == NULL && types_compatible(ct, aty)) {
+                chosen = val;
+            }
+            if (consume_punct(cc, ","))
+                continue;
+            break;
+        }
+        if (!expect_punct(cc, ")")) return NULL;
+        if (chosen != NULL) return chosen;
+        if (def != NULL) return def;
+        cc_error(cc, line, "no matching _Generic association");
+        return NULL;
     }
 
     if (is_kw(cc, "_Alignof") || is_kw(cc, "alignof")) {

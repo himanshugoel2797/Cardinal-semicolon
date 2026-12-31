@@ -897,6 +897,20 @@ static void test_flexible_array_member(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 73);
 }
 
+static void test_generic_selection(test_ctx_t *ctx)
+{
+    const char *src =
+        "#define TYPE_ID(x) _Generic((x), int: 1, char: 2, long: 3, default: 4)\n"
+        "int main() {\n"
+        "  int i = 0; char c = 0; long l = 0; short s = 0;\n"
+        "  return TYPE_ID(i) + TYPE_ID(c) * 10 + TYPE_ID(l) * 100 + TYPE_ID(s) * 1000;\n"
+        "}\n";
+    // 1 + 20 + 300 + 4000 = 4321
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 4321);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -1010,6 +1024,7 @@ void tinycc_register_tests(void)
         {"bool_type", test_bool_type, TEST_RUN_INLINE},
         {"packed_structs", test_packed_structs, TEST_RUN_INLINE},
         {"flexible_array_member", test_flexible_array_member, TEST_RUN_INLINE},
+        {"generic_selection", test_generic_selection, TEST_RUN_INLINE},
         {"language_edge_cases", test_language_edge_cases, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
