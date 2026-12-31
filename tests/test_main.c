@@ -19,6 +19,7 @@ int main(void) {
     test_png();
     test_module();
     test_time();
+    test_tinycc();
 
     printf("-------------------------\n");
     printf("%d checks, %d failed\n", g_checks_run, g_checks_failed);

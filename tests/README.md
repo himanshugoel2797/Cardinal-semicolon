@@ -30,3 +30,8 @@ using the `CHECK` / `CHECK_EQ_U` macros from `test_framework.h`, declare it in
 that header, and call it from `test_main.c`. Sources are globbed, so re-run
 `run-tests.sh` (which re-configures). Keep tests free of kernel dependencies;
 link real library sources via the `tests/CMakeLists.txt` rather than copying code.
+
+- **`test_tinycc.c`** — host-side TinyCC compile pipeline checks: ELF64
+  ET_EXEC headers/section counts, symbol lookup, includes/macros/structs/
+  bitfields/designated initializers, and error paths (no x86-64 execution; the
+  in-OS SysTest suite covers execution).

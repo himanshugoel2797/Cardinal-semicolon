@@ -1,0 +1,104 @@
+// Copyright (c) 2026 Himanshu Goel
+// MIT License
+//
+// Host-side tests for TinyCC's compile pipeline and ELF writer. These don't
+// execute x86-64 code (the in-OS SysTest suite does that); they verify parsing,
+// codegen metadata, ELF structure, symbols, includes, and error handling fast
+// without QEMU.
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "test_framework.h"
+#include "tinycc.h"
+
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rd64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i);
+    return v;
+}
+
+static const char *host_include(void *ctx, const char *name, int is_angle, size_t *len)
+{
+    (void)ctx;
+    (void)is_angle;
+    if (strcmp(name, "defs.h") == 0) {
+        static const char defs[] =
+            "#define BASE 10\n"
+            "#define MUL(a, b) ((a) * (b))\n";
+        *len = sizeof(defs) - 1;
+        return defs;
+    }
+    if (strcmp(name, "more.h") == 0) {
+        static const char more[] =
+            "#include \"defs.h\"\n"
+            "struct Pair { int a; unsigned b : 5; };\n"
+            "int helper(int x) { return x + BASE; }\n";
+        *len = sizeof(more) - 1;
+        return more;
+    }
+    return NULL;
+}
+
+void test_tinycc(void)
+{
+    tinycc_result_t res;
+    const char *src =
+        "int add(int a, int b) { return a + b; }\n"
+        "int main() { return add(40, 2); }\n";
+    CHECK_EQ_U(tinycc_compile(src, &res), 0);
+    CHECK(res.elf != NULL);
+    if (res.elf != NULL) {
+        CHECK_EQ_U(res.elf[0], 0x7F);
+        CHECK_EQ_U(res.elf[1], 'E');
+        CHECK_EQ_U(res.elf[2], 'L');
+        CHECK_EQ_U(res.elf[3], 'F');
+        CHECK_EQ_U(res.elf[4], 2); // ELFCLASS64
+        CHECK_EQ_U(rd16(res.elf + 16), 2); // ET_EXEC
+        CHECK_EQ_U(rd16(res.elf + 18), 62); // EM_x86_64
+        CHECK_EQ_U(rd16(res.elf + 58), 64); // shentsize
+        CHECK_EQ_U(rd16(res.elf + 60), 4);  // shnum
+        CHECK_EQ_U(rd64(res.elf + 24), res.entry);
+        CHECK(res.entry >= res.text_addr && res.entry < res.text_addr + res.text_len);
+        uint64_t addr = 0, size = 0;
+        int kind = 0;
+        CHECK_EQ_U(tinycc_find_symbol(&res, "add", &addr, &size, &kind), 0);
+        CHECK_EQ_U(kind, 1);
+        CHECK(addr >= res.text_addr && addr < res.text_addr + res.text_len);
+        CHECK_EQ_U(tinycc_find_symbol(&res, "main", &addr, &size, &kind), 0);
+        CHECK_EQ_U(tinycc_find_symbol(&res, "missing", &addr, &size, &kind) != 0, 1);
+    }
+    tinycc_result_free(&res);
+
+    // Includes, macros, structs/bitfields and designated initializers.
+    const char *complex =
+        "#include \"defs.h\"\n"
+        "#include <more.h>\n"
+        "struct Pair gp = { .a = 1, .b = 7 };\n"
+        "int main() { struct Pair p = { .a = 2, .b = 3 }; return helper(MUL(2, 3)) + p.b + gp.b; }\n";
+    CHECK_EQ_U(tinycc_compile_ex(complex, 0x400000ULL, host_include, NULL, &res), 0);
+    if (res.elf != NULL) {
+        uint64_t addr = 0;
+        CHECK_EQ_U(tinycc_find_symbol(&res, "main", &addr, NULL, NULL), 0);
+        CHECK_EQ_U(tinycc_find_symbol(&res, "helper", &addr, NULL, NULL), 0);
+    }
+    tinycc_result_free(&res);
+
+    CHECK(tinycc_compile_ex("#include \"nope.h\"\nint main(){return 0;}\n",
+                            0x400000ULL, host_include, NULL, &res) != 0);
+    CHECK(res.err[0] != 0);
+    tinycc_result_free(&res);
+
+    CHECK(tinycc_compile("int main() { return missing; }", &res) != 0);
+    CHECK(res.err[0] != 0);
+    tinycc_result_free(&res);
+
+    CHECK(tinycc_compile("_Static_assert(0, \"bad\"); int main(){return 0;}", &res) != 0);
+    tinycc_result_free(&res);
+}

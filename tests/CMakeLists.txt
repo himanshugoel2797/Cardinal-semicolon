@@ -27,16 +27,21 @@ SET_SOURCE_FILES_PROPERTIES("${TIME_SRC}" PROPERTIES
 SET(PNG_SRC "${LIBS_DIR}/png/png.c")
 SET(MINIZ_SRC "${LIBS_DIR}/miniz/miniz.c")
 SET(MODULE_SRC "${LIBS_DIR}/module_lib/module.c")
+SET(TINYCC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/src/tinycc.c")
+SET_SOURCE_FILES_PROPERTIES("${TINYCC_SRC}" PROPERTIES
+    COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
+    INCLUDE_DIRECTORIES "${COMMON_DIR}/inc;${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc")
 
 ADD_EXECUTABLE(cardinal_tests "${TEST_SRCS}" "${TIME_SRC}" "${PNG_SRC}"
-    "${MINIZ_SRC}" "${MODULE_SRC}")
+    "${MINIZ_SRC}" "${MODULE_SRC}" "${TINYCC_SRC}")
 TARGET_INCLUDE_DIRECTORIES(cardinal_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${LIBS_DIR}/crypto"
     "${LIBS_DIR}/png"
     "${LIBS_DIR}/miniz"
     "${LIBS_DIR}/module_lib"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../servers/CoreNetwork/inc")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../servers/CoreNetwork/inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc")
 TARGET_LINK_LIBRARIES(cardinal_tests crypto)
 
 ADD_TEST(NAME cardinal_tests COMMAND cardinal_tests)
