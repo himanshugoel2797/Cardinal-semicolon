@@ -366,6 +366,22 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(cond, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 15);
 
+    const char *fmacro =
+        "#define ADD(a, b) ((a) + (b))\n"
+        "#define SQ(x) ((x) * (x))\n"
+        "#define APPLY(f, x) f(x)\n"
+        "#define N 3\n"
+        "int main() { return ADD(SQ(N), APPLY(SQ, ADD(2, 4))); }\n";
+    // SQ(3)=9, ADD(2,4)=6, SQ(6)=36, ADD(9,36)=45
+    TEST_CHECK_EQ_U(ctx, compile_and_call(fmacro, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 45);
+
+    const char *noninvoke =
+        "#define F(x) ((x) + 1)\n"
+        "int main() { int F = 5; return F; }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(noninvoke, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 5);
+
     tinycc_result_t res;
     TEST_CHECK(ctx, tinycc_compile("#define N 4\n#undef N\nint main() { return N; }\n", &res) != 0);
     tinycc_result_free(&res);
@@ -389,6 +405,28 @@ static void test_static_locals(test_ctx_t *ctx)
     long r = -1;
     TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 136);
+}
+
+static void test_goto_labels(test_ctx_t *ctx)
+{
+    const char *src =
+        "int main() {\n"
+        "  int i = 0; int s = 0;\n"
+        "again:\n"
+        "  if (i >= 5) goto done;\n"
+        "  s += i; i++;\n"
+        "  goto again;\n"
+        "done:\n"
+        "  return s;\n"
+        "}\n";
+    // 0 + 1 + 2 + 3 + 4 = 10
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 10);
+
+    tinycc_result_t res;
+    TEST_CHECK(ctx, tinycc_compile("int main() { goto missing; }", &res) != 0);
+    tinycc_result_free(&res);
 }
 
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
@@ -490,6 +528,7 @@ void tinycc_register_tests(void)
         {"initializer_lists", test_initializer_lists, TEST_RUN_INLINE},
         {"preprocessor", test_preprocessor, TEST_RUN_INLINE},
         {"static_locals", test_static_locals, TEST_RUN_INLINE},
+        {"goto_labels", test_goto_labels, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };

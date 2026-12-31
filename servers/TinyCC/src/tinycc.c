@@ -28,6 +28,9 @@ typedef struct cc cc_t;
 typedef struct macro {
     char *name;
     char *body;
+    char *params[8];
+    int nparams;
+    int is_func;
     struct macro *next;
 } macro_t;
 
@@ -139,6 +142,8 @@ typedef enum {
     ND_MEMBER,
     ND_SWITCH,
     ND_CASE,
+    ND_LABEL,
+    ND_GOTO,
     ND_BLOCK,
     ND_EXPR_STMT,
     ND_IF,
@@ -160,6 +165,7 @@ struct node {
     int64_t ival;
     int str_id;
     int op; // assignment/compound op token
+    char *label_name;
 
     symbol_t *sym;
     node_t *lhs;
@@ -309,6 +315,9 @@ struct cc {
     struct struct_tag *struct_tags;
     int switch_depth;
     int static_counter;
+
+    struct { char *name; int id; } fn_labels[64];
+    int fn_label_count;
 
     // codegen state
     int epilogue_label;
@@ -495,19 +504,45 @@ static macro_t *find_macro(cc_t *cc, const char *name)
     return NULL;
 }
 
-static int define_macro(cc_t *cc, const char *name, const char *body, int line)
+static macro_t *get_macro_slot(cc_t *cc, const char *name)
 {
     macro_t *m = find_macro(cc, name);
     if (m == NULL) {
         m = (macro_t *)arena_alloc(cc, sizeof(macro_t));
-        if (m == NULL) return -1;
+        if (m == NULL) return NULL;
         m->name = arena_strndup(cc, name, (int)strlen(name));
-        if (m->name == NULL) return -1;
+        if (m->name == NULL) return NULL;
         m->next = cc->macros;
         cc->macros = m;
     }
+    return m;
+}
+
+static int define_macro(cc_t *cc, const char *name, const char *body, int line)
+{
+    macro_t *m = get_macro_slot(cc, name);
+    if (m == NULL) return -1;
     m->body = arena_strndup(cc, body, (int)strlen(body));
     if (m->body == NULL) return -1;
+    m->is_func = 0;
+    m->nparams = 0;
+    (void)line;
+    return 0;
+}
+
+static int define_func_macro(cc_t *cc, const char *name, char params[][64],
+                             int nparams, const char *body, int line)
+{
+    macro_t *m = get_macro_slot(cc, name);
+    if (m == NULL) return -1;
+    m->body = arena_strndup(cc, body, (int)strlen(body));
+    if (m->body == NULL) return -1;
+    m->is_func = 1;
+    m->nparams = nparams;
+    for (int i = 0; i < nparams; i++) {
+        m->params[i] = arena_strndup(cc, params[i], (int)strlen(params[i]));
+        if (m->params[i] == NULL) return -1;
+    }
     (void)line;
     return 0;
 }
@@ -577,7 +612,126 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
             for (size_t j = 0; j < nl; j++) name[j] = s[start + j];
             name[nl] = 0;
             macro_t *m = find_macro(cc, name);
-            if (m != NULL) {
+            if (m != NULL && m->is_func) {
+                size_t j = i;
+                while (j < n && (s[j] == ' ' || s[j] == '\t')) j++;
+                if (j >= n || s[j] != '(') {
+                    if (sb_putn(sb, s + start, i - start) != 0) return -1;
+                    continue;
+                }
+                j++; // '('
+                const char *astart[8];
+                const char *aend[8];
+                int nargs = 0;
+                bool saw_any = false;
+                int paren = 1;
+                const char *arg_s = s + j;
+                while (j < n) {
+                    char c = s[j];
+                    if (c == '"' || c == '\'') {
+                        char q = c;
+                        j++;
+                        while (j < n) {
+                            if (s[j] == '\\' && j + 1 < n) { j += 2; continue; }
+                            if (s[j] == q) { j++; break; }
+                            j++;
+                        }
+                        saw_any = true;
+                        continue;
+                    }
+                    if (c == '(') {
+                        paren++;
+                        saw_any = true;
+                        j++;
+                        continue;
+                    }
+                    if (c == ')') {
+                        paren--;
+                        if (paren == 0) {
+                            const char *ae = s + j;
+                            while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
+                            if (nargs < 8) { astart[nargs] = arg_s; aend[nargs] = ae; nargs++; }
+                            j++;
+                            break;
+                        }
+                        j++;
+                        continue;
+                    }
+                    if (c == ',' && paren == 1) {
+                        const char *ae = s + j;
+                        while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
+                        if (nargs < 8) { astart[nargs] = arg_s; aend[nargs] = ae; nargs++; }
+                        else { cc_error(cc, 0, "too many macro arguments"); return -1; }
+                        j++;
+                        arg_s = s + j;
+                        saw_any = true;
+                        continue;
+                    }
+                    if (c != ' ' && c != '\t')
+                        saw_any = true;
+                    j++;
+                }
+                if (paren != 0) {
+                    cc_error(cc, 0, "unterminated macro invocation");
+                    return -1;
+                }
+                if (!saw_any && nargs == 1) {
+                    astart[0] = aend[0];
+                    nargs = 0;
+                }
+                if (nargs != m->nparams) {
+                    cc_error(cc, 0, "wrong number of macro arguments");
+                    return -1;
+                }
+                // Substitute params in the macro body.
+                sbuf_t sub;
+                memset(&sub, 0, sizeof(sub));
+                if (sb_reserve(&sub, 32) != 0) { cc_error(cc, 0, "out of memory"); return -1; }
+                sub.buf[0] = 0;
+                const char *b = m->body;
+                size_t blen = strlen(b), bi = 0;
+                while (bi < blen) {
+                    if (b[bi] == '"' || b[bi] == '\'') {
+                        char q = b[bi];
+                        if (sb_putc(&sub, b[bi++]) != 0) { free(sub.buf); return -1; }
+                        while (bi < blen) {
+                            char c = b[bi++];
+                            if (sb_putc(&sub, c) != 0) { free(sub.buf); return -1; }
+                            if (c == '\\' && bi < blen) {
+                                if (sb_putc(&sub, b[bi++]) != 0) { free(sub.buf); return -1; }
+                            } else if (c == q) break;
+                        }
+                        continue;
+                    }
+                    if (is_ident_start((unsigned char)b[bi])) {
+                        size_t bs = bi;
+                        while (bi < blen && is_ident_char((unsigned char)b[bi])) bi++;
+                        char pname[64];
+                        size_t pn = bi - bs;
+                        if (pn > 63) pn = 63;
+                        for (size_t k = 0; k < pn; k++) pname[k] = b[bs + k];
+                        pname[pn] = 0;
+                        int found = -1;
+                        for (int pi = 0; pi < m->nparams; pi++) {
+                            if (strcmp(m->params[pi], pname) == 0) { found = pi; break; }
+                        }
+                        if (found >= 0) {
+                            if (sb_putn(&sub, astart[found], (size_t)(aend[found] - astart[found])) != 0) {
+                                free(sub.buf); return -1;
+                            }
+                        } else {
+                            if (sb_putn(&sub, b + bs, bi - bs) != 0) { free(sub.buf); return -1; }
+                        }
+                        continue;
+                    }
+                    if (sb_putc(&sub, b[bi++]) != 0) { free(sub.buf); return -1; }
+                }
+                int er = expand_text(cc, sb, sub.buf, sub.len, depth + 1, block_comment);
+                free(sub.buf);
+                if (er != 0) return -1;
+                i = j;
+                continue;
+            } else if (m != NULL) {
                 if (expand_text(cc, sb, m->body, strlen(m->body), depth + 1, block_comment) != 0)
                     return -1;
             } else {
@@ -776,6 +930,34 @@ static int preprocess_source(cc_t *cc)
                 int nl = (int)(q - ns) < 127 ? (int)(q - ns) : 127;
                 for (int i = 0; i < nl; i++) name[i] = ns[i];
                 name[nl] = 0;
+                char params[8][64];
+                int nparams = 0;
+                bool is_func_macro = false;
+                if (q < line_end && *q == '(') {
+                    is_func_macro = true;
+                    q++;
+                    for (;;) {
+                        while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                        if (q < line_end && *q == ')') { q++; break; }
+                        const char *ps = q;
+                        while (q < line_end && is_ident_char((unsigned char)*q)) q++;
+                        if (q == ps || nparams >= 8) {
+                            cc_error(cc, line_no, "bad macro parameter list");
+                            free(out.buf);
+                            return -1;
+                        }
+                        int pl = (int)(q - ps) < 63 ? (int)(q - ps) : 63;
+                        for (int i = 0; i < pl; i++) params[nparams][i] = ps[i];
+                        params[nparams][pl] = 0;
+                        nparams++;
+                        while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                        if (q < line_end && *q == ',') { q++; continue; }
+                        if (q < line_end && *q == ')') { q++; break; }
+                        cc_error(cc, line_no, "bad macro parameter list");
+                        free(out.buf);
+                        return -1;
+                    }
+                }
                 while (q < line_end && (*q == ' ' || *q == '\t')) q++;
                 const char *bs = q;
                 const char *be = line_end;
@@ -785,7 +967,9 @@ static int preprocess_source(cc_t *cc)
                 if (bl > 255) bl = 255;
                 for (int i = 0; i < bl; i++) body[i] = bs[i];
                 body[bl] = 0;
-                if (define_macro(cc, name, body, line_no) != 0) {
+                int dr = is_func_macro ? define_func_macro(cc, name, params, nparams, body, line_no)
+                                       : define_macro(cc, name, body, line_no);
+                if (dr != 0) {
                     free(out.buf);
                     return -1;
                 }
@@ -2811,6 +2995,24 @@ static node_t *parse_stmt(cc_t *cc)
         return n;
     }
 
+    if (peek(cc)->kind == TK_IDENT && peek_n(cc, 1)->kind == TK_PUNCT &&
+        tok_text_is(peek_n(cc, 1), ":")) {
+        token_t *lt = peek(cc);
+        char name[128];
+        int n = lt->len < 127 ? lt->len : 127;
+        for (int i = 0; i < n; i++) name[i] = lt->start[i];
+        name[n] = 0;
+        advance(cc);
+        advance(cc); // ':'
+        node_t *st = parse_stmt(cc);
+        if (st == NULL) return NULL;
+        node_t *ln = new_node(cc, ND_LABEL, line);
+        if (ln == NULL) return NULL;
+        ln->label_name = arena_strndup(cc, name, (int)strlen(name));
+        ln->lhs = st;
+        return ln;
+    }
+
     if (consume_kw(cc, "if")) {
         if (!expect_punct(cc, "(")) return NULL;
         node_t *c = parse_expr(cc);
@@ -2898,6 +3100,24 @@ static node_t *parse_stmt(cc_t *cc)
         n->inc = inc;
         n->body = b;
         return n;
+    }
+
+    if (consume_kw(cc, "goto")) {
+        token_t *lt = peek(cc);
+        if (lt->kind != TK_IDENT) {
+            cc_error(cc, line, "expected label name after goto");
+            return NULL;
+        }
+        char name[128];
+        int n = lt->len < 127 ? lt->len : 127;
+        for (int i = 0; i < n; i++) name[i] = lt->start[i];
+        name[n] = 0;
+        advance(cc);
+        if (!expect_punct(cc, ";")) return NULL;
+        node_t *gn = new_node(cc, ND_GOTO, line);
+        if (gn == NULL) return NULL;
+        gn->label_name = arena_strndup(cc, name, (int)strlen(name));
+        return gn;
     }
 
     if (consume_kw(cc, "return")) {
@@ -3891,6 +4111,23 @@ static void gen_expr(cc_t *cc, node_t *n)
     }
 }
 
+static int get_fn_label(cc_t *cc, const char *name, int line)
+{
+    for (int i = 0; i < cc->fn_label_count; i++) {
+        if (strcmp(cc->fn_labels[i].name, name) == 0)
+            return cc->fn_labels[i].id;
+    }
+    if (cc->fn_label_count >= 64) {
+        cc_error(cc, line, "too many labels in function");
+        return -1;
+    }
+    int id = new_label(cc);
+    cc->fn_labels[cc->fn_label_count].name = arena_strndup(cc, name, (int)strlen(name));
+    cc->fn_labels[cc->fn_label_count].id = id;
+    cc->fn_label_count++;
+    return id;
+}
+
 static void collect_cases(node_t *n, node_t **arr, int *count, int max)
 {
     if (n == NULL || n->kind == ND_SWITCH)
@@ -3967,6 +4204,19 @@ static void gen_stmt(cc_t *cc, node_t *n)
         bind_label(cc, n->op);
         gen_stmt(cc, n->lhs);
         return;
+    case ND_LABEL: {
+        int id = get_fn_label(cc, n->label_name, n->line);
+        if (id < 0) return;
+        bind_label(cc, id);
+        gen_stmt(cc, n->lhs);
+        return;
+    }
+    case ND_GOTO: {
+        int id = get_fn_label(cc, n->label_name, n->line);
+        if (id < 0) return;
+        emit_jmp_label(cc, id);
+        return;
+    }
     case ND_VARDECL:
         gen_vardecl(cc, n);
         return;
@@ -4152,6 +4402,7 @@ static void gen_function(cc_t *cc, int fid)
     int saved_cont = cc->cont_sp;
     cc->break_sp = 0;
     cc->cont_sp = 0;
+    cc->fn_label_count = 0;
 
     // gen_stmt handles ND_VARDECL via gen_vardecl? We need to wire it:
     // gen_stmt has a stub for ND_VARDECL that does nothing. Instead walk with a
@@ -4160,6 +4411,14 @@ static void gen_function(cc_t *cc, int fid)
 
     cc->break_sp = saved_break;
     cc->cont_sp = saved_cont;
+
+    for (int i = 0; i < cc->fn_label_count; i++) {
+        int id = cc->fn_labels[i].id;
+        if (id < 0 || id >= cc->nlabels || cc->label_pos[id] < 0) {
+            cc_error(cc, 0, "goto to undefined label");
+            return;
+        }
+    }
 
     emit8(cc, 0x31); emit8(cc, 0xC0); // xor eax,eax
     bind_label(cc, ep);
