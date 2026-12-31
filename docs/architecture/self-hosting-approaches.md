@@ -27,12 +27,12 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,720 lines C (`servers/TinyCC/src/tinycc.c`) | 128.7 KiB | Parses a practical C subset (structs/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 23 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,760 lines C (`servers/TinyCC/src/tinycc.c`) | 129.9 KiB | Parses a practical C subset (structs/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 23 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 790 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.4 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, memory, `."` string output, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~7,940 lines of C and
-~186 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~8,000 lines of C and
+~187 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
@@ -67,7 +67,8 @@ assembler, no linker, no external headers, and no libc dependency**:
   access (including bitfield read/write/compound/inc/dec), function calls,
   struct copy assignment.
 - `static` local variables (backed by unique globals), `restrict`/inline/
-  `__attribute__((...))` qualifiers, object-like and function-like
+  `__attribute__((...))`/`_Alignas` qualifiers, `_Alignof`/`alignof` and
+  `typeof`/`__typeof__`, object-like and function-like
   `#define`/`#undef` (up to 8 params, nested expansion),
   conditional `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif` with a full
   `#if` expression evaluator (`defined()`, arithmetic/bitwise/comparison/logical
@@ -148,7 +149,8 @@ code:
 - `designated_initializers`: local/global `.field =` struct and `[index] =`
   array designators with zero-fill of omitted elements -> 153.
 - `qualifiers_attributes`: `__attribute__((...))` on function/global
-  declarations and `restrict` pointer qualifiers -> 49.
+  declarations, `restrict` pointer qualifiers, `typeof`, `_Alignof` and
+  `_Alignas` -> 60.
 - `forward_structs`: forward-declared mutually-referential structs through
   pointers -> 10.
 - `user_task_executes_compiled_elf`: compiles a prime-summation program

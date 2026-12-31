@@ -664,12 +664,14 @@ static void test_qualifiers_attributes(test_ctx_t *ctx)
         "int g __attribute__((aligned(8))) = 7;\n"
         "int main() {\n"
         "  int x = 20, y = 22;\n"
-        "  return add(&x, &y) + g;\n"
+        "  typeof(int) z = 3;\n"
+        "  _Alignas(16) int w = 4;\n"
+        "  return add(&x, &y) + g + _Alignof(int) + z + w;\n"
         "}\n";
-    // 42 + 7 = 49
+    // 42 + 7 + 4 + 3 + 4 = 60
     long r = -1;
     TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
-    TEST_CHECK_EQ_U(ctx, r, 49);
+    TEST_CHECK_EQ_U(ctx, r, 60);
 }
 
 static void test_forward_structs(test_ctx_t *ctx)

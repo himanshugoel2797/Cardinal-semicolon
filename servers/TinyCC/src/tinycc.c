@@ -1790,6 +1790,8 @@ static bool is_type_start(cc_t *cc)
            is_kw(cc, "enum") || is_kw(cc, "unsigned") || is_kw(cc, "signed") ||
            is_kw(cc, "short") || is_kw(cc, "const") || is_kw(cc, "volatile") ||
            is_kw(cc, "static") || is_kw(cc, "extern") || is_kw(cc, "register") ||
+           is_kw(cc, "typeof") || is_kw(cc, "__typeof__") || is_kw(cc, "__typeof") ||
+           is_kw(cc, "_Alignas") || is_kw(cc, "alignas") ||
            is_typedef_token(cc);
 }
 
@@ -1823,6 +1825,18 @@ static void skip_type_qualifiers(cc_t *cc)
             is_kw(cc, "restrict") || is_kw(cc, "__restrict") || is_kw(cc, "__restrict__") ||
             is_kw(cc, "__inline") || is_kw(cc, "__inline__") || is_kw(cc, "_Noreturn")) {
             advance(cc);
+            continue;
+        }
+        if (is_kw(cc, "_Alignas") || is_kw(cc, "alignas")) {
+            advance(cc);
+            if (consume_punct(cc, "(")) {
+                int depth = 1;
+                while (depth > 0 && peek(cc)->kind != TK_EOF) {
+                    if (is_punct(cc, "(")) { depth++; advance(cc); }
+                    else if (is_punct(cc, ")")) { depth--; advance(cc); }
+                    else advance(cc);
+                }
+            }
             continue;
         }
         break;
@@ -2159,6 +2173,15 @@ static node_t *parse_primary(cc_t *cc)
         n->str_id = id;
         n->ty = ptr_to(cc, &ty_char_s);
         return n;
+    }
+
+    if (is_kw(cc, "_Alignof") || is_kw(cc, "alignof")) {
+        advance(cc);
+        if (!expect_punct(cc, "(")) return NULL;
+        type_t *ty = parse_type(cc);
+        if (ty == NULL) return NULL;
+        if (!expect_punct(cc, ")")) return NULL;
+        return new_num(cc, (int64_t)(ty->align ? ty->align : 1), line);
     }
 
     if (is_kw(cc, "sizeof")) {
@@ -2741,6 +2764,23 @@ static type_t *parse_base_type(cc_t *cc)
     if (is_short) return is_unsigned ? &ty_ushort_s : &ty_short_s;
     if (is_unsigned || is_signed)
         return is_unsigned ? &ty_uint_s : &ty_int_s;
+
+    if (is_kw(cc, "typeof") || is_kw(cc, "__typeof__") || is_kw(cc, "__typeof")) {
+        advance(cc);
+        if (!expect_punct(cc, "("))
+            return NULL;
+        type_t *ty = NULL;
+        if (is_type_start(cc))
+            ty = parse_type(cc);
+        else {
+            node_t *e = parse_expr(cc);
+            if (e == NULL) return NULL;
+            ty = e->ty;
+        }
+        if (ty == NULL || !expect_punct(cc, ")"))
+            return NULL;
+        return ty;
+    }
 
     token_t *t = peek(cc);
     if (t->kind == TK_IDENT) {
