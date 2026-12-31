@@ -27,12 +27,12 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,821 lines C (`servers/TinyCC/src/tinycc.c`) | 134.0 KiB | Parses a practical C subset (structs/unions/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 24 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,850 lines C (`servers/TinyCC/src/tinycc.c`) | 135.4 KiB | Parses a practical C subset (structs/unions/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 24 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 800 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~8,070 lines of C and
-~192 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~8,095 lines of C and
+~193 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
@@ -69,8 +69,8 @@ assembler, no linker, no external headers, and no libc dependency**:
 - `static` local variables (backed by unique globals), `restrict`/inline/
   `__attribute__((...))`/`_Alignas` qualifiers, `_Alignof`/`alignof` and
   `typeof`/`__typeof__`, object-like and function-like
-  `#define`/`#undef` (up to 8 params, variadic `...`/`__VA_ARGS__`, nested
-  expansion), predefined `__LINE__`/`__FILE__`,
+  `#define`/`#undef` (up to 8 params, variadic `...`/`__VA_ARGS__`, `#x`
+  stringize, nested expansion), predefined `__LINE__`/`__FILE__`,
   conditional `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif` with a full
   `#if` expression evaluator (`defined()`, arithmetic/bitwise/comparison/logical
   operators, parentheses, ternary), `#error`/`#warning`/`#pragma` (incl.
@@ -129,8 +129,8 @@ code:
 - `initializer_lists`: local/global array and struct brace initializers, nested
   arrays, pointer arrays, string arrays -> 611.
 - `preprocessor`: object-like, function-like and variadic macros (nested
-  args/calls, `__VA_ARGS__`), `__LINE__`/`__FILE__`, redefinition, strings left
-  untouched, `#undef`,
+  args/calls, `__VA_ARGS__`, `#x` stringize), `__LINE__`/`__FILE__`,
+  redefinition, strings left untouched, `#undef`,
   `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, `defined()` and expression
   evaluation (`#if defined(A) && (A == 1)`), `_Static_assert`/`#error`/`#pragma`,
   non-invocation fallback, rejected `#include` without a resolver and

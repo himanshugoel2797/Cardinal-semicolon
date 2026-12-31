@@ -764,6 +764,35 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                         }
                         continue;
                     }
+                    if (b[bi] == '#' && !(bi + 1 < blen && b[bi + 1] == '#')) {
+                        size_t hi = bi + 1;
+                        while (hi < blen && (b[hi] == ' ' || b[hi] == '\t')) hi++;
+                        size_t hs = hi;
+                        while (hi < blen && is_ident_char((unsigned char)b[hi])) hi++;
+                        char hname[64];
+                        size_t hn = hi - hs;
+                        if (hn > 63) hn = 63;
+                        for (size_t k = 0; k < hn; k++) hname[k] = b[hs + k];
+                        hname[hn] = 0;
+                        int hfound = -1;
+                        for (int pi = 0; pi < m->nparams; pi++) {
+                            if (strcmp(m->params[pi], hname) == 0) { hfound = pi; break; }
+                        }
+                        if (hfound >= 0) {
+                            if (sb_putc(&sub, '"') != 0) { free(sub.buf); return -1; }
+                            const char *as = astart[hfound];
+                            const char *ae = aend[hfound];
+                            for (const char *ap = as; ap < ae; ap++) {
+                                if (*ap == '"' || *ap == '\\') {
+                                    if (sb_putc(&sub, '\\') != 0) { free(sub.buf); return -1; }
+                                }
+                                if (sb_putc(&sub, *ap) != 0) { free(sub.buf); return -1; }
+                            }
+                            if (sb_putc(&sub, '"') != 0) { free(sub.buf); return -1; }
+                            bi = hi;
+                            continue;
+                        }
+                    }
                     if (is_ident_start((unsigned char)b[bi])) {
                         size_t bs = bi;
                         while (bi < blen && is_ident_char((unsigned char)b[bi])) bi++;

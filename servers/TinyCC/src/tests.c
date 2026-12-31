@@ -428,6 +428,18 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(linefile, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 5);
 
+    const char *strmacro =
+        "#define STR(x) #x\n"
+        "int main() {\n"
+        "  char *a = STR(hello);\n"
+        "  char *b = STR(42);\n"
+        "  char *c = STR(a + b);\n"
+        "  return a[0] + b[0] + c[0];\n"
+        "}\n";
+    // 'h' (104) + '4' (52) + 'a' (97) = 253
+    TEST_CHECK_EQ_U(ctx, compile_and_call(strmacro, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 253);
+
     const char *noninvoke =
         "#define F(x) ((x) + 1)\n"
         "int main() { int F = 5; return F; }\n";
