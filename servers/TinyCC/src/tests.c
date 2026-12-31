@@ -366,6 +366,18 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(cond, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 15);
 
+    const char *elifsrc =
+        "#if 0\n"
+        "#define V 999\n"
+        "#elif 1\n"
+        "#define V 7\n"
+        "#else\n"
+        "#define V 888\n"
+        "#endif\n"
+        "int main() { return V; }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(elifsrc, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 7);
+
     const char *fmacro =
         "#define ADD(a, b) ((a) + (b))\n"
         "#define SQ(x) ((x) * (x))\n"
@@ -426,6 +438,67 @@ static void test_goto_labels(test_ctx_t *ctx)
 
     tinycc_result_t res;
     TEST_CHECK(ctx, tinycc_compile("int main() { goto missing; }", &res) != 0);
+    tinycc_result_free(&res);
+}
+
+static const char *test_include_cb(void *ctx, const char *name, int is_angle, size_t *len)
+{
+    (void)ctx;
+    (void)is_angle;
+    if (strcmp(name, "defs.h") == 0) {
+        static const char defs[] =
+            "#define BASE 10\n"
+            "#define MUL(a, b) ((a) * (b))\n";
+        *len = sizeof(defs) - 1;
+        return defs;
+    }
+    if (strcmp(name, "more.h") == 0) {
+        static const char more[] =
+            "#include \"defs.h\"\n"
+            "int helper(int x) { return x + BASE; }\n";
+        *len = sizeof(more) - 1;
+        return more;
+    }
+    return NULL;
+}
+
+static void test_includes(test_ctx_t *ctx)
+{
+    const char *src =
+        "#include \"defs.h\"\n"
+        "#include <more.h>\n"
+        "int main() { return helper(MUL(2, 3)); }\n";
+    // helper(6) = 6 + 10 = 16
+    tinycc_result_t res;
+    TEST_CHECK_EQ_U(ctx, tinycc_compile_ex(src, 0x400000ULL, test_include_cb, NULL, &res), 0);
+    tinycc_result_free(&res);
+
+    // Execute it in-kernel too (needs a vmalloc base; include callback works
+    // with tinycc_compile_ex at any base).
+    intptr_t base = vmem_vmalloc(EXEC_REGION);
+    TEST_CHECK_EQ_U(ctx, tinycc_compile_ex(src, (uint64_t)base, test_include_cb, NULL, &res), 0);
+    if (res.elf != NULL) {
+        uint64_t fn = 0;
+        TEST_CHECK_EQ_U(ctx, tinycc_find_symbol(&res, "main", &fn, NULL, NULL), 0);
+        map_rec_t recs[MAX_MAP_PAGES];
+        memset(recs, 0, sizeof(recs));
+        int nrec = 0;
+        int mr = map_and_copy(recs, &nrec, res.text_addr, res.text, res.text_len);
+        if (mr == 0)
+            mr = map_and_copy(recs, &nrec, res.data_addr, res.data, res.data_len);
+        if (mr == 0) {
+            long (*f)(long, long) = (long (*)(long, long))(uintptr_t)fn;
+            TEST_CHECK_EQ_U(ctx, f(0, 0), 16);
+        } else {
+            TEST_CHECK(ctx, false);
+        }
+        unmap_recs(recs, nrec);
+    }
+    tinycc_result_free(&res);
+    vmem_vfree(base, EXEC_REGION);
+
+    TEST_CHECK(ctx, tinycc_compile_ex("#include \"missing.h\"\nint main(){return 0;}\n",
+                                      0x400000ULL, test_include_cb, NULL, &res) != 0);
     tinycc_result_free(&res);
 }
 
@@ -529,6 +602,7 @@ void tinycc_register_tests(void)
         {"preprocessor", test_preprocessor, TEST_RUN_INLINE},
         {"static_locals", test_static_locals, TEST_RUN_INLINE},
         {"goto_labels", test_goto_labels, TEST_RUN_INLINE},
+        {"includes", test_includes, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };

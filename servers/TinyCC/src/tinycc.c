@@ -319,6 +319,9 @@ struct cc {
     struct { char *name; int id; } fn_labels[64];
     int fn_label_count;
 
+    tinycc_include_fn include_fn;
+    void *include_ctx;
+
     // codegen state
     int epilogue_label;
     int break_labels[64];
@@ -786,6 +789,89 @@ static int pp_active(pp_cond_t *stack, int sp)
     return sp == 0 ? 1 : stack[sp - 1].active;
 }
 
+static char *resolve_includes(cc_t *cc, const char *src, size_t len, int depth)
+{
+    if (depth > 16) {
+        cc_error(cc, 0, "include nesting too deep");
+        return NULL;
+    }
+    sbuf_t out;
+    memset(&out, 0, sizeof(out));
+    if (sb_reserve(&out, 64) != 0) {
+        cc_error(cc, 0, "out of memory");
+        return NULL;
+    }
+    out.buf[0] = 0;
+
+    const char *p = src;
+    const char *end = src + len;
+    while (p < end) {
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        const char *line_end = p;
+        bool has_nl = (p < end && *p == '\n');
+        if (has_nl) p++;
+
+        const char *q = line;
+        while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+        if (q + 8 <= line_end && strncmp(q, "#include", 8) == 0 &&
+            (q + 8 == line_end || q[8] == ' ' || q[8] == '\t')) {
+            q += 8;
+            while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+            char name[256];
+            int nl = 0;
+            int is_angle = 0;
+            char close_ch = 0;
+            if (q < line_end && *q == '"') { close_ch = '"'; q++; }
+            else if (q < line_end && *q == '<') { close_ch = '>'; is_angle = 1; q++; }
+            else {
+                cc_error(cc, 0, "bad #include syntax");
+                free(out.buf);
+                return NULL;
+            }
+            while (q < line_end && *q != close_ch) {
+                if (nl < 255) name[nl++] = *q;
+                q++;
+            }
+            if (q >= line_end || *q != close_ch) {
+                cc_error(cc, 0, "unterminated #include name");
+                free(out.buf);
+                return NULL;
+            }
+            name[nl] = 0;
+            size_t ilen = 0;
+            const char *inc = cc->include_fn(cc->include_ctx, name, is_angle, &ilen);
+            if (inc == NULL) {
+                cc_error(cc, 0, "include file not found");
+                free(out.buf);
+                return NULL;
+            }
+            char *resolved = resolve_includes(cc, inc, ilen, depth + 1);
+            if (resolved == NULL) {
+                free(out.buf);
+                return NULL;
+            }
+            size_t rlen = strlen(resolved);
+            if (sb_putn(&out, resolved, rlen) != 0 ||
+                (rlen == 0 || resolved[rlen - 1] != '\n' ? sb_putc(&out, '\n') != 0 : false)) {
+                free(resolved);
+                free(out.buf);
+                cc_error(cc, 0, "out of memory");
+                return NULL;
+            }
+            free(resolved);
+            continue;
+        }
+        if (sb_putn(&out, line, (size_t)(line_end - line)) != 0 ||
+            (has_nl && sb_putc(&out, '\n') != 0)) {
+            free(out.buf);
+            cc_error(cc, 0, "out of memory");
+            return NULL;
+        }
+    }
+    return out.buf;
+}
+
 static int preprocess_source(cc_t *cc)
 {
     sbuf_t out;
@@ -884,6 +970,35 @@ static int preprocess_source(cc_t *cc)
                     cond_stack[cond_sp].taken = active;
                     cond_sp++;
                 }
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            if (q + 4 <= line_end && strncmp(q, "elif", 4) == 0 &&
+                (q + 4 == line_end || q[4] == ' ' || q[4] == '\t')) {
+                if (cond_sp <= 0) {
+                    cc_error(cc, line_no, "#elif without #if");
+                    free(out.buf);
+                    return -1;
+                }
+                q += 4;
+                while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                const char *vs = q;
+                const char *ve = line_end;
+                while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r')) ve--;
+                char expr[128];
+                int el = (int)(ve - vs) < 127 ? (int)(ve - vs) : 127;
+                for (int i = 0; i < el; i++) expr[i] = vs[i];
+                expr[el] = 0;
+                int64_t val = 0;
+                macro_t *m = find_macro(cc, expr);
+                if (m != NULL) {
+                    if (!pp_parse_number(m->body, &val)) val = 1;
+                } else if (!pp_parse_number(expr, &val)) {
+                    val = 1;
+                }
+                pp_cond_t *top = &cond_stack[cond_sp - 1];
+                top->active = top->parent_active && !top->taken && (val != 0);
+                if (top->active) top->taken = 1;
                 if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
                 continue;
             }
@@ -4803,7 +4918,9 @@ static void cc_cleanup(cc_t *cc)
     free(cc->dfixes);
 }
 
-int tinycc_compile_at(const char *src, uint64_t text_base, tinycc_result_t *out)
+int tinycc_compile_ex(const char *src, uint64_t text_base,
+                      tinycc_include_fn include_fn, void *include_ctx,
+                      tinycc_result_t *out)
 {
     if (out == NULL)
         return -1;
@@ -4821,15 +4938,33 @@ int tinycc_compile_at(const char *src, uint64_t text_base, tinycc_result_t *out)
     cc.out = out;
     cc.cur_func = -1;
     cc.epilogue_label = -1;
+    cc.include_fn = include_fn;
+    cc.include_ctx = include_ctx;
 
+    char *resolved = NULL;
     int rc = 0;
-    if (preprocess_source(&cc) != 0) {
+    if (include_fn != NULL) {
+        resolved = resolve_includes(&cc, src, cc.src_len, 0);
+        if (resolved == NULL) {
+            rc = -1;
+        } else {
+            cc.src = resolved;
+            cc.src_len = strlen(resolved);
+        }
+    }
+    if (rc == 0 && preprocess_source(&cc) != 0) {
         rc = -1;
-    } else if (lex_source(&cc) != 0) {
+    } else if (rc != 0) {
+        // error already set by include resolution
+    }
+    free(resolved);
+    resolved = NULL;
+    if (rc == 0 && lex_source(&cc) != 0) {
         rc = -1;
-    } else if (parse_toplevel(&cc) != 0) {
+    } else if (rc == 0 && parse_toplevel(&cc) != 0) {
         rc = -1;
-    } else if (emit_elf(&cc, text_base, out) != 0) {
+    }
+    if (rc == 0 && emit_elf(&cc, text_base, out) != 0) {
         rc = -1;
     }
 
@@ -4862,6 +4997,11 @@ int tinycc_compile_at(const char *src, uint64_t text_base, tinycc_result_t *out)
         return -1;
     }
     return 0;
+}
+
+int tinycc_compile_at(const char *src, uint64_t text_base, tinycc_result_t *out)
+{
+    return tinycc_compile_ex(src, text_base, NULL, NULL, out);
 }
 
 int tinycc_compile(const char *src, tinycc_result_t *out)

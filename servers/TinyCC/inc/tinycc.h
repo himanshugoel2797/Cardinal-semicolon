@@ -42,6 +42,17 @@ int tinycc_compile(const char *src, tinycc_result_t *out);
 // execution tests that map the image at a kernel vmalloc address).
 int tinycc_compile_at(const char *src, uint64_t text_base, tinycc_result_t *out);
 
+// Optional #include resolver. The callback returns the included file contents
+// (NUL-terminated or with *len set) valid for the duration of the compile, or
+// NULL if the file is not found. is_angle is 1 for <...> and 0 for "...".
+typedef const char *(*tinycc_include_fn)(void *ctx, const char *name,
+                                         int is_angle, size_t *len);
+
+// Compile with an include resolver (used for multi-header on-device programs).
+int tinycc_compile_ex(const char *src, uint64_t text_base,
+                      tinycc_include_fn include_fn, void *include_ctx,
+                      tinycc_result_t *out);
+
 void tinycc_result_free(tinycc_result_t *res);
 
 // Resolve a function/global symbol by name from a compile result.
