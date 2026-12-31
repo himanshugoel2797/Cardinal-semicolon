@@ -532,6 +532,42 @@ static void test_includes(test_ctx_t *ctx)
     TEST_CHECK(ctx, tinycc_compile_ex("#include \"missing.h\"\nint main(){return 0;}\n",
                                       0x400000ULL, test_include_cb, NULL, &res) != 0);
     tinycc_result_free(&res);
+
+    const char *inactive =
+        "#if 0\n"
+        "#include \"missing.h\"\n"
+        "#endif\n"
+        "int main() { return 7; }\n";
+    TEST_CHECK_EQ_U(ctx, tinycc_compile_ex(inactive, 0x400000ULL, test_include_cb, NULL, &res), 0);
+    tinycc_result_free(&res);
+
+    const char *active =
+        "#define USE_H 1\n"
+        "#ifdef USE_H\n"
+        "#include \"defs.h\"\n"
+        "#endif\n"
+        "int main() { return BASE; }\n";
+    intptr_t b2 = vmem_vmalloc(EXEC_REGION);
+    TEST_CHECK_EQ_U(ctx, tinycc_compile_ex(active, (uint64_t)b2, test_include_cb, NULL, &res), 0);
+    if (res.elf != NULL) {
+        uint64_t fn = 0;
+        TEST_CHECK_EQ_U(ctx, tinycc_find_symbol(&res, "main", &fn, NULL, NULL), 0);
+        map_rec_t recs[MAX_MAP_PAGES];
+        memset(recs, 0, sizeof(recs));
+        int nrec = 0;
+        int mr = map_and_copy(recs, &nrec, res.text_addr, res.text, res.text_len);
+        if (mr == 0)
+            mr = map_and_copy(recs, &nrec, res.data_addr, res.data, res.data_len);
+        if (mr == 0) {
+            long (*f)(long, long) = (long (*)(long, long))(uintptr_t)fn;
+            TEST_CHECK_EQ_U(ctx, f(0, 0), 10);
+        } else {
+            TEST_CHECK(ctx, false);
+        }
+        unmap_recs(recs, nrec);
+    }
+    tinycc_result_free(&res);
+    vmem_vfree(b2, EXEC_REGION);
 }
 
 static void test_unsigned_semantics(test_ctx_t *ctx)

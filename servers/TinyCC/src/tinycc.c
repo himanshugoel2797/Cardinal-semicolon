@@ -801,89 +801,6 @@ static int pp_active(pp_cond_t *stack, int sp)
     return sp == 0 ? 1 : stack[sp - 1].active;
 }
 
-static char *resolve_includes(cc_t *cc, const char *src, size_t len, int depth)
-{
-    if (depth > 16) {
-        cc_error(cc, 0, "include nesting too deep");
-        return NULL;
-    }
-    sbuf_t out;
-    memset(&out, 0, sizeof(out));
-    if (sb_reserve(&out, 64) != 0) {
-        cc_error(cc, 0, "out of memory");
-        return NULL;
-    }
-    out.buf[0] = 0;
-
-    const char *p = src;
-    const char *end = src + len;
-    while (p < end) {
-        const char *line = p;
-        while (p < end && *p != '\n') p++;
-        const char *line_end = p;
-        bool has_nl = (p < end && *p == '\n');
-        if (has_nl) p++;
-
-        const char *q = line;
-        while (q < line_end && (*q == ' ' || *q == '\t')) q++;
-        if (q + 8 <= line_end && strncmp(q, "#include", 8) == 0 &&
-            (q + 8 == line_end || q[8] == ' ' || q[8] == '\t')) {
-            q += 8;
-            while (q < line_end && (*q == ' ' || *q == '\t')) q++;
-            char name[256];
-            int nl = 0;
-            int is_angle = 0;
-            char close_ch = 0;
-            if (q < line_end && *q == '"') { close_ch = '"'; q++; }
-            else if (q < line_end && *q == '<') { close_ch = '>'; is_angle = 1; q++; }
-            else {
-                cc_error(cc, 0, "bad #include syntax");
-                free(out.buf);
-                return NULL;
-            }
-            while (q < line_end && *q != close_ch) {
-                if (nl < 255) name[nl++] = *q;
-                q++;
-            }
-            if (q >= line_end || *q != close_ch) {
-                cc_error(cc, 0, "unterminated #include name");
-                free(out.buf);
-                return NULL;
-            }
-            name[nl] = 0;
-            size_t ilen = 0;
-            const char *inc = cc->include_fn(cc->include_ctx, name, is_angle, &ilen);
-            if (inc == NULL) {
-                cc_error(cc, 0, "include file not found");
-                free(out.buf);
-                return NULL;
-            }
-            char *resolved = resolve_includes(cc, inc, ilen, depth + 1);
-            if (resolved == NULL) {
-                free(out.buf);
-                return NULL;
-            }
-            size_t rlen = strlen(resolved);
-            if (sb_putn(&out, resolved, rlen) != 0 ||
-                (rlen == 0 || resolved[rlen - 1] != '\n' ? sb_putc(&out, '\n') != 0 : false)) {
-                free(resolved);
-                free(out.buf);
-                cc_error(cc, 0, "out of memory");
-                return NULL;
-            }
-            free(resolved);
-            continue;
-        }
-        if (sb_putn(&out, line, (size_t)(line_end - line)) != 0 ||
-            (has_nl && sb_putc(&out, '\n') != 0)) {
-            free(out.buf);
-            cc_error(cc, 0, "out of memory");
-            return NULL;
-        }
-    }
-    return out.buf;
-}
-
 typedef struct {
     cc_t *cc;
     const char *p;
@@ -1114,24 +1031,14 @@ static int pp_eval_expr(cc_t *cc, const char *s, int64_t *out)
     return 0;
 }
 
-static int preprocess_source(cc_t *cc)
+static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
+                           pp_cond_t *cond_stack, int *cond_sp,
+                           int *block_comment, int *line_no, int depth)
 {
-    sbuf_t out;
-    memset(&out, 0, sizeof(out));
-    if (sb_reserve(&out, 64) != 0) {
-        cc_error(cc, 0, "out of memory");
-        return -1;
-    }
-    out.buf[0] = 0;
-
-    const char *p = cc->src;
-    const char *end = cc->src + cc->src_len;
-    int line_no = 0;
-    int block_comment = 0;
-    pp_cond_t cond_stack[32];
-    int cond_sp = 0;
+    const char *p = src;
+    const char *end = src + len;
     while (p < end) {
-        line_no++;
+        (*line_no)++;
         const char *line = p;
         while (p < end && *p != '\n') p++;
         const char *line_end = p;
@@ -1140,7 +1047,7 @@ static int preprocess_source(cc_t *cc)
 
         const char *q = line;
         while (q < line_end && (*q == ' ' || *q == '\t')) q++;
-        if (q < line_end && *q == '#' && !block_comment) {
+        if (q < line_end && *q == '#' && !(*block_comment)) {
             q++;
             while (q < line_end && (*q == ' ' || *q == '\t')) q++;
             // Conditional directives are always processed (even when inactive).
@@ -1154,15 +1061,15 @@ static int preprocess_source(cc_t *cc)
                 int nl = (int)(q - ns) < 127 ? (int)(q - ns) : 127;
                 for (int i = 0; i < nl; i++) name[i] = ns[i];
                 name[nl] = 0;
-                int parent = pp_active(cond_stack, cond_sp);
+                int parent = pp_active(cond_stack, (*cond_sp));
                 int active = parent && find_macro(cc, name) != NULL;
-                if (cond_sp < 32) {
-                    cond_stack[cond_sp].parent_active = parent;
-                    cond_stack[cond_sp].active = active;
-                    cond_stack[cond_sp].taken = active;
-                    cond_sp++;
+                if ((*cond_sp) < 32) {
+                    cond_stack[(*cond_sp)].parent_active = parent;
+                    cond_stack[(*cond_sp)].active = active;
+                    cond_stack[(*cond_sp)].taken = active;
+                    (*cond_sp)++;
                 }
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
             if (q + 6 <= line_end && strncmp(q, "ifndef", 6) == 0 &&
@@ -1175,15 +1082,15 @@ static int preprocess_source(cc_t *cc)
                 int nl = (int)(q - ns) < 127 ? (int)(q - ns) : 127;
                 for (int i = 0; i < nl; i++) name[i] = ns[i];
                 name[nl] = 0;
-                int parent = pp_active(cond_stack, cond_sp);
+                int parent = pp_active(cond_stack, (*cond_sp));
                 int active = parent && find_macro(cc, name) == NULL;
-                if (cond_sp < 32) {
-                    cond_stack[cond_sp].parent_active = parent;
-                    cond_stack[cond_sp].active = active;
-                    cond_stack[cond_sp].taken = active;
-                    cond_sp++;
+                if ((*cond_sp) < 32) {
+                    cond_stack[(*cond_sp)].parent_active = parent;
+                    cond_stack[(*cond_sp)].active = active;
+                    cond_stack[(*cond_sp)].taken = active;
+                    (*cond_sp)++;
                 }
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
             if (q + 2 <= line_end && strncmp(q, "if", 2) == 0 &&
@@ -1199,26 +1106,26 @@ static int preprocess_source(cc_t *cc)
                 expr[el] = 0;
                 int64_t val = 0;
                 if (pp_eval_expr(cc, expr, &val) != 0) {
-                    cc_error(cc, line_no, "bad #if expression");
-                    free(out.buf);
+                    cc_error(cc, (*line_no), "bad #if expression");
+                    
                     return -1;
                 }
-                int parent = pp_active(cond_stack, cond_sp);
+                int parent = pp_active(cond_stack, (*cond_sp));
                 int active = parent && (val != 0);
-                if (cond_sp < 32) {
-                    cond_stack[cond_sp].parent_active = parent;
-                    cond_stack[cond_sp].active = active;
-                    cond_stack[cond_sp].taken = active;
-                    cond_sp++;
+                if ((*cond_sp) < 32) {
+                    cond_stack[(*cond_sp)].parent_active = parent;
+                    cond_stack[(*cond_sp)].active = active;
+                    cond_stack[(*cond_sp)].taken = active;
+                    (*cond_sp)++;
                 }
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
             if (q + 4 <= line_end && strncmp(q, "elif", 4) == 0 &&
                 (q + 4 == line_end || q[4] == ' ' || q[4] == '\t')) {
-                if (cond_sp <= 0) {
-                    cc_error(cc, line_no, "#elif without #if");
-                    free(out.buf);
+                if ((*cond_sp) <= 0) {
+                    cc_error(cc, (*line_no), "#elif without #if");
+                    
                     return -1;
                 }
                 q += 4;
@@ -1232,58 +1139,109 @@ static int preprocess_source(cc_t *cc)
                 expr[el] = 0;
                 int64_t val = 0;
                 if (pp_eval_expr(cc, expr, &val) != 0) {
-                    cc_error(cc, line_no, "bad #elif expression");
-                    free(out.buf);
+                    cc_error(cc, (*line_no), "bad #elif expression");
+                    
                     return -1;
                 }
-                pp_cond_t *top = &cond_stack[cond_sp - 1];
+                pp_cond_t *top = &cond_stack[(*cond_sp) - 1];
                 top->active = top->parent_active && !top->taken && (val != 0);
                 if (top->active) top->taken = 1;
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
             if (q + 4 <= line_end && strncmp(q, "else", 4) == 0 &&
                 (q + 4 == line_end || q[4] == ' ' || q[4] == '\t')) {
-                if (cond_sp <= 0) {
-                    cc_error(cc, line_no, "#else without #if");
-                    free(out.buf);
+                if ((*cond_sp) <= 0) {
+                    cc_error(cc, (*line_no), "#else without #if");
+                    
                     return -1;
                 }
-                pp_cond_t *top = &cond_stack[cond_sp - 1];
+                pp_cond_t *top = &cond_stack[(*cond_sp) - 1];
                 top->active = top->parent_active && !top->taken;
                 top->taken = 1;
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
             if (q + 5 <= line_end && strncmp(q, "endif", 5) == 0 &&
                 (q + 5 == line_end || q[5] == ' ' || q[5] == '\t')) {
-                if (cond_sp <= 0) {
-                    cc_error(cc, line_no, "#endif without #if");
-                    free(out.buf);
+                if ((*cond_sp) <= 0) {
+                    cc_error(cc, (*line_no), "#endif without #if");
+                    
                     return -1;
                 }
-                cond_sp--;
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                (*cond_sp)--;
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
-            if (!pp_active(cond_stack, cond_sp)) {
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+            if (!pp_active(cond_stack, (*cond_sp))) {
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
+                continue;
+            }
+            if (q + 7 <= line_end && strncmp(q, "include", 7) == 0 &&
+                (q + 7 == line_end || q[7] == ' ' || q[7] == '\t')) {
+                if (cc->include_fn == NULL) {
+                    cc_error(cc, (*line_no), "include resolver not available");
+                    return -1;
+                }
+                q += 7;
+                while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                char iname[256];
+                int inl = 0;
+                int is_angle = 0;
+                char close_ch = 0;
+                if (q < line_end && *q == '"') { close_ch = '"'; q++; }
+                else if (q < line_end && *q == '<') { close_ch = '>'; is_angle = 1; q++; }
+                else {
+                    cc_error(cc, (*line_no), "bad #include syntax");
+                    return -1;
+                }
+                while (q < line_end && *q != close_ch) {
+                    if (inl < 255) iname[inl++] = *q;
+                    q++;
+                }
+                if (q >= line_end || *q != close_ch) {
+                    cc_error(cc, (*line_no), "unterminated #include name");
+                    return -1;
+                }
+                iname[inl] = 0;
+                if (depth >= 16) {
+                    cc_error(cc, (*line_no), "include nesting too deep");
+                    return -1;
+                }
+                size_t ilen = 0;
+                const char *inc = cc->include_fn(cc->include_ctx, iname, is_angle, &ilen);
+                if (inc == NULL) {
+                    cc_error(cc, (*line_no), "include file not found");
+                    return -1;
+                }
+                int start_sp = *cond_sp;
+                if (preprocess_into(cc, out, inc, ilen, cond_stack, cond_sp,
+                                    block_comment, line_no, depth + 1) != 0)
+                    return -1;
+                if (*cond_sp != start_sp) {
+                    cc_error(cc, (*line_no), "unterminated conditional in include");
+                    return -1;
+                }
+                if (has_nl && sb_putc(out, '\n') != 0) {
+                    cc_error(cc, (*line_no), "out of memory");
+                    return -1;
+                }
                 continue;
             }
             if (q + 5 <= line_end && strncmp(q, "error", 5) == 0 &&
                 (q + 5 == line_end || q[5] == ' ' || q[5] == '\t')) {
-                cc_error(cc, line_no, "preprocessor #error");
-                free(out.buf);
+                cc_error(cc, (*line_no), "preprocessor #error");
+                
                 return -1;
             }
             if (q + 7 <= line_end && strncmp(q, "warning", 7) == 0 &&
                 (q + 7 == line_end || q[7] == ' ' || q[7] == '\t')) {
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
             if (q + 6 <= line_end && strncmp(q, "pragma", 6) == 0 &&
                 (q + 6 == line_end || q[6] == ' ' || q[6] == '\t')) {
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
             if (q + 6 <= line_end && strncmp(q, "define", 6) == 0 &&
@@ -1293,8 +1251,8 @@ static int preprocess_source(cc_t *cc)
                 const char *ns = q;
                 while (q < line_end && is_ident_char((unsigned char)*q)) q++;
                 if (q == ns) {
-                    cc_error(cc, line_no, "bad #define");
-                    free(out.buf);
+                    cc_error(cc, (*line_no), "bad #define");
+                    
                     return -1;
                 }
                 char name[128];
@@ -1313,8 +1271,8 @@ static int preprocess_source(cc_t *cc)
                         const char *ps = q;
                         while (q < line_end && is_ident_char((unsigned char)*q)) q++;
                         if (q == ps || nparams >= 8) {
-                            cc_error(cc, line_no, "bad macro parameter list");
-                            free(out.buf);
+                            cc_error(cc, (*line_no), "bad macro parameter list");
+                            
                             return -1;
                         }
                         int pl = (int)(q - ps) < 63 ? (int)(q - ps) : 63;
@@ -1324,8 +1282,8 @@ static int preprocess_source(cc_t *cc)
                         while (q < line_end && (*q == ' ' || *q == '\t')) q++;
                         if (q < line_end && *q == ',') { q++; continue; }
                         if (q < line_end && *q == ')') { q++; break; }
-                        cc_error(cc, line_no, "bad macro parameter list");
-                        free(out.buf);
+                        cc_error(cc, (*line_no), "bad macro parameter list");
+                        
                         return -1;
                     }
                 }
@@ -1338,13 +1296,13 @@ static int preprocess_source(cc_t *cc)
                 if (bl > 255) bl = 255;
                 for (int i = 0; i < bl; i++) body[i] = bs[i];
                 body[bl] = 0;
-                int dr = is_func_macro ? define_func_macro(cc, name, params, nparams, body, line_no)
-                                       : define_macro(cc, name, body, line_no);
+                int dr = is_func_macro ? define_func_macro(cc, name, params, nparams, body, (*line_no))
+                                       : define_macro(cc, name, body, (*line_no));
                 if (dr != 0) {
-                    free(out.buf);
+                    
                     return -1;
                 }
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
             if (q + 5 <= line_end && strncmp(q, "undef", 5) == 0 &&
@@ -1358,28 +1316,50 @@ static int preprocess_source(cc_t *cc)
                 for (int i = 0; i < nl; i++) name[i] = ns[i];
                 name[nl] = 0;
                 undef_macro(cc, name);
-                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
-            cc_error(cc, line_no, "unsupported preprocessor directive");
-            free(out.buf);
+            cc_error(cc, (*line_no), "unsupported preprocessor directive");
+            
             return -1;
         }
-        if (!pp_active(cond_stack, cond_sp)) {
-            if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+        if (!pp_active(cond_stack, (*cond_sp))) {
+            if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
             continue;
         }
-        if (expand_text(cc, &out, line, (size_t)(line_end - line), 0, &block_comment) != 0) {
-            free(out.buf);
+        if (expand_text(cc, out, line, (size_t)(line_end - line), 0, &(*block_comment)) != 0) {
+            
             return -1;
         }
         if (has_nl) {
-            if (sb_putc(&out, '\n') != 0) {
-                free(out.buf);
-                cc_error(cc, line_no, "out of memory");
+            if (sb_putc(out, '\n') != 0) {
+                
+                cc_error(cc, (*line_no), "out of memory");
                 return -1;
             }
         }
+    }
+    return 0;
+}
+
+
+static int preprocess_source(cc_t *cc)
+{
+    sbuf_t out;
+    memset(&out, 0, sizeof(out));
+    if (sb_reserve(&out, 64) != 0) {
+        cc_error(cc, 0, "out of memory");
+        return -1;
+    }
+    out.buf[0] = 0;
+    pp_cond_t cond_stack[32];
+    int cond_sp = 0;
+    int block_comment = 0;
+    int line_no = 0;
+    if (preprocess_into(cc, &out, cc->src, cc->src_len, cond_stack, &cond_sp,
+                        &block_comment, &line_no, 0) != 0) {
+        free(out.buf);
+        return -1;
     }
     if (cond_sp != 0) {
         cc_error(cc, line_no, "unterminated #if/#ifdef");
@@ -5691,27 +5671,12 @@ int tinycc_compile_ex(const char *src, uint64_t text_base,
     cc.include_fn = include_fn;
     cc.include_ctx = include_ctx;
 
-    char *resolved = NULL;
     int rc = 0;
-    if (include_fn != NULL) {
-        resolved = resolve_includes(&cc, src, cc.src_len, 0);
-        if (resolved == NULL) {
-            rc = -1;
-        } else {
-            cc.src = resolved;
-            cc.src_len = strlen(resolved);
-        }
-    }
-    if (rc == 0 && preprocess_source(&cc) != 0) {
+    if (preprocess_source(&cc) != 0) {
         rc = -1;
-    } else if (rc != 0) {
-        // error already set by include resolution
-    }
-    free(resolved);
-    resolved = NULL;
-    if (rc == 0 && lex_source(&cc) != 0) {
+    } else if (lex_source(&cc) != 0) {
         rc = -1;
-    } else if (rc == 0 && parse_toplevel(&cc) != 0) {
+    } else if (parse_toplevel(&cc) != 0) {
         rc = -1;
     }
     if (rc == 0 && emit_elf(&cc, text_base, out) != 0) {
