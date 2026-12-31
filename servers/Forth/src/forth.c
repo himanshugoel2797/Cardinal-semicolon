@@ -22,7 +22,7 @@
 #define OUT_SIZE 1024
 
 enum { WK_BUILTIN = 1, WK_COLON = 2, WK_VARIABLE = 3, WK_CONSTANT = 4 };
-enum { OP_LIT = -1, OP_BRANCH = -2, OP_ZBRANCH = -3 };
+enum { OP_LIT = -1, OP_BRANCH = -2, OP_ZBRANCH = -3, OP_PRINTSTR = -4 };
 enum { CK_IF = 1, CK_ELSE = 2, CK_BEGIN = 3, CK_WHILE = 4 };
 
 typedef struct {
@@ -58,6 +58,8 @@ struct forth {
     int out_len;
     int err;
     char errmsg[96];
+    char *strs[64];
+    int nstrs;
 };
 
 static int fail(forth_t *f, const char *msg)
@@ -212,6 +214,20 @@ static int add_word(forth_t *f, const char *name, int kind)
 
 static int exec_word(forth_t *f, int idx, int depth);
 
+static int add_forth_string(forth_t *f, const char *s, int len)
+{
+    if (f->nstrs >= 64)
+        return -1;
+    char *copy = (char *)malloc((size_t)len + 1);
+    if (copy == NULL)
+        return -1;
+    for (int i = 0; i < len; i++)
+        copy[i] = s[i];
+    copy[len] = 0;
+    f->strs[f->nstrs] = copy;
+    return f->nstrs++;
+}
+
 static int exec_colon(forth_t *f, word_t *w, int depth)
 {
     int pc = 0;
@@ -219,6 +235,12 @@ static int exec_colon(forth_t *f, word_t *w, int depth)
         instr_t *in = &w->code[pc];
         if (in->op == OP_LIT) {
             if (push(f, in->val)) return -1;
+            pc++;
+        } else if (in->op == OP_PRINTSTR) {
+            if (in->val < 0 || in->val >= f->nstrs) return fail(f, "bad string");
+            const char *s = f->strs[in->val];
+            for (int i = 0; s[i] != 0; i++)
+                out_char(f, s[i]);
             pc++;
         } else if (in->op == OP_BRANCH) {
             if (in->val < 0 || in->val > w->code_len) return fail(f, "bad branch");
@@ -434,6 +456,33 @@ int forth_eval(forth_t *f, const char *src)
     while (next_token(&t, tok, sizeof(tok)) > 0) {
         if (strcmp(tok, "\\") == 0)
             continue;
+        if (strcmp(tok, ".\"") == 0) {
+            const char *p = t.p;
+            if (*p == ' ')
+                p++;
+            const char *start = p;
+            while (*p != 0 && *p != '"')
+                p++;
+            if (*p != '"') {
+                fail(f, "unterminated string");
+                goto err_out;
+            }
+            int slen = (int)(p - start);
+            t.p = p + 1;
+            if (f->compiling) {
+                int sid = add_forth_string(f, start, slen);
+                if (sid < 0) {
+                    fail(f, "string pool full");
+                    goto err_out;
+                }
+                if (emit_instr(f, OP_PRINTSTR, sid) != 0)
+                    goto err_out;
+            } else {
+                for (int i = 0; i < slen; i++)
+                    out_char(f, start[i]);
+            }
+            continue;
+        }
 
         if (f->compiling) {
             if (strcmp(tok, ";") == 0) {
@@ -586,8 +635,11 @@ forth_t *forth_create(void)
 
 void forth_destroy(forth_t *f)
 {
-    if (f != NULL)
-        free(f);
+    if (f == NULL)
+        return;
+    for (int i = 0; i < f->nstrs; i++)
+        free(f->strs[i]);
+    free(f);
 }
 
 int forth_depth(forth_t *f) { return f != NULL ? f->sp : 0; }

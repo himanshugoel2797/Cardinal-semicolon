@@ -380,6 +380,22 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(elifsrc, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 7);
 
+    const char *ifexpr =
+        "#define A 1\n"
+        "#if defined(A) && (A == 1)\n"
+        "#define Q 3\n"
+        "#elif 1\n"
+        "#define Q 4\n"
+        "#endif\n"
+        "#if !defined(B) && ((1 << 2) == 4)\n"
+        "#define R 5\n"
+        "#else\n"
+        "#define R 6\n"
+        "#endif\n"
+        "int main() { return Q + R; }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(ifexpr, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 8);
+
     const char *fmacro =
         "#define ADD(a, b) ((a) + (b))\n"
         "#define SQ(x) ((x) * (x))\n"

@@ -884,6 +884,236 @@ static char *resolve_includes(cc_t *cc, const char *src, size_t len, int depth)
     return out.buf;
 }
 
+typedef struct {
+    cc_t *cc;
+    const char *p;
+    int depth;
+    int err;
+} pp_expr_t;
+
+static void pp_ws(pp_expr_t *e)
+{
+    while (*e->p == ' ' || *e->p == '\t' || *e->p == '\r') e->p++;
+}
+
+static int64_t pp_expr_cond(pp_expr_t *e);
+
+static int64_t pp_expr_primary(pp_expr_t *e)
+{
+    pp_ws(e);
+    if (*e->p == '(') {
+        e->p++;
+        int64_t v = pp_expr_cond(e);
+        pp_ws(e);
+        if (*e->p != ')') { e->err = 1; return 0; }
+        e->p++;
+        return v;
+    }
+    if (*e->p == '!') { e->p++; return !pp_expr_primary(e); }
+    if (*e->p == '~') { e->p++; return ~pp_expr_primary(e); }
+    if (*e->p == '-') { e->p++; return -pp_expr_primary(e); }
+    if (*e->p == '+') { e->p++; return pp_expr_primary(e); }
+    if (is_ident_start((unsigned char)*e->p)) {
+        char name[128];
+        int n = 0;
+        while (is_ident_char((unsigned char)*e->p) && n < 127)
+            name[n++] = *e->p++;
+        name[n] = 0;
+        if (strcmp(name, "defined") == 0) {
+            pp_ws(e);
+            int paren = 0;
+            if (*e->p == '(') { paren = 1; e->p++; pp_ws(e); }
+            char dn[128];
+            int dn_len = 0;
+            while (is_ident_char((unsigned char)*e->p) && dn_len < 127)
+                dn[dn_len++] = *e->p++;
+            dn[dn_len] = 0;
+            pp_ws(e);
+            if (paren) {
+                if (*e->p != ')') { e->err = 1; return 0; }
+                e->p++;
+            }
+            return find_macro(e->cc, dn) != NULL ? 1 : 0;
+        }
+        macro_t *m = find_macro(e->cc, name);
+        if (m != NULL && e->depth < 16) {
+            pp_expr_t sub;
+            sub.cc = e->cc;
+            sub.p = m->body;
+            sub.depth = e->depth + 1;
+            sub.err = 0;
+            int64_t v = pp_expr_cond(&sub);
+            if (sub.err || *sub.p != 0)
+                v = 1; // unknown macro body: treat as defined/true
+            return v;
+        }
+        return 0;
+    }
+    if (*e->p >= '0' && *e->p <= '9') {
+        char num[64];
+        int n = 0;
+        while ((*e->p == 'x' || *e->p == 'X' || (*e->p >= '0' && *e->p <= '9') ||
+                (*e->p >= 'a' && *e->p <= 'f') || (*e->p >= 'A' && *e->p <= 'F')) &&
+               n < 63)
+            num[n++] = *e->p++;
+        num[n] = 0;
+        int64_t v = 0;
+        if (!pp_parse_number(num, &v)) { e->err = 1; return 0; }
+        return v;
+    }
+    e->err = 1;
+    return 0;
+}
+
+static int64_t pp_expr_mul(pp_expr_t *e)
+{
+    int64_t v = pp_expr_primary(e);
+    for (;;) {
+        pp_ws(e);
+        if (*e->p == '*') { e->p++; v *= pp_expr_primary(e); }
+        else if (*e->p == '/') { e->p++; int64_t r = pp_expr_primary(e); if (r == 0) { e->err = 1; return 0; } v /= r; }
+        else if (*e->p == '%') { e->p++; int64_t r = pp_expr_primary(e); if (r == 0) { e->err = 1; return 0; } v %= r; }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_add(pp_expr_t *e)
+{
+    int64_t v = pp_expr_mul(e);
+    for (;;) {
+        pp_ws(e);
+        if (*e->p == '+') { e->p++; v += pp_expr_mul(e); }
+        else if (*e->p == '-') { e->p++; v -= pp_expr_mul(e); }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_shift(pp_expr_t *e)
+{
+    int64_t v = pp_expr_add(e);
+    for (;;) {
+        pp_ws(e);
+        if (e->p[0] == '<' && e->p[1] == '<') { e->p += 2; v <<= (pp_expr_add(e) & 63); }
+        else if (e->p[0] == '>' && e->p[1] == '>') { e->p += 2; v >>= (pp_expr_add(e) & 63); }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_rel(pp_expr_t *e)
+{
+    int64_t v = pp_expr_shift(e);
+    for (;;) {
+        pp_ws(e);
+        if (e->p[0] == '<' && e->p[1] == '=') { e->p += 2; v = v <= pp_expr_shift(e); }
+        else if (e->p[0] == '>' && e->p[1] == '=') { e->p += 2; v = v >= pp_expr_shift(e); }
+        else if (e->p[0] == '<' && e->p[1] != '<') { e->p++; v = v < pp_expr_shift(e); }
+        else if (e->p[0] == '>' && e->p[1] != '>') { e->p++; v = v > pp_expr_shift(e); }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_eq(pp_expr_t *e)
+{
+    int64_t v = pp_expr_rel(e);
+    for (;;) {
+        pp_ws(e);
+        if (e->p[0] == '=' && e->p[1] == '=') { e->p += 2; v = v == pp_expr_rel(e); }
+        else if (e->p[0] == '!' && e->p[1] == '=') { e->p += 2; v = v != pp_expr_rel(e); }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_bitand(pp_expr_t *e)
+{
+    int64_t v = pp_expr_eq(e);
+    for (;;) {
+        pp_ws(e);
+        if (e->p[0] == '&' && e->p[1] != '&') { e->p++; v &= pp_expr_eq(e); }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_bitxor(pp_expr_t *e)
+{
+    int64_t v = pp_expr_bitand(e);
+    for (;;) {
+        pp_ws(e);
+        if (*e->p == '^') { e->p++; v ^= pp_expr_bitand(e); }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_bitor(pp_expr_t *e)
+{
+    int64_t v = pp_expr_bitxor(e);
+    for (;;) {
+        pp_ws(e);
+        if (e->p[0] == '|' && e->p[1] != '|') { e->p++; v |= pp_expr_bitxor(e); }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_logand(pp_expr_t *e)
+{
+    int64_t v = pp_expr_bitor(e);
+    for (;;) {
+        pp_ws(e);
+        if (e->p[0] == '&' && e->p[1] == '&') { e->p += 2; int64_t r = pp_expr_bitor(e); v = (v != 0) && (r != 0); }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_logor(pp_expr_t *e)
+{
+    int64_t v = pp_expr_logand(e);
+    for (;;) {
+        pp_ws(e);
+        if (e->p[0] == '|' && e->p[1] == '|') { e->p += 2; int64_t r = pp_expr_logand(e); v = (v != 0) || (r != 0); }
+        else break;
+    }
+    return v;
+}
+
+static int64_t pp_expr_cond(pp_expr_t *e)
+{
+    int64_t c = pp_expr_logor(e);
+    pp_ws(e);
+    if (*e->p == '?') {
+        e->p++;
+        int64_t t = pp_expr_cond(e);
+        pp_ws(e);
+        if (*e->p != ':') { e->err = 1; return 0; }
+        e->p++;
+        int64_t f = pp_expr_cond(e);
+        return c ? t : f;
+    }
+    return c;
+}
+
+static int pp_eval_expr(cc_t *cc, const char *s, int64_t *out)
+{
+    pp_expr_t e;
+    e.cc = cc;
+    e.p = s;
+    e.depth = 0;
+    e.err = 0;
+    int64_t v = pp_expr_cond(&e);
+    pp_ws(&e);
+    if (e.err || *e.p != 0)
+        return -1;
+    *out = v;
+    return 0;
+}
+
 static int preprocess_source(cc_t *cc)
 {
     sbuf_t out;
@@ -968,11 +1198,10 @@ static int preprocess_source(cc_t *cc)
                 for (int i = 0; i < el; i++) expr[i] = vs[i];
                 expr[el] = 0;
                 int64_t val = 0;
-                macro_t *m = find_macro(cc, expr);
-                if (m != NULL) {
-                    if (!pp_parse_number(m->body, &val)) val = 1;
-                } else if (!pp_parse_number(expr, &val)) {
-                    val = 1;
+                if (pp_eval_expr(cc, expr, &val) != 0) {
+                    cc_error(cc, line_no, "bad #if expression");
+                    free(out.buf);
+                    return -1;
                 }
                 int parent = pp_active(cond_stack, cond_sp);
                 int active = parent && (val != 0);
@@ -1002,11 +1231,10 @@ static int preprocess_source(cc_t *cc)
                 for (int i = 0; i < el; i++) expr[i] = vs[i];
                 expr[el] = 0;
                 int64_t val = 0;
-                macro_t *m = find_macro(cc, expr);
-                if (m != NULL) {
-                    if (!pp_parse_number(m->body, &val)) val = 1;
-                } else if (!pp_parse_number(expr, &val)) {
-                    val = 1;
+                if (pp_eval_expr(cc, expr, &val) != 0) {
+                    cc_error(cc, line_no, "bad #elif expression");
+                    free(out.buf);
+                    return -1;
                 }
                 pp_cond_t *top = &cond_stack[cond_sp - 1];
                 top->active = top->parent_active && !top->taken && (val != 0);

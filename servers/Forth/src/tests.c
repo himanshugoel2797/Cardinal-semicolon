@@ -69,6 +69,8 @@ static void test_forth_memory_and_output(test_ctx_t *ctx)
     run_src(ctx, "10 constant ten ten ten + .", "20 ");
     run_src(ctx, "65 emit 66 emit cr", "AB\n");
     run_src(ctx, "3 4 5 .s", "<3> 3 4 5 ");
+    run_src(ctx, ": hi .\" hello\" ; hi", "hello");
+    run_src(ctx, ".\" direct\"", "direct");
 }
 
 static void test_forth_errors(test_ctx_t *ctx)

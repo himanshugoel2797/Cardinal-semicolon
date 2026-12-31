@@ -27,12 +27,12 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,432 lines C (`servers/TinyCC/src/tinycc.c`) | 121.1 KiB | Parses a practical C subset (structs/bitfields, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 22 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,660 lines C (`servers/TinyCC/src/tinycc.c`) | 125.8 KiB | Parses a practical C subset (structs/bitfields, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 22 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
-| C. Extensible Forth runtime | `Forth.celf` | 723 lines C (`servers/Forth/src/forth.c` + `main.c`) | 20.1 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
+| C. Extensible Forth runtime | `Forth.celf` | 775 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.1 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, `."` string output, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~7,600 lines of C and
-~177 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~7,880 lines of C and
+~183 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
@@ -69,8 +69,10 @@ assembler, no linker, no external headers, and no libc dependency**:
 - `static` local variables (backed by unique globals), `restrict`/inline/
   `__attribute__((...))` qualifiers, object-like and function-like
   `#define`/`#undef` (up to 8 params, nested expansion),
-  conditional `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, and `#include`
-  via a host/module-supplied resolver callback (`tinycc_compile_ex`).
+  conditional `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif` with a full
+  `#if` expression evaluator (`defined()`, arithmetic/bitwise/comparison/logical
+  operators, parentheses, ternary), and `#include` via a host/module-supplied
+  resolver callback (`tinycc_compile_ex`).
 - `goto`/labels with per-function resolution and undefined-label errors.
 - `__syscall(num, a1..a5)` intrinsic emits the Cardinal user syscall ABI, so
   compiled programs can call kernel services (e.g. the debug-write syscall).
@@ -122,8 +124,9 @@ code:
   arrays, pointer arrays, string arrays -> 611.
 - `preprocessor`: object-like and function-like macros (nested args/calls),
   redefinition, strings left untouched, `#undef`,
-  `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, non-invocation fallback,
-  rejected `#include` without a resolver and unterminated conditionals.
+  `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, `defined()` and expression
+  evaluation (`#if defined(A) && (A == 1)`), non-invocation fallback, rejected
+  `#include` without a resolver and unterminated conditionals.
 - `static_locals`: persistent function-local scalars and arrays -> 136.
 - `goto_labels`: backward/forward `goto` loop -> 10 and undefined-label error.
 - `includes`: virtual `#include "..."`/`<...>` resolver callback with nested
@@ -281,12 +284,12 @@ a threaded-code colon compiler:
 - arithmetic/hex/shift/bitwise and return stack (`5 >r r@ r> + .` -> 10)
 - colon definitions and recursion (`square`, recursive `fact(6)` -> 720)
 - `begin/until`, `begin/while/repeat` loops
-- variables, constants, memory, `emit`/`cr`, `.s`
+- variables, constants, memory, `emit`/`cr`, `.s`, `." ..."` string output
 - errors: divide-by-zero, undefined words, unmatched control structures
 - interactive REPL over QEMU's Unix-socket serial link (`cardinal.forth` ISO,
   `scripts/run-forth-qemu.py`): arithmetic (`20`), colon words (`49`),
-  recursion (`720`), variables (`42`), `emit` (`AB`), and error reporting all
-  verified end-to-end
+  recursion (`720`), variables (`42`), `emit` (`AB`), `."` string output
+  (`hello-forth`), and error reporting all verified end-to-end
 
 ### Limitations / roadmap
 

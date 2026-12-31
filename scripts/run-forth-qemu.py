@@ -79,6 +79,7 @@ try:
         (b": fact dup 1 <= if drop 1 else dup 1- fact * then ; 6 fact .\n", b"720 "),
         (b"variable x 42 x ! x @ .\n", b"42 "),
         (b"65 emit 66 emit cr\n", b"AB"),
+        (b": greet .\" hello-forth\" ; greet\n", b"hello-forth"),
         (b"1 0 /\n", b"error"),
     ]
     ok = True
