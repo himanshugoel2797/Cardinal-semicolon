@@ -563,6 +563,21 @@ static void test_many_args(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 41);
 }
 
+static void test_prototypes_and_string_concat(test_ctx_t *ctx)
+{
+    const char *src =
+        "int add(int, int);\n"
+        "int add(int a, int b) { return a + b; }\n"
+        "int main() {\n"
+        "  char *s = \"car\" \"dinal\";\n"
+        "  return add(20, 22) + (s[0] == 'c' ? 1 : 0);\n"
+        "}\n";
+    // 42 + 1 = 43
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 43);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -667,6 +682,7 @@ void tinycc_register_tests(void)
         {"unsigned_semantics", test_unsigned_semantics, TEST_RUN_INLINE},
         {"short_types", test_short_types, TEST_RUN_INLINE},
         {"many_args", test_many_args, TEST_RUN_INLINE},
+        {"prototypes_string_concat", test_prototypes_and_string_concat, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };

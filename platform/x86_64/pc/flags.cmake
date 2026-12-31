@@ -16,7 +16,7 @@ SET(PLATFORM_CELF_DIR "${CMAKE_CURRENT_BINARY_DIR}/ISO/isodir/boot/")
 SET(PC_GRUB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc")
 SET(PC_EFI_CFG_DIR "${CMAKE_CURRENT_BINARY_DIR}/ISO")
 FILE(MAKE_DIRECTORY "${PC_EFI_CFG_DIR}")
-FOREACH(_variant test net dhcp drivers harness)
+FOREACH(_variant test net dhcp drivers harness forth)
     SET(_variant_cfg "${PC_GRUB_DIR}/grub_${_variant}.cfg")
     FILE(READ "${_variant_cfg}" _variant_text)
     STRING(REPLACE "insmod vbe\n" "" _variant_text "${_variant_text}")
@@ -68,6 +68,16 @@ COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "bo
 COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-test.iso" "ISO/isodir"
 COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
 COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_efi.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
+DEPENDS image)
+
+# Forth REPL ISO: boots with "cardinal.forth" so the Forth module starts an
+# interactive serial REPL. Driven by scripts/run-forth-qemu.py.
+add_custom_target(forth-image
+COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub_forth.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${PC_EFI_CFG_DIR}/grub_efi_forth.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
+COMMAND grub-mkrescue -d /usr/lib/grub/i386-pc -o "ISO/os-forth.iso" "ISO/isodir"
+COMMAND cp "${CMAKE_CURRENT_SOURCE_DIR}/platform/x86_64/pc/grub.cfg" "ISO/isodir/boot/grub/grub.cfg"
+COMMAND grub-mkstandalone -O x86_64-efi -o "ISO/isodir/EFI/BOOT/BOOTX64.EFI" "boot/grub/grub.cfg=${PC_EFI_CFG_DIR}/grub_efi.cfg" "boot/initrd=ISO/isodir/boot/initrd" "boot/kernel.bin=kernel/kernel.bin"
 DEPENDS image)
 
 # Network-test ISO: boots with cardinal.ip=10.0.2.15 (QEMU slirp) and

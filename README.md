@@ -121,8 +121,9 @@ approaches, each a loadable CELF module with SysTest coverage:
   x86-64 ELF directly (no assembler/linker) and runs compiled code on-device.
 - **WasmVM** (`servers/WasmVM`): a ~1.4k-line wasm32 interpreter; host Clang
   compiles C to wasm32 and the OS executes it with a small sandboxed VM.
-- **Forth** (`servers/Forth`): a ~600-line extensible stack-language runtime
-  for scripting/shell-style on-device development.
+- **Forth** (`servers/Forth`): a ~700-line extensible stack-language runtime
+  for scripting/shell-style on-device development, including a cmdline-gated
+  interactive Forth REPL over COM1 (`cardinal.forth`).
 
 See `docs/architecture/self-hosting-approaches.md` for design, measured sizes,
 verified capabilities, limitations and recommendations.

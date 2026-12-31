@@ -1861,8 +1861,24 @@ static node_t *parse_primary(cc_t *cc)
     }
 
     if (t->kind == TK_STR) {
+        int first = cc->pos - 1;
         advance(cc);
-        int id = add_string(cc, t->str, t->str_len);
+        while (peek(cc)->kind == TK_STR)
+            advance(cc);
+        int last = cc->pos - 1;
+        int total = 0;
+        for (int i = first; i <= last; i++)
+            total += cc->toks[i].str_len;
+        char *buf = (char *)arena_alloc(cc, (size_t)total + 1);
+        if (buf == NULL) return NULL;
+        int off = 0;
+        for (int i = first; i <= last; i++) {
+            token_t *st = &cc->toks[i];
+            for (int j = 0; j < st->str_len; j++)
+                buf[off++] = st->str[j];
+        }
+        buf[off] = 0;
+        int id = add_string(cc, buf, off);
         if (cc->err) return NULL;
         node_t *n = new_node(cc, ND_STR, line);
         if (n == NULL) return NULL;
@@ -3515,7 +3531,14 @@ static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
                 type_t *pty = parse_type(cc);
                 if (cc->err) return;
                 char pname[128];
-                type_t *decl = parse_declarator(cc, pty, pname, sizeof(pname), peek(cc)->line);
+                type_t *decl = NULL;
+                if ((peek(cc)->kind == TK_PUNCT && tok_text_is(peek(cc), ",")) ||
+                    (peek(cc)->kind == TK_PUNCT && tok_text_is(peek(cc), ")"))) {
+                    pname[0] = '_'; pname[1] = 'p'; pname[2] = (char)('0' + (fn->nparams % 10)); pname[3] = 0;
+                    decl = pty;
+                } else {
+                    decl = parse_declarator(cc, pty, pname, sizeof(pname), peek(cc)->line);
+                }
                 if (decl == NULL) return;
                 if (decl->kind == TY_ARRAY)
                     decl = ptr_to(cc, decl->base);

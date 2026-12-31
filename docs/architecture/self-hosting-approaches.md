@@ -27,16 +27,16 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,119 lines C (`servers/TinyCC/src/tinycc.c`) | 111.7 KiB | Parses a practical C subset (structs, typedefs, enums, switch, goto, function pointers, initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 18 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,142 lines C (`servers/TinyCC/src/tinycc.c`) | 112.6 KiB | Parses a practical C subset (structs, typedefs, enums, switch, goto, function pointers, initializers, static locals, function-like macros/conditionals/includes, unsigned/short semantics, prototypes, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 19 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
-| C. Extensible Forth runtime | `Forth.celf` | 626 lines C (`servers/Forth/src/forth.c`) | 19.2 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output | 5 |
+| C. Extensible Forth runtime | `Forth.celf` | 723 lines C (`servers/Forth/src/forth.c` + `main.c`) | 20.1 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~7,190 lines of C and
-~167 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~7,310 lines of C and
+~169 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **177 tests, 0 failed** under KVM and TCG.
+the suite is **178 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -95,7 +95,7 @@ globals.
 
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases (18) compile on-device and execute the emitted native
+`TinyCC.*` SysTest cases (19) compile on-device and execute the emitted native
 code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
@@ -131,6 +131,8 @@ code:
 - `short_types`: 16-bit signed/unsigned loads/stores/casts and `sizeof(short)` -> 31.
 - `many_args`: 8-parameter function called directly and through a function
   pointer (stack arguments + caller cleanup) -> 41.
+- `prototypes_string_concat`: unnamed-parameter prototype + definition, adjacent
+  string literal concatenation -> 43.
 - `user_task_executes_compiled_elf`: compiles a prime-summation program
   (structs, loops, recursion-free helpers, switch, global pointer, `__syscall`)
   on-device, maps a result page into a fresh `task_permissions_none` address
@@ -255,6 +257,11 @@ a threaded-code colon compiler:
 - Recursion, runtime bounds checks, and clean error reporting.
 - API: `forth_create/destroy`, `forth_eval`, `forth_depth/pop`,
   `forth_output`, `forth_error`.
+- Interactive serial REPL (`servers/Forth/src/main.c`): when the kernel cmdline
+  contains `cardinal.forth`, a kernel task polls COM1, echoes input, evaluates
+  each line with a persistent Forth instance and prints output/errors. This
+  gives an on-device interactive development environment without a native
+  compiler port.
 
 ### Verified in-OS
 
@@ -265,13 +272,17 @@ a threaded-code colon compiler:
 - `begin/until`, `begin/while/repeat` loops
 - variables, constants, memory, `emit`/`cr`, `.s`
 - errors: divide-by-zero, undefined words, unmatched control structures
+- interactive REPL over QEMU's Unix-socket serial link (`cardinal.forth` ISO,
+  `scripts/run-forth-qemu.py`): arithmetic (`20`), colon words (`49`),
+  recursion (`720`), variables (`42`), `emit` (`AB`), and error reporting all
+  verified end-to-end
 
 ### Limitations / roadmap
 
 - Not a native-code compiler; words are threaded bytecode, so it is for
   scripting/shell/config/small tools, not drivers or compute-heavy apps.
-- No file/console integration yet; hooking `emit`/input to CoreDisplay/
-  CoreConsole and CoreStorage would make it an interactive OS shell.
+- Serial REPL exists (COM1, gated by `cardinal.forth`); display/framebuffer
+  console and CoreStorage file access are not wired yet.
 - Forth is traditionally self-hosting via a metacompiler: the next experiment
   would be to add defining words/immediate words and a save/load image format,
   letting Forth extend its own compiler at runtime.
@@ -358,6 +369,11 @@ cmake --build build --target image test-image
 
 # QEMU KVM (or ACCEL=tcg on machines without KVM)
 ./scripts/run-tests-qemu.sh
+
+# Interactive Forth REPL ISO over QEMU serial socket
+cmake --build build --target forth-image
+ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 177 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 178 tests, 0 failed ============`.
+Expected Forth REPL result: `[run-forth] RESULT: PASS`.

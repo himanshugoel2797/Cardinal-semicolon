@@ -108,8 +108,3 @@ void forth_register_tests(void)
     }
 }
 
-int module_init(void)
-{
-    forth_register_tests();
-    return 0;
-}
