@@ -37,7 +37,8 @@ link real library sources via the `tests/CMakeLists.txt` rather than copying cod
   stage-2 selfhost source, and compiling the real kernel/common C amalgamation
   into an ELF with a compact 128 MiB `.bss` (no x86-64 execution; the in-OS
   SysTest suite covers execution, the full stage-1 -> stage-2 -> stage-3
-  bootstrap, and on-device kernel C compilation + image linking).
+  bootstrap, and on-device kernel C compilation + boot-stub assembly + image
+  linking).
 
 - **`test_wasmvm.c`** — host-side WasmVM tests against the compiled wasm32
   fixture: arithmetic/calls, recursion, strings/memory, globals, tables/

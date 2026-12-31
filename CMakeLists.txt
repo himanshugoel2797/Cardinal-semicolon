@@ -109,24 +109,8 @@ ADD_SUBDIRECTORY("${CMAKE_CURRENT_SOURCE_DIR}/drivers")
 #Build kernel
 ADD_SUBDIRECTORY("${CMAKE_CURRENT_SOURCE_DIR}/kernel")
 
-# Embed the small boot/trampoline assembly blobs extracted from the boot-linked
-# kernel ELF so TinyCC's in-OS kernel image builder can produce a bootable image.
-SET(TINYCC_BOOT_BLOBS_HEADER "${CMAKE_BINARY_DIR}/servers/TinyCC/selfhost_generated/tinycc_boot_blobs_generated.h")
-ADD_CUSTOM_COMMAND(
-    OUTPUT "${TINYCC_BOOT_BLOBS_HEADER}"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/servers/TinyCC/selfhost_generated"
-    COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/gen-tinycc-boot-blobs.py"
-            "${CMAKE_BINARY_DIR}/kernel/kernel.bin" "${TINYCC_BOOT_BLOBS_HEADER}"
-    DEPENDS "${CMAKE_SOURCE_DIR}/scripts/gen-tinycc-boot-blobs.py"
-            "${CMAKE_BINARY_DIR}/kernel/kernel.bin"
-    COMMENT "Extracting TinyCC kernel boot/trampoline blobs"
-)
-ADD_CUSTOM_TARGET(TinyCC_boot_blobs DEPENDS "${TINYCC_BOOT_BLOBS_HEADER}")
-ADD_DEPENDENCIES(TinyCC_boot_blobs kernel.bin)
-ADD_DEPENDENCIES(TinyCC.elf TinyCC_boot_blobs)
 ADD_CUSTOM_TARGET(tinycc-kernel-image
     COMMAND "${CMAKE_SOURCE_DIR}/scripts/build-tinycc-kernel.sh"
-    DEPENDS kernel.bin
     COMMENT "Building bootable TinyCC-compiled kernel image"
 )
 

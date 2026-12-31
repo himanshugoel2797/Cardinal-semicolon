@@ -7,14 +7,10 @@
 
 #define KERNEL_VADDR 0xFFFFFFFF80000000ULL
 #define BOOT_BASE 0x100000ULL
-#define BOOT_ENTRY 0x10002EULL
 #define BOOT_MEMSZ 0x45000ULL
-#define BOOT_PATCH_OFF 0x18CUL
 #define TRAMP_BASE 0xF000ULL
 #define TRAMP_STACK_BASE 0x10000ULL
 #define TRAMP_STACK_SIZE 0x7000ULL
-#define TRAMP_STACK_PATCH_OFF 0x4EUL
-#define TRAMP_BOOT_PATCH_OFF 0x58UL
 
 static void ki_wr16(uint8_t *p, uint16_t v)
 {
@@ -94,29 +90,15 @@ static void ki_shdr(uint8_t *p, uint32_t name, uint32_t type, uint64_t flags,
 }
 
 int tinycc_kernel_image_build(const tinycc_result_t *res,
-                              const uint8_t *boot_blob, size_t boot_len,
-                              const uint8_t *tramp_blob, size_t tramp_len,
+                              const tinycc_asm_result_t *asmres,
                               uint8_t **out, size_t *out_len,
                               tinycc_kernel_image_info_t *info)
 {
-    if (res == NULL || boot_blob == NULL || tramp_blob == NULL ||
-        out == NULL || out_len == NULL || info == NULL)
+    if (res == NULL || asmres == NULL || asmres->boot == NULL ||
+        asmres->tramp == NULL || out == NULL || out_len == NULL || info == NULL)
         return -1;
-    if (boot_len < BOOT_PATCH_OFF + 4 || tramp_len < TRAMP_BOOT_PATCH_OFF + 4)
-        return -1;
-    if (!(boot_blob[BOOT_PATCH_OFF - 3] == 0x48 &&
-          boot_blob[BOOT_PATCH_OFF - 2] == 0xC7 &&
-          boot_blob[BOOT_PATCH_OFF - 1] == 0xC0))
-        return -1;
-    if (!(tramp_blob[TRAMP_STACK_PATCH_OFF - 4] == 0x48 &&
-          tramp_blob[TRAMP_STACK_PATCH_OFF - 3] == 0x8B &&
-          tramp_blob[TRAMP_STACK_PATCH_OFF - 2] == 0x24 &&
-          tramp_blob[TRAMP_STACK_PATCH_OFF - 1] == 0x25))
-        return -1;
-    if (!(tramp_blob[TRAMP_BOOT_PATCH_OFF - 3] == 0x48 &&
-          tramp_blob[TRAMP_BOOT_PATCH_OFF - 2] == 0x81 &&
-          tramp_blob[TRAMP_BOOT_PATCH_OFF - 1] == 0xC0))
-        return -1;
+    size_t boot_len = asmres->boot_len;
+    size_t tramp_len = asmres->tramp_len;
 
     uint64_t main_addr = 0, tramp_stack_addr = 0, smp_boot_addr = 0;
     uint64_t end_addr = 0, end_size = 0;
@@ -184,18 +166,30 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
     }
     size_t symtab_len = sym_count * 24;
 
-    // Patch boot/trampoline blobs.
-    uint8_t *boot = (uint8_t *)malloc(boot_len);
-    uint8_t *tramp = (uint8_t *)malloc(tramp_len);
+    // Patch assembled boot/trampoline blobs using their relocation records.
+    uint8_t *boot = (uint8_t *)malloc(boot_len ? boot_len : 1);
+    uint8_t *tramp = (uint8_t *)malloc(tramp_len ? tramp_len : 1);
     if (boot == NULL || tramp == NULL) {
         free(boot); free(tramp); free(symtab); free(strtab); free(data);
         return -1;
     }
-    memcpy(boot, boot_blob, boot_len);
-    memcpy(tramp, tramp_blob, tramp_len);
-    ki_wr32(boot + BOOT_PATCH_OFF, (uint32_t)main_addr);
-    ki_wr32(tramp + TRAMP_STACK_PATCH_OFF, (uint32_t)tramp_stack_addr);
-    ki_wr32(tramp + TRAMP_BOOT_PATCH_OFF, (uint32_t)smp_boot_addr);
+    if (boot_len) memcpy(boot, asmres->boot, boot_len);
+    if (tramp_len) memcpy(tramp, asmres->tramp, tramp_len);
+    for (int ri = 0; ri < asmres->nrelocs; ri++) {
+        const tinycc_asm_reloc_t *rel = &asmres->relocs[ri];
+        uint64_t sym_addr = 0;
+        if (tinycc_find_symbol(res, rel->name, &sym_addr, NULL, NULL) != 0) {
+            free(boot); free(tramp); free(symtab); free(strtab); free(data);
+            return -1;
+        }
+        uint8_t *dst = rel->target == 0 ? boot : tramp;
+        size_t limit = rel->target == 0 ? boot_len : tramp_len;
+        if (rel->offset + 4 > limit) {
+            free(boot); free(tramp); free(symtab); free(strtab); free(data);
+            return -1;
+        }
+        ki_wr32(dst + rel->offset, (uint32_t)sym_addr);
+    }
 
     const char shstr[] = "\0.multiboot\0.bootstrap_stack\0.trampoline_code\0"
                          ".trampoline_stack\0.text\0.data\0.bss\0.symtab\0"
@@ -225,7 +219,7 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
     ki_wr16(img + 16, 2);  // ET_EXEC
     ki_wr16(img + 18, 62); // EM_X86_64
     ki_wr32(img + 20, 1);
-    ki_wr64(img + 24, BOOT_ENTRY);
+    ki_wr64(img + 24, asmres->entry);
     ki_wr64(img + 32, 64); // e_phoff
     ki_wr64(img + 40, shoff);
     ki_wr16(img + 52, 64);
@@ -280,7 +274,7 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
     ki_shdr(sh + 10 * 64, ki_shname(shstr, ".shstrtab"), 3, 0,
             0, shstr_off, shstr_len, 1, 0, 0, 0);
 
-    info->entry = BOOT_ENTRY;
+    info->entry = asmres->entry;
     info->kernel_end_phys = kernel_end_phys;
     info->main_addr = main_addr;
     info->tramp_stack_addr = tramp_stack_addr;

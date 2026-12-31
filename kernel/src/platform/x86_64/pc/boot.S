@@ -216,7 +216,7 @@ multiboot_end:
                                add $stack_top, %rsp
                                mov (temp_stor_magic), %rsi
                                add (temp_stor_info), %rdi
-                               mov $0xffffffff80200000, %rax
+                               mov $main, %rax
                                push %rax
                                ret
                                cli

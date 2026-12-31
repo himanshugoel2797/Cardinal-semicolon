@@ -19,6 +19,8 @@ ADD_CUSTOM_COMMAND(
             "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/queue.c"
             "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/stdlib.c"
             "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/time.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/boot.S"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/trampoline.S"
     COMMENT "Generating TinyCC kernel amalgamation for host image tool"
 )
 ADD_CUSTOM_TARGET(tinycc_kernel_generated DEPENDS "${TINYCC_KERNEL_HEADER}")
@@ -26,6 +28,7 @@ ADD_CUSTOM_TARGET(tinycc_kernel_generated DEPENDS "${TINYCC_KERNEL_HEADER}")
 ADD_EXECUTABLE(tinycc_kernel_image
     main.c
     "${CMAKE_CURRENT_SOURCE_DIR}/../../servers/TinyCC/src/tinycc.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../servers/TinyCC/src/mini_asm.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../servers/TinyCC/src/kernel_image.c")
 ADD_DEPENDENCIES(tinycc_kernel_image tinycc_kernel_generated)
 TARGET_INCLUDE_DIRECTORIES(tinycc_kernel_image PRIVATE

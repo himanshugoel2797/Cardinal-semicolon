@@ -28,6 +28,10 @@ SET(PNG_SRC "${LIBS_DIR}/png/png.c")
 SET(MINIZ_SRC "${LIBS_DIR}/miniz/miniz.c")
 SET(MODULE_SRC "${LIBS_DIR}/module_lib/module.c")
 SET(TINYCC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/src/tinycc.c")
+SET(TINYCC_MINI_ASM_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/src/mini_asm.c")
+SET_SOURCE_FILES_PROPERTIES("${TINYCC_MINI_ASM_SRC}" PROPERTIES
+    COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
+    INCLUDE_DIRECTORIES "${COMMON_DIR}/inc;${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc")
 SET_SOURCE_FILES_PROPERTIES("${TINYCC_SRC}" PROPERTIES
     COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
     INCLUDE_DIRECTORIES "${COMMON_DIR}/inc;${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc")
@@ -75,7 +79,9 @@ SET(TINYCC_KERNEL_SRCS
     "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/memory.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/queue.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/stdlib.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/time.c")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common/src/time.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../kernel/src/platform/x86_64/pc/boot.S"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../kernel/src/platform/x86_64/pc/trampoline.S")
 SET(TINYCC_KERNEL_HEADER "${TINYCC_SELFHOST_GEN_DIR}/tinycc_kernel_generated.h")
 ADD_CUSTOM_COMMAND(
     OUTPUT "${TINYCC_KERNEL_HEADER}"
@@ -87,7 +93,7 @@ ADD_CUSTOM_COMMAND(
 ADD_CUSTOM_TARGET(TinyCC_kernel_generated_host DEPENDS "${TINYCC_KERNEL_HEADER}")
 
 ADD_EXECUTABLE(cardinal_tests "${TEST_SRCS}" "${TIME_SRC}" "${PNG_SRC}"
-    "${MINIZ_SRC}" "${MODULE_SRC}" "${TINYCC_SRC}" "${WASMVM_SRC}" "${FORTH_SRC}")
+    "${MINIZ_SRC}" "${MODULE_SRC}" "${TINYCC_SRC}" "${TINYCC_MINI_ASM_SRC}" "${WASMVM_SRC}" "${FORTH_SRC}")
 ADD_DEPENDENCIES(cardinal_tests TinyCC_selfhost_generated_host TinyCC_kernel_generated_host)
 TARGET_INCLUDE_DIRECTORIES(cardinal_tests PRIVATE
     "${TINYCC_SELFHOST_GEN_DIR}"

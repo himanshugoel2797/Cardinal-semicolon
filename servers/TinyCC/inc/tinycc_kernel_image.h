@@ -9,6 +9,7 @@
 #define CARDINAL_TINYCC_KERNEL_IMAGE_H
 
 #include "tinycc.h"
+#include "tinycc_mini_asm.h"
 
 typedef struct {
     uint64_t entry;
@@ -24,12 +25,10 @@ typedef struct {
     uint64_t bss_len;
 } tinycc_kernel_image_info_t;
 
-// Build a bootable ELF image from a compiled kernel C result and raw
-// .multiboot / .trampoline_code section blobs extracted from the boot-linked
-// kernel. *out is malloc'd and must be freed by the caller.
+// Build a bootable ELF image from a compiled kernel C result and the assembled
+// boot/trampoline stubs. *out is malloc'd and must be freed by the caller.
 int tinycc_kernel_image_build(const tinycc_result_t *res,
-                              const uint8_t *boot_blob, size_t boot_len,
-                              const uint8_t *tramp_blob, size_t tramp_len,
+                              const tinycc_asm_result_t *asmres,
                               uint8_t **out, size_t *out_len,
                               tinycc_kernel_image_info_t *info);
 

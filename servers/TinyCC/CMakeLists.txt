@@ -36,7 +36,9 @@ SET(TINYCC_KERNEL_SRCS
     "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/memory.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/queue.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/stdlib.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/time.c")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/time.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/boot.S"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/trampoline.S")
 SET(TINYCC_KERNEL_HEADER "${TINYCC_SELFHOST_GEN_DIR}/tinycc_kernel_generated.h")
 ADD_CUSTOM_COMMAND(
     OUTPUT "${TINYCC_KERNEL_HEADER}"

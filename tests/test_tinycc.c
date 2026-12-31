@@ -15,6 +15,7 @@
 #include "tinycc.h"
 #include "tinycc_selfhost_generated.h"
 #include "tinycc_kernel_generated.h"
+#include "tinycc_mini_asm.h"
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 static uint32_t rd32(const uint8_t *p) {
@@ -167,6 +168,26 @@ void test_tinycc(void)
         CHECK_EQ_U(tinycc_find_symbol(&res, "main", &addr, NULL, NULL), 0);
     }
     tinycc_result_free(&res);
+
+    // The tiny focused assembler reproduces the boot/trampoline blobs.
+    tinycc_asm_result_t ar;
+    CHECK_EQ_U(tinycc_assemble_boot(tinycc_boot_asm, tinycc_trampoline_asm, &ar), 0);
+    CHECK_EQ_U(ar.boot_len, 411);
+    CHECK_EQ_U(ar.tramp_len, 238);
+    CHECK_EQ_U(ar.entry, 0x10002eULL);
+    CHECK_EQ_U(ar.nrelocs, 3);
+    if (ar.nrelocs == 3) {
+        CHECK(strcmp(ar.relocs[0].name, "main") == 0);
+        CHECK_EQ_U(ar.relocs[0].target, 0);
+        CHECK_EQ_U(ar.relocs[0].offset, 0x18c);
+        CHECK(strcmp(ar.relocs[1].name, "tramp_stack") == 0);
+        CHECK_EQ_U(ar.relocs[1].target, 1);
+        CHECK_EQ_U(ar.relocs[1].offset, 0x4e);
+        CHECK(strcmp(ar.relocs[2].name, "smp_bootstrap") == 0);
+        CHECK_EQ_U(ar.relocs[2].target, 1);
+        CHECK_EQ_U(ar.relocs[2].offset, 0x58);
+    }
+    tinycc_asm_result_free(&ar);
 
     // The real kernel/common C amalgamation compiles with the kernel dialect;
     // large zero-initialized arrays (bootstrap_alloc_area) live in .bss.
