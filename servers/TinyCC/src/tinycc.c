@@ -1270,6 +1270,22 @@ static int preprocess_source(cc_t *cc)
                 if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
                 continue;
             }
+            if (q + 5 <= line_end && strncmp(q, "error", 5) == 0 &&
+                (q + 5 == line_end || q[5] == ' ' || q[5] == '\t')) {
+                cc_error(cc, line_no, "preprocessor #error");
+                free(out.buf);
+                return -1;
+            }
+            if (q + 7 <= line_end && strncmp(q, "warning", 7) == 0 &&
+                (q + 7 == line_end || q[7] == ' ' || q[7] == '\t')) {
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            if (q + 6 <= line_end && strncmp(q, "pragma", 6) == 0 &&
+                (q + 6 == line_end || q[6] == ' ' || q[6] == '\t')) {
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
             if (q + 6 <= line_end && strncmp(q, "define", 6) == 0 &&
                 (q + 6 == line_end || q[6] == ' ' || q[6] == '\t')) {
                 q += 6;
@@ -2869,8 +2885,17 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
         }
         type_t *ty = find_struct_tag(cc, tag);
         if (ty == NULL) {
-            cc_error(cc, line, "unknown struct/union tag");
-            return NULL;
+            // Forward declaration: register an incomplete tag; a later definition
+            // completes it in place. Pointers to it are valid immediately.
+            ty = new_type(cc, TY_STRUCT, 0, 1, NULL, 0);
+            if (ty == NULL) return NULL;
+            ty->is_union = is_union ? 1 : 0;
+            struct_tag_t *st = (struct_tag_t *)arena_alloc(cc, sizeof(struct_tag_t));
+            if (st == NULL) return NULL;
+            st->name = arena_strndup(cc, tag, (int)strlen(tag));
+            st->ty = ty;
+            st->next = cc->struct_tags;
+            cc->struct_tags = st;
         }
         return ty;
     }
@@ -2909,7 +2934,8 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
             char mname[128];
             mt = parse_declarator(cc, mt, mname, sizeof(mname), peek(cc)->line);
             if (mt == NULL) return NULL;
-            if (mt->kind == TY_VOID || (mt->kind == TY_ARRAY && mt->array_len < 0)) {
+            if (mt->kind == TY_VOID || (mt->kind == TY_ARRAY && mt->array_len < 0) ||
+                (mt->kind == TY_STRUCT && mt->size == 0 && mt->members == NULL)) {
                 cc_error(cc, line, "invalid struct member type");
                 return NULL;
             }
@@ -3446,11 +3472,41 @@ static node_t *parse_block(cc_t *cc)
     return blk;
 }
 
+static node_t *parse_static_assert(cc_t *cc)
+{
+    int line = peek(cc)->line;
+    advance(cc); // _Static_assert
+    if (!expect_punct(cc, "("))
+        return NULL;
+    node_t *e = parse_assign(cc);
+    if (e == NULL)
+        return NULL;
+    int64_t v = 0;
+    if (!eval_const(e, &v)) {
+        cc_error(cc, line, "static assertion requires constant expression");
+        return NULL;
+    }
+    if (consume_punct(cc, ",")) {
+        if (peek(cc)->kind == TK_STR)
+            advance(cc);
+    }
+    if (!expect_punct(cc, ")") || !expect_punct(cc, ";"))
+        return NULL;
+    if (v == 0) {
+        cc_error(cc, line, "static assertion failed");
+        return NULL;
+    }
+    return new_node(cc, ND_NULL_STMT, line);
+}
+
 static node_t *parse_stmt(cc_t *cc)
 {
     int line = peek(cc)->line;
     if (is_punct(cc, "{"))
         return parse_block(cc);
+
+    if (is_kw(cc, "_Static_assert") || is_kw(cc, "static_assert"))
+        return parse_static_assert(cc);
 
     if (is_kw(cc, "typedef") || is_type_start(cc))
         return parse_decl_stmt(cc);
@@ -3994,6 +4050,10 @@ static int parse_toplevel(cc_t *cc)
         if (consume_punct(cc, ";"))
             continue;
         int line = peek(cc)->line;
+        if (is_kw(cc, "_Static_assert") || is_kw(cc, "static_assert")) {
+            if (parse_static_assert(cc) == NULL) return -1;
+            continue;
+        }
         bool is_typedef = consume_kw(cc, "typedef");
         type_t *base0 = parse_base_type(cc);
         if (cc->err) return -1;

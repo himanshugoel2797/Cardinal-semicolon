@@ -412,7 +412,21 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(noninvoke, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 5);
 
+    const char *asserts =
+        "#if 0\n"
+        "#error not active\n"
+        "#endif\n"
+        "#pragma once\n"
+        "_Static_assert(sizeof(int) == 4, \"int size\");\n"
+        "int main() { _Static_assert(1, \"ok\"); return 0; }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(asserts, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 0);
+
     tinycc_result_t res;
+    TEST_CHECK(ctx, tinycc_compile("_Static_assert(0, \"bad\"); int main(){return 0;}", &res) != 0);
+    tinycc_result_free(&res);
+    TEST_CHECK(ctx, tinycc_compile("#error boom\nint main(){return 0;}", &res) != 0);
+    tinycc_result_free(&res);
     TEST_CHECK(ctx, tinycc_compile("#define N 4\n#undef N\nint main() { return N; }\n", &res) != 0);
     tinycc_result_free(&res);
     TEST_CHECK(ctx, tinycc_compile("#include <x.h>\nint main(){return 0;}", &res) != 0);
@@ -658,6 +672,23 @@ static void test_qualifiers_attributes(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 49);
 }
 
+static void test_forward_structs(test_ctx_t *ctx)
+{
+    const char *src =
+        "struct B;\n"
+        "struct A { struct B *b; int x; };\n"
+        "struct B { struct A *a; int y; };\n"
+        "int main() {\n"
+        "  struct A a; struct B b;\n"
+        "  a.x = 3; a.b = &b; b.y = 4; b.a = &a;\n"
+        "  return a.x + a.b->y + b.a->x;\n"
+        "}\n";
+    // 3 + 4 + 3 = 10
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 10);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -766,6 +797,7 @@ void tinycc_register_tests(void)
         {"bitfields", test_bitfields, TEST_RUN_INLINE},
         {"designated_initializers", test_designated_initializers, TEST_RUN_INLINE},
         {"qualifiers_attributes", test_qualifiers_attributes, TEST_RUN_INLINE},
+        {"forward_structs", test_forward_structs, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };
