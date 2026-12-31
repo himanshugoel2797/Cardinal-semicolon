@@ -78,7 +78,7 @@ static void test_roundtrip(test_ctx_t *ctx)
     err = ipc_endpoint_lookup("ipc_test_roundtrip", &client);
     TEST_CHECK_EQ_U(ctx, err, CS_OK);
     if (err != CS_OK) {
-        ipc_cap_release(owner);
+        (void)ipc_cap_release(owner);
         return;
     }
     TEST_CHECK_NE_U(ctx, client, IPC_CAP_INVALID);
@@ -99,6 +99,8 @@ static void test_roundtrip(test_ctx_t *ctx)
     err = ipc_call(owner, 3, NULL, 0, NULL, 0);
     TEST_CHECK_EQ_U(ctx, err, CS_OK);
     TEST_CHECK_EQ_U(ctx, ping_count, 1);
+    // A hand-written zero-reply entry is not a oneway dispatch entry.
+    TEST_CHECK_EQ_U(ctx, ipc_call_oneway(owner, 3, NULL, 0), CS_INVALIDARG);
 
     // Releasing a client cap invalidates just that handle.
     TEST_CHECK_EQ_U(ctx, ipc_cap_release(client), CS_OK);
@@ -239,16 +241,16 @@ static void test_nested_reentry(test_ctx_t *ctx)
     err = ipc_endpoint_lookup("ipc_test_nested_inner", &g_nested_inner_cap);
     TEST_CHECK_EQ_U(ctx, err, CS_OK);
     if (err != CS_OK) {
-        ipc_cap_release(inner_owner);
+        (void)ipc_cap_release(inner_owner);
         return;
     }
 
     err = ipc_endpoint_create("ipc_test_nested_outer", outer_dispatch, 1, NULL, &outer_owner);
     TEST_CHECK_EQ_U(ctx, err, CS_OK);
     if (err != CS_OK) {
-        ipc_cap_release(g_nested_inner_cap);
+        (void)ipc_cap_release(g_nested_inner_cap);
         g_nested_inner_cap = IPC_CAP_INVALID;
-        ipc_cap_release(inner_owner);
+        (void)ipc_cap_release(inner_owner);
         return;
     }
 
@@ -308,7 +310,7 @@ static void test_stale_generation(test_ctx_t *ctx)
     err = ipc_endpoint_lookup("ipc_test_stale_gen", &old_client);
     TEST_CHECK_EQ_U(ctx, err, CS_OK);
     if (err != CS_OK) {
-        ipc_cap_release(owner);
+        (void)ipc_cap_release(owner);
         return;
     }
 
@@ -329,7 +331,7 @@ static void test_stale_generation(test_ctx_t *ctx)
                               &ping_count, &new_owner);
     TEST_CHECK_EQ_U(ctx, err, CS_OK);
     if (err != CS_OK) {
-        ipc_cap_release(old_client);
+        (void)ipc_cap_release(old_client);
         return;
     }
 
@@ -340,8 +342,8 @@ static void test_stale_generation(test_ctx_t *ctx)
     err = ipc_endpoint_lookup("ipc_test_stale_gen", &new_client);
     TEST_CHECK_EQ_U(ctx, err, CS_OK);
     if (err != CS_OK) {
-        ipc_cap_release(old_client);
-        ipc_cap_release(new_owner);
+        (void)ipc_cap_release(old_client);
+        (void)ipc_cap_release(new_owner);
         return;
     }
     TEST_CHECK_EQ_U(ctx, ipc_call(new_client, 1, &v, sizeof(v), &out, sizeof(out)), CS_OK);
@@ -504,7 +506,7 @@ static void test_diagnostics(test_ctx_t *ctx)
     err = ipc_endpoint_lookup("ipc_test_diag", &client);
     TEST_CHECK_EQ_U(ctx, err, CS_OK);
     if (err != CS_OK) {
-        ipc_cap_release(owner);
+        (void)ipc_cap_release(owner);
         return;
     }
     TEST_CHECK_EQ_U(ctx, ipc_live_endpoint_count(), base_live + 1);
@@ -584,6 +586,63 @@ cs_error ipc_test_handle_add(void *ctx, const ipc_test_add_req_t *req,
     return CS_OK;
 }
 
+cs_error ipc_test_handle_cap_echo(void *ctx, const ipc_test_cap_echo_req_t *req,
+                                  ipc_test_cap_echo_rep_t *rep) {
+    (void)ctx;
+    if (req == NULL || rep == NULL)
+        return CS_INVALIDARG;
+    rep->echoed = req->endpoint;
+    rep->echoed_value = req->value;
+    return CS_OK;
+}
+
+typedef struct notify_ctx {
+    uint32_t count;
+    uint32_t last;
+} notify_ctx_t;
+
+cs_error ipc_test_handle_notify(void *ctx, const ipc_test_notify_req_t *req) {
+    if (ctx == NULL || req == NULL)
+        return CS_INVALIDARG;
+    notify_ctx_t *nc = (notify_ctx_t *)ctx;
+    nc->count++;
+    nc->last = req->value;
+    return CS_OK;
+}
+
+cs_error ipc_test_handle_share_len(void *ctx, const ipc_test_share_len_req_t *req,
+                                   ipc_test_share_len_rep_t *rep) {
+    (void)ctx;
+    if (req == NULL || rep == NULL)
+        return CS_INVALIDARG;
+    rep->sum = req->buf.len;
+    return CS_OK;
+}
+
+cs_error ipc_test_handle_share_out(void *ctx, const ipc_test_share_out_req_t *req,
+                                   ipc_test_share_out_rep_t *rep) {
+    (void)ctx;
+    (void)req;
+    if (rep == NULL)
+        return CS_INVALIDARG;
+    rep->data.cap = (ipc_cap_t)1;
+    rep->data.len = 128;
+    rep->data.max_len = 128;
+    return CS_OK;
+}
+
+cs_error ipc_test_handle_share_bad_out(void *ctx, const ipc_test_share_bad_out_req_t *req,
+                                       ipc_test_share_bad_out_rep_t *rep) {
+    (void)ctx;
+    (void)req;
+    if (rep == NULL)
+        return CS_INVALIDARG;
+    rep->data.cap = (ipc_cap_t)1;
+    rep->data.len = 129; // exceeds the IDL bound of 128
+    rep->data.max_len = 129;
+    return CS_OK;
+}
+
 static void test_generated_dispatch(test_ctx_t *ctx)
 {
     ipc_cap_t owner = IPC_CAP_INVALID;
@@ -598,7 +657,7 @@ static void test_generated_dispatch(test_ctx_t *ctx)
     err = ipc_endpoint_lookup("ipc_test_generated", &client);
     TEST_CHECK_EQ_U(ctx, err, CS_OK);
     if (err != CS_OK) {
-        ipc_cap_release(owner);
+        (void)ipc_cap_release(owner);
         return;
     }
 
@@ -612,9 +671,86 @@ static void test_generated_dispatch(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, ipc_test_add(client, &areq, &arep), CS_OK);
     TEST_CHECK_EQ_U(ctx, arep.sum, 123);
 
+    // Capability fields round-trip through the generated IDL structs.
+    ipc_test_cap_echo_req_t creq = { .endpoint = owner, .value = 0x1234u };
+    ipc_test_cap_echo_rep_t crep = { .echoed = IPC_CAP_INVALID, .echoed_value = 0 };
+    TEST_CHECK_EQ_U(ctx, ipc_test_cap_echo(client, &creq, &crep), CS_OK);
+    TEST_CHECK_EQ_U(ctx, crep.echoed, owner);
+    TEST_CHECK_EQ_U(ctx, crep.echoed_value, 0x1234u);
+
     // Generated client stubs reject NULL request/reply pointers.
     TEST_CHECK_EQ_U(ctx, ipc_test_echo(client, NULL, &erep), CS_INVALIDARG);
     TEST_CHECK_EQ_U(ctx, ipc_test_add(client, &areq, NULL), CS_INVALIDARG);
+
+    // Oneway dispatch has no reply struct; client stub rejects NULL req.
+    notify_ctx_t nctx = { .count = 0, .last = 0 };
+    ipc_cap_t notify_owner = IPC_CAP_INVALID;
+    ipc_cap_t notify_client = IPC_CAP_INVALID;
+    err = ipc_endpoint_create("ipc_test_notify_gen", ipc_test_dispatch,
+                              IPC_TEST_DISPATCH_COUNT, &nctx, &notify_owner);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err == CS_OK) {
+        err = ipc_endpoint_lookup("ipc_test_notify_gen", &notify_client);
+        TEST_CHECK_EQ_U(ctx, err, CS_OK);
+        if (err == CS_OK) {
+            ipc_test_notify_req_t nreq = { .value = 77 };
+            TEST_CHECK_EQ_U(ctx, ipc_test_notify(notify_client, &nreq), CS_OK);
+            TEST_CHECK_EQ_U(ctx, nctx.count, 1);
+            TEST_CHECK_EQ_U(ctx, nctx.last, 77);
+            TEST_CHECK_EQ_U(ctx, ipc_test_notify(notify_client, NULL), CS_INVALIDARG);
+            // A oneway dispatch entry is rejected by the reply-bearing call path.
+            TEST_CHECK_EQ_U(ctx, ipc_call(notify_client, IPC_TEST_OP_NOTIFY, &nreq,
+                                          sizeof(nreq), NULL, 0), CS_INVALIDARG);
+            // Oneway call against a reply-bearing or non-oneway op is rejected.
+            TEST_CHECK_EQ_U(ctx, ipc_call_oneway(notify_client, IPC_TEST_OP_ECHO, &ereq, sizeof(ereq)),
+                            CS_INVALIDARG);
+            TEST_CHECK_EQ_U(ctx, ipc_call_oneway(notify_client, IPC_TEST_OP_NOTIFY, NULL, sizeof(nreq)),
+                            CS_INVALIDARG);
+            TEST_CHECK_EQ_U(ctx, ipc_call_oneway(notify_client, IPC_TEST_OP_NOTIFY, &nreq, sizeof(nreq) - 1),
+                            CS_INVALIDARG);
+            TEST_CHECK_EQ_U(ctx, ipc_cap_release(notify_client), CS_OK);
+        }
+        TEST_CHECK_EQ_U(ctx, ipc_cap_release(notify_owner), CS_OK);
+    }
+
+    // Shared-buffer bounds are enforced by the generated wrapper.
+    ipc_test_share_len_req_t sreq;
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.buf.cap = client;
+    sreq.buf.len = 12;
+    sreq.buf.max_len = 64;
+    ipc_test_share_len_rep_t srep = { .sum = 0 };
+    TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_OK);
+    TEST_CHECK_EQ_U(ctx, srep.sum, 12);
+    sreq.buf.len = 65;
+    TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_INVALIDARG);
+    sreq.buf.len = 1;
+    sreq.buf.max_len = 65;
+    TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_INVALIDARG);
+    sreq.buf.len = 10;
+    sreq.buf.max_len = 5;
+    TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_INVALIDARG);
+    sreq.buf.len = 1;
+    sreq.buf.max_len = 64;
+    sreq.buf.cap = IPC_CAP_INVALID;
+    TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_INVALIDARG);
+    sreq.buf.len = 0;
+    sreq.buf.max_len = 0;
+    TEST_CHECK_EQ_U(ctx, ipc_test_share_len(client, &sreq, &srep), CS_OK);
+
+    ipc_test_share_out_req_t oreq;
+    memset(&oreq, 0, sizeof(oreq));
+    ipc_test_share_out_rep_t orep;
+    memset(&orep, 0, sizeof(orep));
+    TEST_CHECK_EQ_U(ctx, ipc_test_share_out(client, &oreq, &orep), CS_OK);
+    TEST_CHECK_EQ_U(ctx, orep.data.len, 128);
+    TEST_CHECK_EQ_U(ctx, orep.data.max_len, 128);
+
+    ipc_test_share_bad_out_req_t boreq;
+    memset(&boreq, 0, sizeof(boreq));
+    ipc_test_share_bad_out_rep_t borep;
+    memset(&borep, 0, sizeof(borep));
+    TEST_CHECK_EQ_U(ctx, ipc_test_share_bad_out(client, &boreq, &borep), CS_INVALIDARG);
 
     TEST_CHECK_EQ_U(ctx, ipc_cap_release(client), CS_OK);
     TEST_CHECK_EQ_U(ctx, ipc_cap_release(owner), CS_OK);

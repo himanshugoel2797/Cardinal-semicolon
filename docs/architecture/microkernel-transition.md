@@ -15,6 +15,17 @@ Implemented so far on this branch:
   `tools/dispatchgen/dispatchgen.py` generates request/reply structs, opcodes,
   client stubs, size-checking wrappers, and server dispatch tables from `.iface`
   IDL. SysIPC + generated-interface SysTest suites pass.
+  - The microkernel C dialect is implemented in TinyCC and OS headers:
+    `__cap` capability types with implicit-conversion diagnostics and
+    `__must_check`; real `weak`/`visibility`/`section`/`aligned`/`naked`/
+    `interrupt`/`export`/`entry` attributes (including custom ELF sections and
+    kernel-image symbol metadata); `__atomic_*`/`__sync_*` operations with
+    memory ordering and `__barrier()`; GS-relative `__percore`/`__thread`/TLS
+    addressing; `__user`/`__kernel`/`__shared`/`__dma`/`__mmio` qualifiers
+    (with `__user` dereference rejection and MMIO intrinsics); and IDL
+    `cap`/`oneway`/`shared bytes` support with `ipc_call_oneway` and
+    `ipc_shared_buf_t` bounds checks. See
+    `docs/architecture/self-hosting-approaches.md` for details and tests.
 - **Phase 2 (kernel-resident stage)**: `servers/inc/CoreNetwork/corenetwork.iface`
   generates the CoreNetwork UDP-send/ping interface; CoreNetwork registers the
   generated dispatch table and CoreNetDebug's UDP echo handler calls the
@@ -245,14 +256,17 @@ not interpreted at runtime. Proposed layout:
   parameters, and bounded `bytes` arrays.
 - The generator emits:
   - opcode constants (`CS_OP_CORENETWORK_UDP_BIND`, ...);
-  - packed request/reply structs with `_Static_assert` on size/alignment and no
-    raw pointers in the wire format;
+  - fixed-layout request/reply structs with no raw pointers in the wire format
+    (`ipc_shared_buf_t` has compile-time size/alignment assertions in `ipc.h`);
   - typed client stubs (`corenetwork_udp_bind(cap, ...)`) that pack, invoke
-    `cs_ipc_call()`, and unpack;
-  - a server handler table (`cs_dispatch_entry_t`) with opcode, expected
-    request/reply size, handler function pointer, and required-rights metadata;
-  - a bounds-checking dispatcher that rejects unknown opcodes, wrong sizes,
-    and invalid embedded capability handles before calling a handler.
+    `ipc_call()` (or `ipc_call_oneway()`), and unpack; generated stubs and
+    runtime APIs are `MUST_CHECK`;
+  - a server handler table (`ipc_dispatch_entry_t`) with opcode, expected
+    request/reply size, oneway flag, and handler function pointer;
+  - size/bounds-checking wrappers that reject wrong sizes, invalid shared
+    buffer lengths, and unknown opcodes. `cap` fields are opaque handles
+    today (TinyCC type-checks them); grant/validation of embedded capabilities
+    and per-operation rights metadata are still future work.
 - Generated code is ordinary C compiled into the existing CELF modules, so the
   toolchain, CI, SysTest, and host tests all apply unchanged.
 
@@ -318,7 +332,7 @@ Implemented on this branch:
   explicit in the header: synchronous calls execute the handler in the caller's
   context (no blocking queues/timeout yet), cap tables are not reclaimed on task
   exit, and task ids are capped at 1023.
-- `tools/dispatchgen/dispatchgen.py` + 44 host tests; CMake generates
+- `tools/dispatchgen/dispatchgen.py` + 57 host tests; CMake generates
   `build/generated/corenetwork_iface.{h,c}` and `ipc_test_iface.{h,c}`.
 - `modules/SysIPC/src/tests.c` registers 4 SysTest cases: roundtrip/rejections/
   nested re-entry/generated dispatch.

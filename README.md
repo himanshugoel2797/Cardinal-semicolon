@@ -104,10 +104,17 @@ tooling is `scripts/cardinal-net.py ping|upload` and the QEMU regressions
 
 ## Microkernel transition
 
-- `modules/SysIPC` provides capability handles, per-task capability tables, and
-  named endpoints with generated dispatch tables.
+- `modules/SysIPC` provides capability handles (`__cap`-typed when compiled by
+  TinyCC, plain `uint64_t` on host Clang), per-task capability tables, named
+  endpoints, oneway calls, and shared-buffer fields with generated dispatch
+  tables.
 - `tools/dispatchgen/dispatchgen.py` generates C request/reply structs, client
-  stubs, and server dispatch tables from `.iface` IDL.
+  stubs, and server dispatch tables from `.iface` IDL (including `cap`,
+  `oneway`, and bounded `shared bytes` fields).
+- TinyCC implements the microkernel C dialect: capability type checking,
+  `must_check`, real weak/visibility/section/naked/interrupt/export attributes,
+  atomic operations with memory ordering, GS-relative per-core storage, and
+  `__user`/`__kernel`/`__shared`/`__dma`/`__mmio` qualifiers.
 - `servers/inc/CoreNetwork/corenetwork.iface` wraps the CoreNetwork UDP-send API;
   CoreNetDebug uses the generated client stub.
 - See `docs/architecture/microkernel-transition.md` for the phased plan.
@@ -122,7 +129,9 @@ approaches, each a loadable CELF module with SysTest coverage:
   completes an on-device two-stage self-compilation bootstrap (stage-1 builds
   stage-2, stage-2 builds a working stage-3 compiler), compiles the real
   kernel/common C sources on-device, assembles the boot/trampoline stubs with a
-  tiny in-tree assembler, and links them into a bootable kernel image
+  tiny in-tree assembler, implements the microkernel C dialect (capabilities,
+  attributes/sections, atomics, per-core GS addressing, address-space
+  qualifiers), and links them into a bootable kernel image
   (`build/kernel/kernel-tinycc.bin`) that boots the full OS.
 - **WasmVM** (`servers/WasmVM`): a ~1.4k-line wasm32 interpreter; host Clang
   compiles C to wasm32 and the OS executes it with a small sandboxed VM.

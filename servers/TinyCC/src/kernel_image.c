@@ -44,20 +44,6 @@ static uint32_t ki_shname(const char *shstr, const char *name)
     return 0;
 }
 
-static int ki_is_weak(const char *nm)
-{
-    static const char *const weak[] = {
-        "atoi", "debug_handle_trap", "free", "gmtime", "gmtime_r", "itoa",
-        "ltoa", "malloc", "memcmp", "memcpy", "memmove", "memset", "print_str",
-        "realloc", "set_trap_str", "strchr", "strcmp", "strftime", "strlen",
-        "strncat", "strncmp", "strncpy", "strnlen", "strrchr", "strstr"
-    };
-    for (unsigned i = 0; i < sizeof(weak) / sizeof(weak[0]); i++)
-        if (strcmp(nm, weak[i]) == 0)
-            return 1;
-    return 0;
-}
-
 static void ki_phdr(uint8_t *p, uint32_t type, uint32_t flags, uint64_t off,
                     uint64_t vaddr, uint64_t paddr, uint64_t filesz,
                     uint64_t memsz, uint64_t align)
@@ -140,7 +126,9 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
     }
     memset(symtab, 0, sym_count * 24);
     for (size_t i = 0; i < res->nsyms; i++) {
-        const char *nm = res->sym_names[i];
+        const char *nm = res->syms[i].export_name[0] != 0
+                             ? res->syms[i].export_name
+                             : res->sym_names[i];
         size_t nl = strlen(nm);
         if (strtab_len + nl + 1 > strtab_cap) {
             free(symtab);
@@ -152,10 +140,14 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
         uint8_t *e = symtab + (i + 1) * 24;
         ki_wr32(e + 0, (uint32_t)strtab_len);
         uint8_t type = res->syms[i].kind == 1 ? 2 : 1;
-        e[4] = (uint8_t)(((ki_is_weak(nm) ? 2 : 1) << 4) | type);
-        e[5] = 0;
+        uint8_t bind = (res->syms[i].binding == 1 ||
+                        (res->syms[i].flags & TINYCC_SYM_WEAK)) ? 2 : 1;
+        e[4] = (uint8_t)((bind << 4) | type);
+        e[5] = (uint8_t)(res->syms[i].visibility & 3);
         uint16_t shndx = 5;
-        if (res->syms[i].kind != 1) {
+        if (res->syms[i].flags & TINYCC_SYM_PERCORE) {
+            shndx = 0xfff1; // SHN_ABS: per-core symbol value is a GS offset
+        } else if (res->syms[i].kind != 1) {
             shndx = (res->syms[i].addr >= res->bss_addr &&
                      res->syms[i].addr < res->bss_addr + res->bss_len) ? 7 : 6;
         }
@@ -285,6 +277,7 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
     info->data_len = res->data_len;
     info->bss_addr = res->bss_addr;
     info->bss_len = res->bss_len;
+    info->percore_len = (uint64_t)res->percore_len;
     *out = img;
     *out_len = total;
 

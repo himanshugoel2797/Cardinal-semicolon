@@ -23,6 +23,7 @@
 #include "SysVirtualMemory/vmem.h"
 #include "SysPhysicalMemory/phys_mem.h"
 #include "SysTimer/timer.h"
+#include "SysMP/mp.h"
 
 extern int user_elf_load(cs_id task_id, void *elf, size_t elf_len,
                          void (**entry_point)(void *));
@@ -996,6 +997,130 @@ static void test_user_task_executes_compiled_elf(test_ctx_t *ctx)
 }
 
 
+static void test_naked_and_cap_dialect(test_ctx_t *ctx)
+{
+    const char *naked_src =
+        "__attribute__((naked)) int naked_ret(void) { return 42; }\n"
+        "int main(void) { return naked_ret(); }\n";
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(naked_src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 42);
+
+    const char *cap_src =
+        "typedef unsigned long uint64_t;\n"
+        "typedef __cap uint64_t cap_t;\n"
+        "#define CAP_INVALID ((cap_t)0)\n"
+        "cap_t pass(cap_t c) { return c; }\n"
+        "int main(void) {\n"
+        "  cap_t c = CAP_INVALID;\n"
+        "  int ok = (c == CAP_INVALID) ? 1 : 0;\n"
+        "  c = pass(((cap_t)7));\n"
+        "  if (c != CAP_INVALID) ok += 2;\n"
+        "  if ((uint64_t)c == 7) ok += 4;\n"
+        "  return ok;\n"
+        "}\n";
+    r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(cap_src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 7);
+
+    tinycc_result_t res;
+    TEST_CHECK(ctx, tinycc_compile("int f(__user int *p) { return *p; }\n"
+                                   "int main(void) { return 0; }\n", &res) != 0);
+    tinycc_result_free(&res);
+}
+
+static void test_atomics_and_mmio(test_ctx_t *ctx)
+{
+    const char *src =
+        "long ga;\n"
+        "int gi;\n"
+        "unsigned char gc;\n"
+        "unsigned short gs;\n"
+        "int main(void) {\n"
+        "  int ok = 0;\n"
+        "  if (__atomic_load_n(&ga, __ATOMIC_RELAXED) == 0) ok += 1;\n"
+        "  __atomic_store_n(&ga, 10, __ATOMIC_RELEASE);\n"
+        "  if (__atomic_load_n(&ga, __ATOMIC_ACQUIRE) == 10) ok += 2;\n"
+        "  if (__atomic_fetch_add(&ga, 5, __ATOMIC_SEQ_CST) == 10 && ga == 15) ok += 4;\n"
+        "  if (__atomic_add_fetch(&ga, 3, __ATOMIC_ACQ_REL) == 18 && ga == 18) ok += 8;\n"
+        "  if (__atomic_fetch_sub(&ga, 2, __ATOMIC_ACQ_REL) == 18 && ga == 16) ok += 16;\n"
+        "  if (__atomic_sub_fetch(&ga, 1, __ATOMIC_ACQ_REL) == 15 && ga == 15) ok += 32;\n"
+        "  if (__atomic_exchange_n(&ga, 7, __ATOMIC_SEQ_CST) == 15 && ga == 7) ok += 64;\n"
+        "  long exp = 7;\n"
+        "  if (__atomic_compare_exchange_n(&ga, &exp, 9, 0,\n"
+        "                                  __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) == 1 &&\n"
+        "      ga == 9) ok += 128;\n"
+        "  long exp2 = 100;\n"
+        "  if (__atomic_compare_exchange_n(&ga, &exp2, 11, 0,\n"
+        "                                  __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) == 0 &&\n"
+        "      exp2 == 9 && ga == 9) ok += 256;\n"
+        "  __atomic_store_n(&gi, 0xF0, __ATOMIC_RELAXED);\n"
+        "  if (__atomic_fetch_or(&gi, 0x0F, __ATOMIC_SEQ_CST) == 0xF0 && gi == 0xFF) ok += 512;\n"
+        "  if (__atomic_fetch_and(&gi, 0x3C, __ATOMIC_SEQ_CST) == 0xFF && gi == 0x3C) ok += 1024;\n"
+        "  if (__atomic_fetch_xor(&gi, 0xFF, __ATOMIC_SEQ_CST) == 0x3C && gi == 0xC3) ok += 2048;\n"
+        "  if (__sync_bool_compare_and_swap(&gi, 0xC3, 0x55) == 1 && gi == 0x55) ok += 4096;\n"
+        "  if (__sync_val_compare_and_swap(&gi, 0x55, 0x77) == 0x55 && gi == 0x77) ok += 8192;\n"
+        "  __atomic_store_n(&gc, 250, __ATOMIC_RELAXED);\n"
+        "  if (__atomic_fetch_add(&gc, 10, __ATOMIC_SEQ_CST) == 250 && gc == 4) ok += 16384;\n"
+        "  __atomic_store_n(&gs, 0x1234, __ATOMIC_RELAXED);\n"
+        "  if (__atomic_exchange_n(&gs, 0xABCD, __ATOMIC_SEQ_CST) == 0x1234 &&\n"
+        "      gs == 0xABCD) ok += 32768;\n"
+        "  __atomic_thread_fence(__ATOMIC_SEQ_CST);\n"
+        "  __barrier();\n"
+        "  return ok;\n"
+        "}\n";
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 65535);
+
+    const char *mmio_src =
+        "int main(void) {\n"
+        "  long v = 0;\n"
+        "  __builtin_mmio_write64(&v, 0x1122334455667788L);\n"
+        "  if (__builtin_mmio_read64(&v) != 0x1122334455667788L) return 0;\n"
+        "  unsigned int w = 0;\n"
+        "  __builtin_mmio_write32(&w, 0xDEADBEEFu);\n"
+        "  if (__builtin_mmio_read32(&w) != 0xDEADBEEFu) return 0;\n"
+        "  unsigned short h = 0;\n"
+        "  __builtin_mmio_write16(&h, 0xBEEF);\n"
+        "  if (__builtin_mmio_read16(&h) != 0xBEEF) return 0;\n"
+        "  unsigned char b = 0;\n"
+        "  __builtin_mmio_write8(&b, 0xA5);\n"
+        "  if (__builtin_mmio_read8(&b) != 0xA5) return 0;\n"
+        "  return 1;\n"
+        "}\n";
+    r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(mmio_src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 1);
+}
+
+static void test_percore_gs_access(test_ctx_t *ctx)
+{
+    int off = mp_tls_alloc((int)sizeof(long));
+    TEST_CHECK_MSG(ctx, off >= 0, "mp_tls_alloc failed");
+    if (off < 0)
+        return;
+    TLS void *slot = mp_tls_get(off);
+    TEST_CHECK_MSG(ctx, slot != NULL, "mp_tls_get returned NULL");
+    if (slot == NULL)
+        return;
+
+    const char *src =
+        "long gs_rw(__percore long *p, long v) {\n"
+        "  long old = *p;\n"
+        "  *p = v;\n"
+        "  return old;\n"
+        "}\n"
+        "int main(void) { return 0; }\n";
+    long old1 = -1, old2 = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "gs_rw",
+                                          (long)(uintptr_t)slot, 0x1234L, &old1), 0);
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "gs_rw",
+                                          (long)(uintptr_t)slot, 0x5678L, &old2), 0);
+    TEST_CHECK_EQ_U(ctx, old2, 0x1234L);
+    (void)old1;
+}
+
 static const char *kernel_include_cb(void *ctx, const char *name, int is_angle,
                                      size_t *len)
 {
@@ -1281,6 +1406,7 @@ static void test_selfhost_bootstrap(test_ctx_t *ctx)
             memcpy(&r3, probe_alias, sizeof(r3));
             TEST_CHECK_EQ_U(ctx, r3.rc, 0);
             TEST_CHECK_EQ_U(ctx, r3.entry, 1); // probe ELF magic validated
+            TEST_CHECK_EQ_U(ctx, r3.attr_ok, 1); // stage-3 retains attributes
             TEST_CHECK(ctx, r3.elf_len > 0);
             TEST_CHECK(ctx, r3.text_len > 0);
             TEST_CHECK(ctx, r3.main_addr >= 0x400000UL &&
@@ -1351,6 +1477,9 @@ void tinycc_register_tests(void)
         {"language_edge_cases", test_language_edge_cases, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"char_escapes", test_char_escapes, TEST_RUN_INLINE},
+        {"naked_and_cap_dialect", test_naked_and_cap_dialect, TEST_RUN_INLINE},
+        {"atomics_and_mmio", test_atomics_and_mmio, TEST_RUN_INLINE},
+        {"percore_gs_access", test_percore_gs_access, TEST_RUN_INLINE},
         {"kernel_compile", test_kernel_compile, TEST_RUN_TASK},
         {"selfhost_bootstrap", test_selfhost_bootstrap, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},

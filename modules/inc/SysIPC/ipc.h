@@ -29,11 +29,31 @@
 //   - Names are limited to IPC_MAX_NAME-1 characters; dispatch tables and ctx
 //     must remain valid for the endpoint's lifetime.
 
-typedef uint64_t ipc_cap_t;
+#ifdef __TINYC__
+#define IPC_CAP_QUALIFIER __cap
+#define IPC_MUST_CHECK __attribute__((must_check))
+#else
+#define IPC_CAP_QUALIFIER
+#define IPC_MUST_CHECK __attribute__((warn_unused_result))
+#endif
+
+typedef IPC_CAP_QUALIFIER uint64_t ipc_cap_t;
 #define IPC_CAP_INVALID ((ipc_cap_t)0)
 #define IPC_MAX_OPS 256
 
 #define IPC_MAX_NAME 64
+
+// A shared-buffer field in the IDL carries a capability for the backing
+// region plus its active and maximum byte lengths. The generator validates
+// lengths against the IDL bound; no raw pointer crosses the interface.
+typedef struct ipc_shared_buf {
+    ipc_cap_t cap;
+    uint32_t len;
+    uint32_t max_len;
+} ipc_shared_buf_t;
+
+_Static_assert(sizeof(ipc_shared_buf_t) == 16, "ipc_shared_buf_t size");
+_Static_assert(_Alignof(ipc_shared_buf_t) == 8, "ipc_shared_buf_t alignment");
 
 typedef cs_error (*ipc_handler_fn)(void *ctx, const void *req, uint32_t req_len, void *rep, uint32_t rep_len);
 typedef struct {
@@ -41,26 +61,34 @@ typedef struct {
     uint32_t req_size;
     uint32_t rep_size;
     ipc_handler_fn handler;
+    uint32_t oneway; // nonzero for IDL oneway operations (rep_size must be 0)
 } ipc_dispatch_entry_t;
 
 // Create an endpoint named `name` with a dispatch table of `count` entries.
 // Registers the endpoint globally and returns a capability handle to the
 // calling task (task_current() from SysTaskMgr/task.h). The dispatch table and
 // ctx pointer must stay valid for the lifetime of the endpoint.
-cs_error ipc_endpoint_create(const char *name, const ipc_dispatch_entry_t *dispatch, uint32_t count, void *ctx, ipc_cap_t *out_cap);
+IPC_MUST_CHECK cs_error ipc_endpoint_create(const char *name, const ipc_dispatch_entry_t *dispatch, uint32_t count, void *ctx, ipc_cap_t *out_cap);
 
 // Look up an endpoint by name and grant a capability handle to the calling task.
-cs_error ipc_endpoint_lookup(const char *name, ipc_cap_t *out_cap);
+IPC_MUST_CHECK cs_error ipc_endpoint_lookup(const char *name, ipc_cap_t *out_cap);
 
 // Synchronous IPC call: validates cap is owned by current task and refers to a
 // live endpoint, validates op exists and req/rep lengths match the dispatch
 // entry exactly, then invokes the handler (without holding internal locks).
 // Returns handler's cs_error, or CS_INVALIDARG/CS_DNE on bad cap/op/size.
-cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len, void *rep, uint32_t rep_len);
+IPC_MUST_CHECK cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len, void *rep, uint32_t rep_len);
+
+// Oneway IPC call: the target dispatch entry must be marked oneway and have
+// rep_size == 0; the handler is invoked without a reply buffer. This in-kernel
+// stage still invokes the handler synchronously and returns its cs_error so
+// validation failures are observable (async queues come with the user-space
+// IPC stage).
+IPC_MUST_CHECK cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len);
 
 // Release a capability from the calling task's capability table. Endpoint stays
 // alive while the server holds it / until released. Returns CS_OK or CS_DNE.
-cs_error ipc_cap_release(ipc_cap_t cap);
+IPC_MUST_CHECK cs_error ipc_cap_release(ipc_cap_t cap);
 
 // Optional diagnostics useful for tests/debug: number of live endpoints and
 // caps for current task.

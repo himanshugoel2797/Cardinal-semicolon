@@ -23,6 +23,7 @@ typedef struct {
     uint64_t data_len;
     uint64_t bss_addr;
     uint64_t bss_len;
+    uint64_t percore_len;
 } tinycc_kernel_image_info_t;
 
 // Build a bootable ELF image from a compiled kernel C result and the assembled

@@ -150,9 +150,9 @@ static ipc_cap_entry_t *find_free_cap_entry_locked(ipc_task_caps_t *tbl)
 // Caller must hold ipc_lock.
 static ipc_cap_t alloc_handle_locked(void)
 {
-    ipc_cap_t h = next_handle++;
+    ipc_cap_t h = (ipc_cap_t)next_handle++;
     if (h == IPC_CAP_INVALID)
-        h = next_handle++;
+        h = (ipc_cap_t)next_handle++;
     return h;
 }
 
@@ -300,7 +300,9 @@ cs_error ipc_endpoint_lookup(const char *name, ipc_cap_t *out_cap)
     return CS_OK;
 }
 
-cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len, void *rep, uint32_t rep_len)
+static cs_error ipc_call_internal(ipc_cap_t cap, uint32_t op, const void *req,
+                                  uint32_t req_len, void *rep, uint32_t rep_len,
+                                  bool oneway)
 {
     if (cap == IPC_CAP_INVALID)
         return CS_DNE;
@@ -346,6 +348,17 @@ cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len,
         return CS_DNE;
     }
 
+    if (oneway) {
+        if (!entry->oneway || entry->rep_size != 0) {
+            ipc_lock_release(irq_state);
+            return CS_INVALIDARG;
+        }
+        rep = NULL;
+        rep_len = 0;
+    } else if (entry->oneway) {
+        ipc_lock_release(irq_state);
+        return CS_INVALIDARG;
+    }
     if (entry->req_size != req_len || entry->rep_size != rep_len) {
         ipc_lock_release(irq_state);
         return CS_INVALIDARG;
@@ -399,6 +412,16 @@ cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len,
 
     ipc_lock_release(irq_state);
     return result;
+}
+
+cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len, void *rep, uint32_t rep_len)
+{
+    return ipc_call_internal(cap, op, req, req_len, rep, rep_len, false);
+}
+
+cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len)
+{
+    return ipc_call_internal(cap, op, req, req_len, NULL, 0, true);
 }
 
 cs_error ipc_cap_release(ipc_cap_t cap)

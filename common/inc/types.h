@@ -68,6 +68,56 @@ extern "C"
 #define NONNULL_RETURN __attribute__((returns_nonnull))
 #define WEAK __attribute__((weak))
 
+#ifdef __TINYC__
+#define MUST_CHECK __attribute__((must_check))
+#define INTERRUPT __attribute__((interrupt))
+#define CARDINAL_EXPORT(name) __attribute__((export(name)))
+#define CARDINAL_ENTRY __attribute__((entry))
+#define PERCORE __percore
+#else
+#define MUST_CHECK __attribute__((warn_unused_result))
+// Clang's x86 interrupt attribute only accepts a restricted handler signature;
+// keep the host shim a no-op so OS headers stay portable across both builds.
+#define INTERRUPT
+#define CARDINAL_EXPORT(name) __attribute__((visibility("default")))
+#define CARDINAL_ENTRY
+#if defined(__x86_64__) || defined(__i386__)
+#define PERCORE __seg_gs
+#else
+#define PERCORE
+#endif
+#endif
+
+#if defined(__clang__) && !defined(__TINYC__) && \
+    (defined(__x86_64__) || defined(__i386__))
+// TinyCC recognizes these as built-in qualifiers (and rejects direct __user
+// dereference); on x86 host Clang they are annotation-only address spaces.
+#define __user __attribute__((address_space(1)))
+#define __kernel __attribute__((address_space(2)))
+#define __shared __attribute__((address_space(3)))
+#define __dma __attribute__((address_space(4)))
+#define __mmio __attribute__((address_space(5)))
+#endif
+
+#ifndef __ATOMIC_RELAXED
+#define __ATOMIC_RELAXED 0
+#endif
+#ifndef __ATOMIC_CONSUME
+#define __ATOMIC_CONSUME 1
+#endif
+#ifndef __ATOMIC_ACQUIRE
+#define __ATOMIC_ACQUIRE 2
+#endif
+#ifndef __ATOMIC_RELEASE
+#define __ATOMIC_RELEASE 3
+#endif
+#ifndef __ATOMIC_ACQ_REL
+#define __ATOMIC_ACQ_REL 4
+#endif
+#ifndef __ATOMIC_SEQ_CST
+#define __ATOMIC_SEQ_CST 5
+#endif
+
 #define NO_UBSAN __attribute__((no_sanitize("undefined")))
 
 #define SWAP_ENDIAN_16(x) \

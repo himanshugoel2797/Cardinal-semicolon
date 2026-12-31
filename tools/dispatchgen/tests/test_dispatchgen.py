@@ -124,6 +124,35 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(iface.operations[0].fields[0].array_len, 4096)
 
 
+    def test_cap_oneway_shared_parse(self):
+        idl = """\
+        interface io version 1 {
+            op send(in cap ep, in u32 val, out cap echoed, out u32 out);
+            op notify(in u32 v) oneway;
+            op share(in shared bytes buf[64], out shared bytes data[128]);
+        }
+        """
+        iface = dispatchgen.parse_idl(idl)
+        send, notify, share = iface.operations
+        self.assertFalse(send.oneway)
+        self.assertTrue(notify.oneway)
+        self.assertEqual(notify.out_fields, ())
+        self.assertFalse(share.oneway)
+        self.assertEqual(send.fields[0].c_type, "ipc_cap_t")
+        self.assertEqual(send.fields[2].c_type, "ipc_cap_t")
+        buf = share.fields[0]
+        self.assertTrue(buf.is_shared)
+        self.assertFalse(buf.is_bytes)
+        self.assertEqual(buf.c_type, "ipc_shared_buf_t")
+        self.assertEqual(buf.array_len, 64)
+        data = share.fields[1]
+        self.assertTrue(data.is_shared)
+        self.assertEqual(data.direction, "out")
+        self.assertEqual(data.array_len, 128)
+        self.assertEqual(dispatchgen._struct_size(share.fields),
+                         16 + 16)
+
+
 class InvalidInputTests(unittest.TestCase):
     def assertRejected(self, text, fragment=None):
         with self.assertRaises(dispatchgen.IDLError) as cm:
@@ -389,6 +418,47 @@ class InvalidInputTests(unittest.TestCase):
         )
 
 
+    def test_oneway_with_out_field_rejected(self):
+        self.assertRejected(
+            "interface foo version 1 { op x(out u32 a) oneway; }",
+            "oneway",
+        )
+
+    def test_shared_requires_bytes(self):
+        self.assertRejected(
+            "interface foo version 1 { op x(in shared u32 a); }",
+            "shared",
+        )
+        self.assertRejected(
+            "interface foo version 1 { op x(in shared cap c); }",
+            "shared",
+        )
+
+    def test_shared_bounds(self):
+        self.assertRejected(
+            "interface foo version 1 { op x(in shared bytes b[0]); }",
+            ">= 1",
+        )
+        self.assertRejected(
+            "interface foo version 1 { op x(in shared bytes b); }",
+            "[",
+        )
+
+    def test_cap_and_shared_reserved_names(self):
+        for name in (
+            "ipc_shared_buf_t", "ipc_call_oneway",
+            "IPC_CAP_QUALIFIER", "IPC_MUST_CHECK",
+            "MUST_CHECK", "INTERRUPT", "CARDINAL_EXPORT", "CARDINAL_ENTRY",
+            "PERCORE", "__user", "__kernel", "__shared", "__dma", "__mmio",
+            "__TINYC__", "__ATOMIC_RELAXED", "__ATOMIC_SEQ_CST",
+        ):
+            with self.subTest(name=name):
+                self.assertRejected(
+                    f"interface foo version 1 {{ op x(in u32 {name}); }}",
+                    "reserved",
+                )
+
+
 class GeneratedCodeTests(unittest.TestCase):
     def setUp(self):
         self.iface = dispatchgen.parse_idl(BASIC_IDL)
@@ -565,6 +635,14 @@ class GeneratedCodeTests(unittest.TestCase):
         self.assertIn("myiface_wrap_dothing", source)
         self.assertIn("MYIFACE_OP_DOTHING", source)
 
+    def test_oneway_does_not_reserve_unused_reply_type(self):
+        # Oneway operations do not emit <prefix>_<op>_rep_t, so an op named
+        # <op>_rep_t should not falsely collide with it.
+        iface = dispatchgen.parse_idl(
+            "interface foo version 1 { op ping() oneway; op ping_rep_t(); }"
+        )
+        self.assertEqual([o.name for o in iface.operations], ["ping", "ping_rep_t"])
+
     def test_deterministic_output(self):
         h1 = dispatchgen.generate_header(self.iface)
         h2 = dispatchgen.generate_header(self.iface)
@@ -575,6 +653,35 @@ class GeneratedCodeTests(unittest.TestCase):
         self.assertTrue(h1.endswith("\n"))
         self.assertTrue(s1.endswith("\n"))
 
+
+    def test_oneway_and_shared_codegen(self):
+        idl = """\
+        interface io version 1 {
+            op notify(in u32 v) oneway;
+            op share(in shared bytes buf[64], out shared bytes data[128]);
+        }
+        """
+        iface = dispatchgen.parse_idl(idl)
+        header = dispatchgen.generate_header(iface)
+        source = dispatchgen.generate_source(iface, "io.h")
+        # Oneway: request-only handler/client signatures, no reply struct.
+        self.assertNotIn("io_notify_rep_t", header)
+        self.assertIn("cs_error io_handle_notify(void *ctx, const io_notify_req_t *req);", header)
+        self.assertIn("typedef cs_error (*io_notify_handler_t)(void *ctx, const io_notify_req_t *req);", header)
+        self.assertIn("cs_error io_notify(ipc_cap_t cap, const io_notify_req_t *req);", header)
+        self.assertIn("return ipc_call_oneway(cap, IO_OP_NOTIFY, req, (uint32_t)sizeof(*req));", source)
+        self.assertIn(".rep_size = 0,", source)
+        self.assertIn(".oneway = 1,", source)
+        # Shared buffers are bounded structs and validated by the wrapper.
+        self.assertIn("    ipc_shared_buf_t buf;", header)
+        self.assertIn("    ipc_shared_buf_t data;", header)
+        self.assertIn("req->buf.len > req->buf.max_len", source)
+        self.assertIn("req->buf.len > 64u", source)
+        self.assertIn("rep->data.len > rep->data.max_len", source)
+        self.assertIn("rep->data.len > 128u", source)
+        self.assertIn("req->buf.cap == IPC_CAP_INVALID", source)
+        self.assertIn("cs_error _err = ipc_call(", source)
+        self.assertIn("cs_error _err = io_handle_share(", source)
 
 class CliTests(unittest.TestCase):
     def test_cli_writes_files_and_is_deterministic(self):
@@ -697,6 +804,15 @@ STUB_IPC_H = """\
 #include <stdint.h>
 #include <cardinal/cs_error.h>
 typedef uint64_t ipc_cap_t;
+#define IPC_CAP_INVALID ((ipc_cap_t)0)
+#ifndef IPC_MUST_CHECK
+#define IPC_MUST_CHECK __attribute__((warn_unused_result))
+#endif
+typedef struct ipc_shared_buf {
+    ipc_cap_t cap;
+    uint32_t len;
+    uint32_t max_len;
+} ipc_shared_buf_t;
 typedef cs_error (*ipc_handler_fn)(void *ctx, const void *req,
                                    uint32_t req_len, void *rep,
                                    uint32_t rep_len);
@@ -705,9 +821,12 @@ typedef struct {
     uint32_t req_size;
     uint32_t rep_size;
     ipc_handler_fn handler;
+    uint32_t oneway;
 } ipc_dispatch_entry_t;
 cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req,
                   uint32_t req_len, void *rep, uint32_t rep_len);
+cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *req,
+                         uint32_t req_len);
 #endif
 """
 
@@ -803,8 +922,105 @@ int main(void) {
 """
 
 
+EXTENDED_HARNESS_C = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "io.h"
+
+static uint32_t last_op;
+static uint32_t last_req_len;
+static int oneway_calls;
+
+cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op, const void *req,
+                         uint32_t req_len) {
+    (void)cap;
+    (void)req;
+    last_op = op;
+    last_req_len = req_len;
+    return CS_OK;
+}
+
+cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req,
+                  uint32_t req_len, void *rep, uint32_t rep_len) {
+    (void)cap;
+    last_op = op;
+    last_req_len = req_len;
+    if (op == IO_OP_SHARE) {
+        const io_share_req_t *r = (const io_share_req_t *)req;
+        io_share_rep_t *p = (io_share_rep_t *)rep;
+        assert(rep_len == sizeof(*p));
+        p->data.cap = (ipc_cap_t)1;
+        p->data.len = r->buf.len == 77 ? 129 : r->buf.len;
+        p->data.max_len = 128;
+        p->sum = r->buf.len;
+        return CS_OK;
+    }
+    return CS_DNE;
+}
+
+cs_error io_handle_notify(void *ctx, const io_notify_req_t *req) {
+    (void)ctx;
+    (void)req;
+    oneway_calls++;
+    return CS_OK;
+}
+
+cs_error io_handle_share(void *ctx, const io_share_req_t *req,
+                         io_share_rep_t *rep) {
+    (void)ctx;
+    rep->data.cap = (ipc_cap_t)1;
+    rep->data.len = req->buf.len;
+    rep->data.max_len = 128;
+    rep->sum = req->buf.len;
+    return CS_OK;
+}
+
+int main(void) {
+    io_notify_req_t nreq = { .ep = (ipc_cap_t)1, .v = 9 };
+    assert(io_notify(5, &nreq) == CS_OK);
+    assert(last_op == IO_OP_NOTIFY);
+    assert(last_req_len == sizeof(nreq));
+    assert(io_notify(5, NULL) == CS_INVALIDARG);
+    assert(io_dispatch[0].rep_size == 0);
+    assert(io_dispatch[0].oneway == 1);
+
+    io_share_req_t sreq;
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.buf.cap = (ipc_cap_t)2;
+    sreq.buf.len = 10;
+    sreq.buf.max_len = 64;
+    io_share_rep_t srep = {0};
+    assert(io_share(6, &sreq, &srep) == CS_OK);
+    assert(srep.sum == 10);
+    assert(srep.data.len == 10);
+    assert(io_dispatch[1].handler(NULL, &sreq, sizeof(sreq), &srep, sizeof(srep)) == CS_OK);
+
+    sreq.buf.len = 65;
+    assert(io_share(6, &sreq, &srep) == CS_INVALIDARG);
+    assert(io_dispatch[1].handler(NULL, &sreq, sizeof(sreq), &srep, sizeof(srep)) == CS_INVALIDARG);
+    sreq.buf.len = 10;
+    sreq.buf.max_len = 5;
+    assert(io_share(6, &sreq, &srep) == CS_INVALIDARG);
+    sreq.buf.max_len = 64;
+    sreq.buf.cap = IPC_CAP_INVALID;
+    assert(io_share(6, &sreq, &srep) == CS_INVALIDARG);
+    sreq.buf.cap = (ipc_cap_t)2;
+    sreq.buf.len = 77; /* stub returns out-of-bounds out shared buffer */
+    assert(io_share(6, &sreq, &srep) == CS_INVALIDARG);
+
+    assert(io_dispatch[0].handler(NULL, &nreq, sizeof(nreq), NULL, 0) == CS_OK);
+    assert(oneway_calls == 1);
+    assert(io_dispatch[0].handler(NULL, &nreq, sizeof(nreq), &srep, sizeof(srep)) == CS_INVALIDARG);
+    return 0;
+}
+"""
+
+
 @unittest.skipUnless(shutil.which("gcc"), "gcc not available")
 class CompileSmokeTest(unittest.TestCase):
+
+
     def test_generated_code_compiles_and_runs(self):
         idl = """\
         interface test version 1 {
@@ -848,6 +1064,51 @@ class CompileSmokeTest(unittest.TestCase):
             )
             self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
 
+            run_proc = subprocess.run(
+                [str(exe)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
+
+    def test_extended_idl_compiles_and_runs(self):
+        idl = """\
+        interface io version 1 {
+            op notify(in cap ep, in u32 v) oneway;
+            op share(in shared bytes buf[64], out shared bytes data[128], out u32 sum);
+        }
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gen = root / "gen"
+            inc = root / "include"
+            gen.mkdir()
+            (inc / "cardinal").mkdir(parents=True)
+            (inc / "SysIPC").mkdir(parents=True)
+            (inc / "cardinal" / "cs_error.h").write_text(STUB_CS_ERROR_H)
+            (inc / "SysIPC" / "ipc.h").write_text(STUB_IPC_H)
+            iface = root / "io.iface"
+            iface.write_text(idl)
+            header = gen / "io.h"
+            source = gen / "io.c"
+            self.assertEqual(
+                dispatchgen.main(
+                    [str(iface), "--header", str(header), "--source", str(source)]
+                ),
+                0,
+            )
+            harness = root / "harness.c"
+            harness.write_text(EXTENDED_HARNESS_C)
+            exe = root / "run_ext"
+            compile_proc = subprocess.run(
+                [
+                    "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(inc), "-I", str(gen),
+                    str(source), str(harness), "-o", str(exe),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
             run_proc = subprocess.run(
                 [str(exe)], capture_output=True, text=True, check=False
             )

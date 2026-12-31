@@ -2,4 +2,9 @@
 interface ipc_test version 1 {
     op echo(in u32 value, out u32 echoed);
     op add(in u32 a, in u32 b, out u32 sum);
+    op cap_echo(in cap endpoint, in u32 value, out cap echoed, out u32 echoed_value);
+    op notify(in u32 value) oneway;
+    op share_len(in shared bytes buf[64], out u32 sum);
+    op share_out(out shared bytes data[128]);
+    op share_bad_out(out shared bytes data[128]);
 }

@@ -77,7 +77,7 @@ static ipc_cap_t netdbg_acquire_corenetwork_cap(bool *cached) {
             netdbg_caps[i].task == tid) {
             ipc_cap_t existing = netdbg_caps[i].cap;
             local_spinlock_unlock(&netdbg_caps_lock);
-            ipc_cap_release(cap);
+            (void)ipc_cap_release(cap);
             *cached = true;
             return existing;
         }
@@ -138,7 +138,7 @@ static void echo_handler(void *ctx, void *iface, uint32_t src_ip,
         DEBUG_PRINT("[CoreNetDebug] udp_send via SysIPC failed\r\n");
     }
     if (!cached)
-        ipc_cap_release(cap);
+        (void)ipc_cap_release(cap);
 }
 
 static void on_upload(void *ctx, void *iface, uint32_t src_ip,

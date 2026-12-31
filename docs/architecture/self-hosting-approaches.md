@@ -37,7 +37,7 @@ Clang/LLVM port is measured in millions of lines and hundreds of megabytes,
 before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **191 tests, 0 failed** under KVM and TCG.
+the suite is **194 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -303,7 +303,7 @@ cmake --build build --target tinycc-kernel-image
 
 A QEMU boot of an ISO with `build/kernel/kernel-tinycc.bin` replacing
 `kernel.bin` boots the full OS and passes the complete in-OS suite
-(**191 tests, 0 failed** under KVM and TCG). The kernel C is compiled by
+(**194 tests, 0 failed** under KVM and TCG). The kernel C is compiled by
 TinyCC and the boot/trampoline stubs are assembled by the in-tree mini
 assembler; no host assembler is involved.
 
@@ -311,6 +311,79 @@ Remaining work for a fully self-sustaining toolchain: filesystem-backed
 headers/sources (CoreStorage/cardfs) so each stage can read the previous
 stage's source without an embedded blob, and an optional relocatable
 object/linker path for separate compilation.
+
+### Microkernel C dialect (TinyCC)
+
+The compiler keeps its freestanding C subset but adds a small,
+capability-oriented dialect for the microkernel (implemented in
+`servers/TinyCC/src/tinycc.c`):
+
+- **Capability handles as a type:** `__cap` qualifies a 64-bit integer type
+  (e.g. `typedef __cap uint64_t ipc_cap_t;` in `SysIPC/ipc.h` under TinyCC;
+  host Clang defines `ipc_cap_t` as a plain `uint64_t`). Capability values have
+  the same representation/codegen as integers, but under TinyCC implicit
+  conversions between capabilities and integers/pointers are rejected in
+  assignments, initializers, returns, arguments and comparisons; explicit
+  casts remain the escape hatch. `__must_check` /
+  `__attribute__((must_check))` diagnoses a discarded call result. Checks are
+  syntactic: direct calls with known parameter types, assignments, returns and
+  initializers are checked; indirect function-pointer calls and calls without a
+  prototype are not type-checked for capability arguments.
+- **Real declaration attributes:** `weak`, `visibility("default|hidden|internal|protected")`,
+  `section("name")`, `aligned(N)`, `naked`, `interrupt`, `export("name")`,
+  `entry`, `packed`, `noreturn`, `must_check`. Function and data symbols are
+  grouped into their requested ELF sections (custom `.text`/`.data`/`.bss`
+  sections are emitted in the direct ELF writer), alignment is honored in
+  data layout, `naked` omits prologue/epilogue, `interrupt` saves all GPRs
+  and returns with `iretq`, `entry` selects the image entry point, and
+  `weak`/`visibility`/`export` metadata flows into the kernel image symbol
+  table (export names become the exported ELF symbol names).
+- **Atomics and barriers:** `__atomic_load_n`, `__atomic_store_n`,
+  `__atomic_exchange_n`, `__atomic_fetch_{add,sub,and,or,xor}`,
+  `__atomic_{add,sub}_fetch`, `__atomic_compare_exchange_n`,
+  `__atomic_thread_fence`, `__atomic_signal_fence`, `__sync_bool_compare_and_swap`,
+  `__sync_val_compare_and_swap`, plus existing `__sync_*` helpers and
+  `__barrier()`. Operations cover 1/2/4/8-byte objects using x86-64
+  `lock cmpxchg`/`xchg` loops with the requested memory-order fences;
+  `__ATOMIC_*` constants are predefined.
+- **Per-core/TLS addressing:** `__percore`, `__thread`, `_Thread_local` and
+  `__seg_gs` (the existing `TLS` macro) map to GS-relative (`%gs:`) accesses,
+  including arrays, struct members and atomic operations. File-scope per-core
+  globals are assigned offsets in a `.percore` area and reported via
+  `tinycc_result_t.percore_len` / `tinycc_kernel_image_info_t.percore_len`.
+  The runtime must reserve that many bytes at the start of the GS block before
+  using static per-core globals (`mp_tls_alloc` currently starts at offset 0).
+- **Address-space annotations:** `__user`, `__kernel`, `__shared`, `__dma`,
+  `__mmio` are parsed as qualifiers and preserved in type metadata. Direct
+  dereference of `__user` pointers is rejected (copy-in/copy-out helpers must
+  be used); `__mmio` regions use the narrow
+  `__builtin_mmio_{read,write}{8,16,32,64}` intrinsics. Existing privileged
+  intrinsics (`__syscall`, port I/O, MSR, cli/sti, halt, pause, popcnt) are
+  unchanged.
+- **IDL/SysIPC extensions:** `dispatchgen.py` accepts `cap` fields (mapped to
+  `ipc_cap_t`), `oneway` operations (no reply struct; generated stubs call
+  `ipc_call_oneway`; dispatch entry `rep_size = 0`), and `shared bytes`
+  fields (mapped to bounded `ipc_shared_buf_t { cap, len, max_len }` with
+  `len <= max_len`, IDL-bound, and non-invalid-cap checks in both generated
+  client stubs and server wrappers). SysIPC runtime APIs and generated client
+  stubs that return `cs_error`/capabilities are marked `MUST_CHECK` (host
+  compilers map this to `warn_unused_result`). `cap` fields are opaque
+  handles today: TinyCC type-checks them, but embedded-capability grant and
+  runtime validation are future work.
+- **Explicit freestanding module rules:** no libc, constructors/destructors,
+  dynamic loader, RTTI/exceptions or ambient global registries; module entry
+  and exports are explicit (`module_init` plus `__attribute__((entry))` /
+  `__attribute__((export("name")))`, with `CARDINAL_ENTRY`/`CARDINAL_EXPORT`
+  convenience macros), and the compiler emits whole-program ELF images
+  directly. `__user` dereference rejection, `INTERRUPT` codegen and `__cap`
+  type checking are TinyCC-side rules; host Clang builds see annotation-only
+  shims.
+
+Host tests cover the type rules, attributes/ELF sections, qualifiers,
+per-core metadata and intrinsic compilation; in-OS SysTest covers naked
+functions, capability values, atomic operations across all widths, MMIO
+intrinsics, and real GS-relative per-core loads/stores, plus generated
+SysIPC oneway/cap/shared-buffer dispatch.
 
 ---
 
@@ -525,6 +598,6 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 191 tests, 0 failed ============`
+Expected in-OS result: `[SysTest] ============ 194 tests, 0 failed ============`
 and `TINYCC-SELFHOST-OK` in the serial log.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.

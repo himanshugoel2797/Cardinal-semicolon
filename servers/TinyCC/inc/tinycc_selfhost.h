@@ -25,6 +25,7 @@ typedef struct {
     unsigned long main_addr;
     unsigned long heap_peak;
     unsigned long err_line;
+    unsigned long attr_ok;
     char err[160];
 } tinycc_selfhost_result_t;
 

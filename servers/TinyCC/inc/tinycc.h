@@ -12,10 +12,24 @@
 // then runs on-device to build user programs and bootstrap later stages of
 // itself (see servers/TinyCC/selfhost and docs/architecture/self-hosting-approaches.md).
 
+// Symbol flags recorded from TinyCC's kernel/module attributes.
+#define TINYCC_SYM_WEAK       0x01
+#define TINYCC_SYM_MUST_CHECK 0x02
+#define TINYCC_SYM_NAKED      0x04
+#define TINYCC_SYM_INTERRUPT  0x08
+#define TINYCC_SYM_EXPORT     0x10
+#define TINYCC_SYM_ENTRY      0x20
+#define TINYCC_SYM_PERCORE    0x40
+
 typedef struct {
     uint64_t addr;
     uint64_t size;
     int kind; // 1 = function, 2 = global object
+    int binding; // 0 = global, 1 = weak
+    int visibility; // 0 default, 1 internal, 2 hidden, 3 protected
+    int flags; // TINYCC_SYM_* bits
+    char section[32];
+    char export_name[32];
 } tinycc_symbol_t;
 
 typedef struct {
@@ -28,6 +42,7 @@ typedef struct {
     size_t data_len;
     uint64_t bss_addr;   // virtual address of .bss
     size_t bss_len;
+    size_t percore_len;  // bytes reserved by __percore/__thread globals
     uint8_t *text;       // raw .text bytes (malloc'd; alias into elf okay? copied)
     uint8_t *data;       // raw .data bytes (malloc'd)
     char **sym_names;    // symbol names (malloc'd copies)

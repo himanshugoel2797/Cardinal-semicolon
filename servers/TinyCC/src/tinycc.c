@@ -68,18 +68,42 @@ typedef struct type {
     int is_unsigned;
     int is_bool;
     int is_packed;
+    int is_cap;      // __cap capability handle type
+    int is_atomic;   // _Atomic qualified type
+    int addr_space;  // 0 generic, 1 __user, 2 __kernel, 3 __shared, 4 __dma, 5 __mmio, 256 GS/TLS
 } type_t;
 
-static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0, NULL, 0, 0, 0, 0};
-static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 0, 0, 0};
-static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 0, 0, 0};
-static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 0, 0, 0};
-static type_t ty_uchar_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 0, 0};
-static type_t ty_uint_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 1, 0, 0};
-static type_t ty_ulong_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 1, 0, 0};
-static type_t ty_short_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 0, 0, 0};
-static type_t ty_ushort_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 1, 0, 0};
-static type_t ty_bool_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 1, 0};
+typedef struct type_qual {
+    int is_cap;
+    int is_atomic;
+    int addr_space;
+} type_qual_t;
+
+typedef struct attr_info {
+    int packed;
+    int weak;
+    int visibility; // 0 default, 1 internal, 2 hidden, 3 protected
+    int naked;
+    int interrupt;
+    int must_check;
+    int aligned;
+    char section[64];
+    int is_export;
+    char export_name[64];
+    int is_entry;
+    int addr_space;
+} attr_info_t;
+
+static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+static type_t ty_uchar_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 0, 0, 0, 0, 0};
+static type_t ty_uint_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 1, 0, 0, 0, 0, 0};
+static type_t ty_ulong_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 1, 0, 0, 0, 0, 0};
+static type_t ty_short_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 0, 0, 0, 0, 0, 0};
+static type_t ty_ushort_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 1, 0, 0, 0, 0, 0};
+static type_t ty_bool_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 1, 0, 0, 0, 0};
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -186,6 +210,30 @@ typedef enum {
     INTRIN_SYNC_LOCK_TEST_AND_SET,
     INTRIN_SYNC_LOCK_RELEASE,
     INTRIN_SYNC_SYNCHRONIZE,
+    INTRIN_SYNC_BOOL_CAS,
+    INTRIN_SYNC_VAL_CAS,
+    INTRIN_ATOMIC_LOAD_N,
+    INTRIN_ATOMIC_STORE_N,
+    INTRIN_ATOMIC_EXCHANGE_N,
+    INTRIN_ATOMIC_FETCH_ADD,
+    INTRIN_ATOMIC_FETCH_SUB,
+    INTRIN_ATOMIC_FETCH_AND,
+    INTRIN_ATOMIC_FETCH_OR,
+    INTRIN_ATOMIC_FETCH_XOR,
+    INTRIN_ATOMIC_ADD_FETCH,
+    INTRIN_ATOMIC_SUB_FETCH,
+    INTRIN_ATOMIC_CMPXCHG_N,
+    INTRIN_ATOMIC_THREAD_FENCE,
+    INTRIN_ATOMIC_SIGNAL_FENCE,
+    INTRIN_BARRIER,
+    INTRIN_MMIO_READ8,
+    INTRIN_MMIO_READ16,
+    INTRIN_MMIO_READ32,
+    INTRIN_MMIO_READ64,
+    INTRIN_MMIO_WRITE8,
+    INTRIN_MMIO_WRITE16,
+    INTRIN_MMIO_WRITE32,
+    INTRIN_MMIO_WRITE64,
 } intrinsic_t;
 
 struct node {
@@ -242,6 +290,18 @@ struct symbol {
     int init_str;
     ginit_t *ginit;
     ginit_t *ginit_tail;
+    // Kernel/module attributes and metadata.
+    int is_weak;
+    int visibility;
+    int naked;
+    int interrupt;
+    int must_check;
+    int is_export;
+    int is_entry;
+    int aligned;
+    int is_percore;
+    char section[64];
+    char export_name[64];
     struct symbol *next;
 };
 
@@ -366,6 +426,9 @@ struct cc {
     int break_sp;
     int cont_sp;
 
+    attr_info_t pending_attr;
+    size_t percore_cursor;
+
     tinycc_result_t *out;
 };
 
@@ -461,10 +524,35 @@ static type_t *ptr_to(cc_t *cc, type_t *base)
     return new_type(cc, TY_PTR, 8, 8, base, 0);
 }
 
+// Return a qualified copy of a type; shared singleton types are never mutated.
+static type_t *apply_type_qual(cc_t *cc, type_t *t, type_qual_t *q)
+{
+    if (t == NULL || q == NULL)
+        return t;
+    if (!q->is_cap && !q->is_atomic && q->addr_space == 0)
+        return t;
+    type_t *nt = (type_t *)arena_alloc(cc, sizeof(type_t));
+    if (nt == NULL)
+        return t;
+    *nt = *t;
+    if (q->is_cap)
+        nt->is_cap = 1;
+    if (q->is_atomic)
+        nt->is_atomic = 1;
+    if (q->addr_space)
+        nt->addr_space = q->addr_space;
+    return nt;
+}
+
 static type_t *array_of(cc_t *cc, type_t *base, int len)
 {
     size_t sz = (len < 0) ? 0 : base->size * (size_t)len;
-    return new_type(cc, TY_ARRAY, sz, base->align, base, len);
+    type_t *t = new_type(cc, TY_ARRAY, sz, base->align, base, len);
+    if (t != NULL) {
+        t->addr_space = base->addr_space;
+        t->is_atomic = base->is_atomic;
+    }
+    return t;
 }
 
 static type_t *decay_type(cc_t *cc, type_t *t)
@@ -498,7 +586,9 @@ static bool types_compatible(type_t *a, type_t *b)
         return types_compatible(a->base, b->base);
     if (a->kind == TY_STRUCT)
         return false;
-    return a->size == b->size && a->is_unsigned == b->is_unsigned;
+    return a->size == b->size && a->is_unsigned == b->is_unsigned &&
+           a->is_cap == b->is_cap && a->addr_space == b->addr_space &&
+           a->is_atomic == b->is_atomic;
 }
 
 static size_t align_up(size_t v, size_t a)
@@ -506,6 +596,53 @@ static size_t align_up(size_t v, size_t a)
     if (a == 0)
         a = 1;
     return (v + a - 1) & ~(a - 1);
+}
+
+static bool type_is_cap(type_t *t)
+{
+    return t != NULL && t->is_cap;
+}
+
+// Capability handles do not implicitly convert to/from integers/pointers.
+// Explicit casts are the escape hatch (e.g. (ipc_cap_t)0).
+static int cap_type_mismatch(type_t *to, type_t *from)
+{
+    if (to == NULL || from == NULL)
+        return 0;
+    if (type_is_cap(to) != type_is_cap(from))
+        return 1;
+    if ((to->kind == TY_PTR || to->kind == TY_ARRAY) &&
+        (from->kind == TY_PTR || from->kind == TY_ARRAY))
+        return cap_type_mismatch(to->base, from->base);
+    return 0;
+}
+
+static void check_cap_conv(cc_t *cc, type_t *to, type_t *from, int line,
+                           const char *what)
+{
+    if (to == NULL || from == NULL)
+        return;
+    if (!cap_type_mismatch(to, from))
+        return;
+    if (what != NULL)
+        cc_error(cc, line, what);
+    else
+        cc_error(cc, line, "implicit capability conversion");
+}
+
+static bool type_is_user_pointer(type_t *t)
+{
+    if (t == NULL)
+        return false;
+    if ((t->kind == TY_PTR || t->kind == TY_ARRAY) && t->base != NULL)
+        return t->base->addr_space == 1;
+    return false;
+}
+
+static void check_deref_allowed(cc_t *cc, type_t *t, int line)
+{
+    if (type_is_user_pointer(t))
+        cc_error(cc, line, "cannot dereference __user pointer directly");
 }
 
 // ---------------------------------------------------------------------------
@@ -2070,50 +2207,243 @@ static bool is_type_start(cc_t *cc)
            is_kw(cc, "static") || is_kw(cc, "extern") || is_kw(cc, "register") ||
            is_kw(cc, "typeof") || is_kw(cc, "__typeof__") || is_kw(cc, "__typeof") ||
            is_kw(cc, "_Alignas") || is_kw(cc, "alignas") ||
+           is_kw(cc, "_Atomic") || is_kw(cc, "__cap") ||
+           is_kw(cc, "__user") || is_kw(cc, "__kernel") || is_kw(cc, "__shared") ||
+           is_kw(cc, "__dma") || is_kw(cc, "__mmio") ||
+           is_kw(cc, "__percore") || is_kw(cc, "__thread") ||
+           is_kw(cc, "_Thread_local") || is_kw(cc, "__seg_gs") ||
+           is_kw(cc, "__attribute__") || is_kw(cc, "__attribute") ||
            is_typedef_token(cc);
 }
 
 static type_t *parse_base_type(cc_t *cc);
+static type_t *parse_type(cc_t *cc);
 static type_t *parse_record_type(cc_t *cc, bool is_union);
 static type_t *parse_enum_type(cc_t *cc);
 static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name_cap, int line);
+static node_t *parse_assign(cc_t *cc);
+static bool eval_const(node_t *n, int64_t *out);
 
-static void skip_attributes(cc_t *cc)
+static void attr_copy_token(char *dst, int cap, token_t *t)
+{
+    if (cap <= 0)
+        return;
+    if (t->kind == TK_STR && t->str != NULL) {
+        int n = t->str_len < (cap - 1) ? t->str_len : (cap - 1);
+        for (int i = 0; i < n; i++)
+            dst[i] = t->str[i];
+        dst[n] = 0;
+        return;
+    }
+    int n = t->len < (cap - 1) ? t->len : (cap - 1);
+    for (int i = 0; i < n; i++)
+        dst[i] = t->start[i];
+    dst[n] = 0;
+}
+
+// Parse GNU-style __attribute__((...)) / __declspec(...) and record the
+// attributes TinyCC understands. Unknown attributes are skipped gracefully.
+static void parse_attributes(cc_t *cc, attr_info_t *a)
 {
     while (is_kw(cc, "__attribute__") || is_kw(cc, "__attribute") ||
            is_kw(cc, "__declspec")) {
+        int is_declspec = is_kw(cc, "__declspec");
         advance(cc);
-        if (consume_punct(cc, "(")) {
-            int depth = 1;
-            while (depth > 0 && peek(cc)->kind != TK_EOF) {
-                if (is_punct(cc, "(")) { depth++; advance(cc); }
-                else if (is_punct(cc, ")")) { depth--; advance(cc); }
-                else advance(cc);
+        if (!consume_punct(cc, "("))
+            continue;
+        int depth = 1;
+        while (depth > 0 && peek(cc)->kind != TK_EOF) {
+            if (is_punct(cc, "(")) { depth++; advance(cc); continue; }
+            if (is_punct(cc, ")")) { depth--; advance(cc); continue; }
+            if (is_punct(cc, ",")) { advance(cc); continue; }
+            token_t *t = peek(cc);
+            if (t->kind != TK_IDENT) {
+                advance(cc);
+                continue;
+            }
+            char name[64];
+            attr_copy_token(name, sizeof(name), t);
+            int attr_line = t->line;
+            advance(cc);
+            char sarg[64];
+            sarg[0] = 0;
+            int has_num = 0;
+            int64_t narg = 0;
+            int is_expr_arg = (strcmp(name, "aligned") == 0 ||
+                               strcmp(name, "__aligned__") == 0 ||
+                               strcmp(name, "address_space") == 0 ||
+                               strcmp(name, "__address_space__") == 0);
+            if (is_punct(cc, "(")) {
+                if (is_expr_arg && !is_declspec) {
+                    advance(cc);
+                    if (!is_punct(cc, ")")) {
+                        node_t *e = parse_assign(cc);
+                        if (e != NULL && eval_const(e, &narg))
+                            has_num = 1;
+                        if (cc->err)
+                            return;
+                    }
+                    if (!expect_punct(cc, ")"))
+                        return;
+                } else {
+                    advance(cc);
+                    int adepth = 1;
+                    while (adepth > 0 && peek(cc)->kind != TK_EOF) {
+                        token_t *at = peek(cc);
+                        if (is_punct(cc, "(")) { adepth++; advance(cc); }
+                        else if (is_punct(cc, ")")) { adepth--; advance(cc); }
+                        else if (at->kind == TK_STR) {
+                            if (sarg[0] == 0 && at->str != NULL)
+                                attr_copy_token(sarg, sizeof(sarg), at);
+                            advance(cc);
+                        } else if (at->kind == TK_NUM) {
+                            if (!has_num) { narg = at->val; has_num = 1; }
+                            advance(cc);
+                        } else if (at->kind == TK_IDENT) {
+                            if (sarg[0] == 0 && !has_num)
+                                attr_copy_token(sarg, sizeof(sarg), at);
+                            advance(cc);
+                        } else {
+                            advance(cc);
+                        }
+                    }
+                }
+            }
+            if (is_declspec)
+                continue;
+            if (strcmp(name, "packed") == 0 || strcmp(name, "__packed__") == 0)
+                a->packed = 1;
+            else if (strcmp(name, "weak") == 0 || strcmp(name, "__weak__") == 0)
+                a->weak = 1;
+            else if (strcmp(name, "naked") == 0 || strcmp(name, "__naked__") == 0)
+                a->naked = 1;
+            else if (strcmp(name, "interrupt") == 0 || strcmp(name, "__interrupt__") == 0)
+                a->interrupt = 1;
+            else if (strcmp(name, "must_check") == 0 ||
+                     strcmp(name, "warn_unused_result") == 0 ||
+                     strcmp(name, "__warn_unused_result__") == 0)
+                a->must_check = 1;
+            else if (strcmp(name, "noreturn") == 0 ||
+                     strcmp(name, "__noreturn__") == 0) {
+                /* accepted; codegen has no optimizer */
+            } else if (strcmp(name, "aligned") == 0 || strcmp(name, "__aligned__") == 0) {
+                if (has_num) {
+                    if (narg <= 0 || narg > 0x7fffffff ||
+                        (narg & (narg - 1)) != 0) {
+                        cc_error(cc, attr_line, "aligned argument must be a positive power of two");
+                        return;
+                    }
+                    a->aligned = (int)narg;
+                }
+            } else if (strcmp(name, "visibility") == 0 || strcmp(name, "__visibility__") == 0) {
+                if (strcmp(sarg, "hidden") == 0) a->visibility = 2;
+                else if (strcmp(sarg, "internal") == 0) a->visibility = 1;
+                else if (strcmp(sarg, "protected") == 0) a->visibility = 3;
+                else a->visibility = 0;
+            } else if (strcmp(name, "section") == 0 || strcmp(name, "__section__") == 0) {
+                if (sarg[0] != 0) {
+                    int k = 0;
+                    while (sarg[k] != 0 && k < 63) { a->section[k] = sarg[k]; k++; }
+                    a->section[k] = 0;
+                }
+            } else if (strcmp(name, "export") == 0 || strcmp(name, "__export__") == 0) {
+                a->is_export = 1;
+                if (sarg[0] != 0) {
+                    int k = 0;
+                    while (sarg[k] != 0 && k < 63) { a->export_name[k] = sarg[k]; k++; }
+                    a->export_name[k] = 0;
+                }
+            } else if (strcmp(name, "entry") == 0 || strcmp(name, "__entry__") == 0) {
+                a->is_entry = 1;
+            } else if (strcmp(name, "address_space") == 0 ||
+                       strcmp(name, "__address_space__") == 0) {
+                if (has_num)
+                    a->addr_space = (int)narg;
             }
         }
     }
 }
 
-static void skip_type_qualifiers(cc_t *cc)
+static void skip_attributes(cc_t *cc)
+{
+    attr_info_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    parse_attributes(cc, &tmp);
+}
+
+static void parse_type_qualifiers(cc_t *cc, type_qual_t *q)
 {
     for (;;) {
-        skip_attributes(cc);
+        parse_attributes(cc, &cc->pending_attr);
+        if (cc->pending_attr.addr_space != 0)
+            q->addr_space = cc->pending_attr.addr_space;
         if (is_kw(cc, "const") || is_kw(cc, "volatile") || is_kw(cc, "static") ||
             is_kw(cc, "extern") || is_kw(cc, "register") || is_kw(cc, "inline") ||
             is_kw(cc, "restrict") || is_kw(cc, "__restrict") || is_kw(cc, "__restrict__") ||
             is_kw(cc, "__inline") || is_kw(cc, "__inline__") || is_kw(cc, "_Noreturn") ||
-            is_kw(cc, "_Atomic")) {
+            is_kw(cc, "noreturn")) {
+            advance(cc);
+            continue;
+        }
+        if (is_kw(cc, "_Atomic")) {
+            advance(cc);
+            q->is_atomic = 1;
+            continue;
+        }
+        if (is_kw(cc, "__cap")) {
+            advance(cc);
+            q->is_cap = 1;
+            continue;
+        }
+        if (is_kw(cc, "__user")) { advance(cc); q->addr_space = 1; continue; }
+        if (is_kw(cc, "__kernel")) { advance(cc); q->addr_space = 2; continue; }
+        if (is_kw(cc, "__shared")) { advance(cc); q->addr_space = 3; continue; }
+        if (is_kw(cc, "__dma")) { advance(cc); q->addr_space = 4; continue; }
+        if (is_kw(cc, "__mmio")) { advance(cc); q->addr_space = 5; continue; }
+        if (is_kw(cc, "__percore") || is_kw(cc, "__thread") ||
+            is_kw(cc, "_Thread_local") || is_kw(cc, "__seg_gs")) {
+            advance(cc);
+            q->addr_space = 256;
+            continue;
+        }
+        if (is_kw(cc, "__must_check") || is_kw(cc, "__naked") ||
+            is_kw(cc, "__weak") || is_kw(cc, "__interrupt")) {
+            if (is_kw(cc, "__must_check")) cc->pending_attr.must_check = 1;
+            else if (is_kw(cc, "__naked")) cc->pending_attr.naked = 1;
+            else if (is_kw(cc, "__weak")) cc->pending_attr.weak = 1;
+            else if (is_kw(cc, "__interrupt")) cc->pending_attr.interrupt = 1;
             advance(cc);
             continue;
         }
         if (is_kw(cc, "_Alignas") || is_kw(cc, "alignas")) {
+            int aline = peek(cc)->line;
             advance(cc);
             if (consume_punct(cc, "(")) {
-                int depth = 1;
-                while (depth > 0 && peek(cc)->kind != TK_EOF) {
-                    if (is_punct(cc, "(")) { depth++; advance(cc); }
-                    else if (is_punct(cc, ")")) { depth--; advance(cc); }
-                    else advance(cc);
+                int64_t aval = 0;
+                int have = 0;
+                if (is_type_start(cc)) {
+                    type_t *aty = parse_type(cc);
+                    if (aty != NULL) {
+                        aval = (int64_t)aty->align;
+                        have = 1;
+                    }
+                } else if (!is_punct(cc, ")")) {
+                    node_t *e = parse_assign(cc);
+                    if (e != NULL && eval_const(e, &aval))
+                        have = 1;
+                }
+                if (cc->err)
+                    return;
+                if (!expect_punct(cc, ")"))
+                    return;
+                if (have) {
+                    if (aval <= 0 || aval > 0x7fffffff ||
+                        (aval & (aval - 1)) != 0) {
+                        cc_error(cc, aline, "_Alignas argument must be a positive power of two");
+                        return;
+                    }
+                    if ((int)aval > cc->pending_attr.aligned)
+                        cc->pending_attr.aligned = (int)aval;
                 }
             }
             continue;
@@ -2122,14 +2452,37 @@ static void skip_type_qualifiers(cc_t *cc)
     }
 }
 
+static void skip_type_qualifiers(cc_t *cc)
+{
+    type_qual_t q;
+    memset(&q, 0, sizeof(q));
+    parse_type_qualifiers(cc, &q);
+}
+
 static type_t *parse_type(cc_t *cc)
 {
-    skip_type_qualifiers(cc);
-    type_t *t = parse_base_type(cc);
-    if (t == NULL)
-        return NULL;
+    type_qual_t q;
+    memset(&q, 0, sizeof(q));
+    parse_type_qualifiers(cc, &q);
+    type_t *t = NULL;
+    if (q.is_atomic && is_punct(cc, "(")) {
+        advance(cc);
+        t = parse_type(cc);
+        if (t == NULL)
+            return NULL;
+        if (!expect_punct(cc, ")"))
+            return NULL;
+        t = apply_type_qual(cc, t, &q);
+    } else {
+        t = parse_base_type(cc);
+        if (t == NULL)
+            return NULL;
+        t = apply_type_qual(cc, t, &q);
+    }
     for (;;) {
-        skip_type_qualifiers(cc);
+        type_qual_t pq;
+        memset(&pq, 0, sizeof(pq));
+        parse_type_qualifiers(cc, &pq);
         if (is_punct(cc, "(") && peek_n(cc, 1)->kind == TK_PUNCT &&
             tok_text_is(peek_n(cc, 1), "*")) {
             int look = 1;
@@ -2163,12 +2516,15 @@ static type_t *parse_type(cc_t *cc)
             type_t *ty = ptr_to(cc, ft);
             for (int i = 1; i < stars; i++)
                 ty = ptr_to(cc, ty);
-            t = ty;
+            t = apply_type_qual(cc, ty, &pq);
             continue;
         }
-        if (!consume_punct(cc, "*"))
+        if (!consume_punct(cc, "*")) {
+            t = apply_type_qual(cc, t, &pq);
             break;
+        }
         t = ptr_to(cc, t);
+        t = apply_type_qual(cc, t, &pq);
     }
     return t;
 }
@@ -2177,10 +2533,15 @@ static type_t *parse_stars(cc_t *cc, type_t *base)
 {
     type_t *t = base;
     for (;;) {
-        skip_type_qualifiers(cc);
-        if (!consume_punct(cc, "*"))
+        type_qual_t q;
+        memset(&q, 0, sizeof(q));
+        parse_type_qualifiers(cc, &q);
+        if (!consume_punct(cc, "*")) {
+            t = apply_type_qual(cc, t, &q);
             break;
+        }
         t = ptr_to(cc, t);
+        t = apply_type_qual(cc, t, &q);
     }
     return t;
 }
@@ -2229,7 +2590,8 @@ static void pop_scope(cc_t *cc)
         cc->scope = cc->scope->parent;
 }
 
-static symbol_t *declare_local(cc_t *cc, const char *name, type_t *ty, int line)
+static symbol_t *declare_local_aligned(cc_t *cc, const char *name, type_t *ty,
+                                      int line, size_t req_align)
 {
     if (ty == NULL)
         return NULL;
@@ -2244,13 +2606,21 @@ static symbol_t *declare_local(cc_t *cc, const char *name, type_t *ty, int line)
     size_t slot = align_up(ty->size, 8);
     if (slot < 8)
         slot = 8;
-    cc->local_offset += (int)slot;
+    size_t al = ty->align;
+    if (al < 8) al = 8;
+    if (req_align > al) al = req_align;
+    cc->local_offset = (int)align_up((size_t)cc->local_offset + slot, al);
     sym->offset = cc->local_offset;
     sym->next = cc->scope ? cc->scope->syms : NULL;
     if (cc->scope != NULL)
         cc->scope->syms = sym;
     (void)line;
     return sym;
+}
+
+static symbol_t *declare_local(cc_t *cc, const char *name, type_t *ty, int line)
+{
+    return declare_local_aligned(cc, name, ty, line, 0);
 }
 
 static symbol_t *add_global(cc_t *cc, const char *name, type_t *ty, bool is_func, int line)
@@ -2333,6 +2703,40 @@ static symbol_t *find_or_create_global(cc_t *cc, const char *name, int line)
     return add_global(cc, name, &ty_long_s, false, line);
 }
 
+static void apply_symbol_attrs(cc_t *cc, symbol_t *sym, attr_info_t *a)
+{
+    (void)cc;
+    if (sym == NULL || a == NULL)
+        return;
+    if (a->weak) sym->is_weak = 1;
+    if (a->visibility) sym->visibility = a->visibility;
+    if (a->naked) sym->naked = 1;
+    if (a->interrupt) sym->interrupt = 1;
+    if (a->must_check) sym->must_check = 1;
+    if (a->aligned > 0) sym->aligned = a->aligned;
+    if (a->section[0] != 0) {
+        int i = 0;
+        while (a->section[i] != 0 && i < 63) {
+            sym->section[i] = a->section[i];
+            i++;
+        }
+        sym->section[i] = 0;
+    }
+    if (a->is_export) {
+        sym->is_export = 1;
+        if (a->export_name[0] != 0) {
+            int i = 0;
+            while (a->export_name[i] != 0 && i < 63) {
+                sym->export_name[i] = a->export_name[i];
+                i++;
+            }
+            sym->export_name[i] = 0;
+        }
+    }
+    if (a->is_entry)
+        sym->is_entry = 1;
+}
+
 // ---------------------------------------------------------------------------
 // Expression parser
 // ---------------------------------------------------------------------------
@@ -2383,6 +2787,21 @@ static node_t *new_binary(cc_t *cc, node_kind_t kind, node_t *lhs, node_t *rhs, 
     type_t *rt = rhs->ty;
     bool lp = is_ptrish(lt);
     bool rp = is_ptrish(rt);
+    bool lcap = type_is_cap(lt);
+    bool rcap = type_is_cap(rt);
+    if (lcap || rcap) {
+        if (kind == ND_EQ || kind == ND_NE) {
+            if (lcap != rcap) {
+                cc_error(cc, line, "cannot compare capability with integer");
+                return NULL;
+            }
+        } else if (kind == ND_LOGAND || kind == ND_LOGOR) {
+            /* capability truthiness is allowed in logical contexts */
+        } else {
+            cc_error(cc, line, "invalid operation on capability handle");
+            return NULL;
+        }
+    }
 
     if (kind == ND_ADD) {
         if (lp && is_intish(rt))
@@ -2452,6 +2871,30 @@ static int intrinsic_id(const char *name)
     if (strcmp(name, "__sync_lock_test_and_set") == 0) return INTRIN_SYNC_LOCK_TEST_AND_SET;
     if (strcmp(name, "__sync_lock_release") == 0) return INTRIN_SYNC_LOCK_RELEASE;
     if (strcmp(name, "__sync_synchronize") == 0) return INTRIN_SYNC_SYNCHRONIZE;
+    if (strcmp(name, "__sync_bool_compare_and_swap") == 0) return INTRIN_SYNC_BOOL_CAS;
+    if (strcmp(name, "__sync_val_compare_and_swap") == 0) return INTRIN_SYNC_VAL_CAS;
+    if (strcmp(name, "__atomic_load_n") == 0) return INTRIN_ATOMIC_LOAD_N;
+    if (strcmp(name, "__atomic_store_n") == 0) return INTRIN_ATOMIC_STORE_N;
+    if (strcmp(name, "__atomic_exchange_n") == 0) return INTRIN_ATOMIC_EXCHANGE_N;
+    if (strcmp(name, "__atomic_fetch_add") == 0) return INTRIN_ATOMIC_FETCH_ADD;
+    if (strcmp(name, "__atomic_fetch_sub") == 0) return INTRIN_ATOMIC_FETCH_SUB;
+    if (strcmp(name, "__atomic_fetch_and") == 0) return INTRIN_ATOMIC_FETCH_AND;
+    if (strcmp(name, "__atomic_fetch_or") == 0) return INTRIN_ATOMIC_FETCH_OR;
+    if (strcmp(name, "__atomic_fetch_xor") == 0) return INTRIN_ATOMIC_FETCH_XOR;
+    if (strcmp(name, "__atomic_add_fetch") == 0) return INTRIN_ATOMIC_ADD_FETCH;
+    if (strcmp(name, "__atomic_sub_fetch") == 0) return INTRIN_ATOMIC_SUB_FETCH;
+    if (strcmp(name, "__atomic_compare_exchange_n") == 0) return INTRIN_ATOMIC_CMPXCHG_N;
+    if (strcmp(name, "__atomic_thread_fence") == 0) return INTRIN_ATOMIC_THREAD_FENCE;
+    if (strcmp(name, "__atomic_signal_fence") == 0) return INTRIN_ATOMIC_SIGNAL_FENCE;
+    if (strcmp(name, "__barrier") == 0 || strcmp(name, "__builtin_barrier") == 0) return INTRIN_BARRIER;
+    if (strcmp(name, "__builtin_mmio_read8") == 0) return INTRIN_MMIO_READ8;
+    if (strcmp(name, "__builtin_mmio_read16") == 0) return INTRIN_MMIO_READ16;
+    if (strcmp(name, "__builtin_mmio_read32") == 0) return INTRIN_MMIO_READ32;
+    if (strcmp(name, "__builtin_mmio_read64") == 0) return INTRIN_MMIO_READ64;
+    if (strcmp(name, "__builtin_mmio_write8") == 0) return INTRIN_MMIO_WRITE8;
+    if (strcmp(name, "__builtin_mmio_write16") == 0) return INTRIN_MMIO_WRITE16;
+    if (strcmp(name, "__builtin_mmio_write32") == 0) return INTRIN_MMIO_WRITE32;
+    if (strcmp(name, "__builtin_mmio_write64") == 0) return INTRIN_MMIO_WRITE64;
     return -1;
 }
 
@@ -2591,13 +3034,13 @@ static node_t *parse_primary(cc_t *cc)
             node_t *n = new_node(cc, ND_INTRIN, line);
             if (n == NULL) return NULL;
             n->op = iid;
-            node_t *args[4];
+            node_t *args[6];
             int nargs = 0;
             if (!consume_punct(cc, ")")) {
                 for (;;) {
                     node_t *a = parse_assign(cc);
                     if (a == NULL) return NULL;
-                    if (nargs >= 4) {
+                    if (nargs >= 6) {
                         cc_error(cc, line, "too many intrinsic arguments");
                         return NULL;
                     }
@@ -2608,6 +3051,40 @@ static node_t *parse_primary(cc_t *cc)
                         return NULL;
                 }
             }
+            int minargs = -1, maxargs = 6;
+            switch (iid) {
+            case INTRIN_HALT: case INTRIN_PAUSE: case INTRIN_BARRIER:
+            case INTRIN_SYNC_SYNCHRONIZE: case INTRIN_CLI:
+                minargs = 0; maxargs = 0; break;
+            case INTRIN_STI: case INTRIN_INB: case INTRIN_INW: case INTRIN_INL:
+            case INTRIN_RDMSR: case INTRIN_POPCNT64: case INTRIN_POPCNT32:
+            case INTRIN_SYNC_LOCK_RELEASE: case INTRIN_ATOMIC_THREAD_FENCE:
+            case INTRIN_ATOMIC_SIGNAL_FENCE:
+            case INTRIN_MMIO_READ8: case INTRIN_MMIO_READ16:
+            case INTRIN_MMIO_READ32: case INTRIN_MMIO_READ64:
+                minargs = 1; maxargs = 1; break;
+            case INTRIN_OUTB: case INTRIN_OUTW: case INTRIN_OUTL:
+            case INTRIN_WRMSR: case INTRIN_SYNC_LOCK_TEST_AND_SET:
+            case INTRIN_MMIO_WRITE8: case INTRIN_MMIO_WRITE16:
+            case INTRIN_MMIO_WRITE32: case INTRIN_MMIO_WRITE64:
+                minargs = 2; maxargs = 2; break;
+            case INTRIN_ATOMIC_LOAD_N:
+                minargs = 2; maxargs = 2; break;
+            case INTRIN_ATOMIC_STORE_N: case INTRIN_ATOMIC_EXCHANGE_N:
+            case INTRIN_ATOMIC_FETCH_ADD: case INTRIN_ATOMIC_FETCH_SUB:
+            case INTRIN_ATOMIC_FETCH_AND: case INTRIN_ATOMIC_FETCH_OR:
+            case INTRIN_ATOMIC_FETCH_XOR: case INTRIN_ATOMIC_ADD_FETCH:
+            case INTRIN_ATOMIC_SUB_FETCH: case INTRIN_SYNC_BOOL_CAS:
+            case INTRIN_SYNC_VAL_CAS:
+                minargs = 3; maxargs = 3; break;
+            case INTRIN_ATOMIC_CMPXCHG_N:
+                minargs = 6; maxargs = 6; break;
+            default: break;
+            }
+            if (minargs >= 0 && (nargs < minargs || nargs > maxargs)) {
+                cc_error(cc, line, "wrong number of intrinsic arguments");
+                return NULL;
+            }
             if (nargs > 0) {
                 n->args = (node_t **)arena_alloc(cc, (size_t)nargs * sizeof(node_t *));
                 if (n->args == NULL) return NULL;
@@ -2615,13 +3092,33 @@ static node_t *parse_primary(cc_t *cc)
                     n->args[i] = args[i];
             }
             n->nargs = nargs;
+            type_t *argbase = &ty_long_s;
+            if (nargs > 0 && args[0]->ty != NULL) {
+                type_t *at = args[0]->ty;
+                if ((at->kind == TY_PTR || at->kind == TY_ARRAY) && at->base != NULL)
+                    argbase = at->base;
+            }
             if (iid == INTRIN_OUTB || iid == INTRIN_OUTW || iid == INTRIN_OUTL ||
                 iid == INTRIN_WRMSR || iid == INTRIN_HALT || iid == INTRIN_STI ||
                 iid == INTRIN_PAUSE || iid == INTRIN_SYNC_LOCK_RELEASE ||
-                iid == INTRIN_SYNC_SYNCHRONIZE)
+                iid == INTRIN_SYNC_SYNCHRONIZE || iid == INTRIN_ATOMIC_STORE_N ||
+                iid == INTRIN_ATOMIC_THREAD_FENCE || iid == INTRIN_ATOMIC_SIGNAL_FENCE ||
+                iid == INTRIN_BARRIER ||
+                iid == INTRIN_MMIO_WRITE8 || iid == INTRIN_MMIO_WRITE16 ||
+                iid == INTRIN_MMIO_WRITE32 || iid == INTRIN_MMIO_WRITE64)
                 n->ty = &ty_void_s;
-            else if (iid == INTRIN_RDMSR || iid == INTRIN_POPCNT64)
+            else if (iid == INTRIN_RDMSR || iid == INTRIN_POPCNT64 ||
+                     iid == INTRIN_MMIO_READ64)
                 n->ty = &ty_long_s;
+            else if (iid == INTRIN_POPCNT32 || iid == INTRIN_MMIO_READ8 ||
+                     iid == INTRIN_MMIO_READ16 || iid == INTRIN_MMIO_READ32)
+                n->ty = &ty_uint_s;
+            else if (iid == INTRIN_ATOMIC_LOAD_N || iid == INTRIN_ATOMIC_EXCHANGE_N ||
+                     iid == INTRIN_ATOMIC_FETCH_ADD || iid == INTRIN_ATOMIC_FETCH_SUB ||
+                     iid == INTRIN_ATOMIC_FETCH_AND || iid == INTRIN_ATOMIC_FETCH_OR ||
+                     iid == INTRIN_ATOMIC_FETCH_XOR || iid == INTRIN_ATOMIC_ADD_FETCH ||
+                     iid == INTRIN_ATOMIC_SUB_FETCH || iid == INTRIN_SYNC_VAL_CAS)
+                n->ty = argbase;
             else
                 n->ty = &ty_int_s;
             return n;
@@ -2790,6 +3287,17 @@ static node_t *parse_postfix(cc_t *cc)
                     n->args[i] = args[i];
             }
             n->nargs = nargs;
+            if (n->kind == ND_CALL && n->sym != NULL && n->sym->fid >= 0 &&
+                n->sym->fid < cc->nfuncs) {
+                func_t *callee = &cc->funcs[n->sym->fid];
+                for (int i = 0; i < nargs && i < callee->nparams; i++) {
+                    if (callee->params[i] == NULL)
+                        continue;
+                    check_cap_conv(cc, callee->params[i]->ty, args[i]->ty, line,
+                                   "argument passes capability to non-capability or vice versa");
+                    if (cc->err) return NULL;
+                }
+            }
             e = n;
         } else if (is_punct(cc, "[")) {
             int line = peek(cc)->line;
@@ -2803,6 +3311,8 @@ static node_t *parse_postfix(cc_t *cc)
                 cc_error(cc, line, "subscripted value is not a pointer/array");
                 return NULL;
             }
+            check_deref_allowed(cc, add->ty, line);
+            if (cc->err) return NULL;
             type_t *base = decay_type(cc, add->ty)->base;
             node_t *d = new_node(cc, ND_DEREF, line);
             if (d == NULL) return NULL;
@@ -2829,6 +3339,8 @@ static node_t *parse_postfix(cc_t *cc)
                     cc_error(cc, line, "-> requires a pointer to struct");
                     return NULL;
                 }
+                check_deref_allowed(cc, base->ty, line);
+                if (cc->err) return NULL;
                 type_t *bt = decay_type(cc, base->ty)->base;
                 node_t *d = new_node(cc, ND_DEREF, line);
                 if (d == NULL) return NULL;
@@ -2848,7 +3360,15 @@ static node_t *parse_postfix(cc_t *cc)
             node_t *mem = new_node(cc, ND_MEMBER, line);
             if (mem == NULL) return NULL;
             mem->lhs = base;
-            mem->ty = m->ty;
+            type_t *mty = m->ty;
+            if (base->ty != NULL && base->ty->addr_space != 0 &&
+                mty != NULL && mty->addr_space == 0) {
+                type_qual_t mq;
+                memset(&mq, 0, sizeof(mq));
+                mq.addr_space = base->ty->addr_space;
+                mty = apply_type_qual(cc, mty, &mq);
+            }
+            mem->ty = mty;
             mem->ival = m->offset;
             mem->bit_width = m->bit_width;
             mem->bit_offset = m->bit_offset;
@@ -2859,6 +3379,10 @@ static node_t *parse_postfix(cc_t *cc)
             advance(cc);
             if (!is_lvalue(e) || (e->ty && e->ty->kind == TY_STRUCT)) {
                 cc_error(cc, line, "operand of ++/-- is not an lvalue");
+                return NULL;
+            }
+            if (type_is_cap(e->ty)) {
+                cc_error(cc, line, "invalid ++/-- on capability handle");
                 return NULL;
             }
             node_t *n = new_node(cc, inc ? ND_POSTINC : ND_POSTDEC, line);
@@ -2879,6 +3403,10 @@ static node_t *parse_unary(cc_t *cc)
     if (consume_punct(cc, "-")) {
         node_t *op = parse_unary(cc);
         if (op == NULL) return NULL;
+        if (type_is_cap(op->ty)) {
+            cc_error(cc, line, "invalid unary - on capability handle");
+            return NULL;
+        }
         node_t *n = new_node(cc, ND_NEG, line);
         n->lhs = op;
         n->ty = &ty_long_s;
@@ -2897,6 +3425,10 @@ static node_t *parse_unary(cc_t *cc)
     if (consume_punct(cc, "~")) {
         node_t *op = parse_unary(cc);
         if (op == NULL) return NULL;
+        if (type_is_cap(op->ty)) {
+            cc_error(cc, line, "invalid unary ~ on capability handle");
+            return NULL;
+        }
         node_t *n = new_node(cc, ND_BITNOT, line);
         n->lhs = op;
         n->ty = &ty_long_s;
@@ -2909,6 +3441,8 @@ static node_t *parse_unary(cc_t *cc)
             cc_error(cc, line, "dereference of non-pointer");
             return NULL;
         }
+        check_deref_allowed(cc, op->ty, line);
+        if (cc->err) return NULL;
         node_t *n = new_node(cc, ND_DEREF, line);
         n->lhs = op;
         n->ty = decay_type(cc, op->ty)->base;
@@ -2934,6 +3468,10 @@ static node_t *parse_unary(cc_t *cc)
         if (op == NULL) return NULL;
         if (!is_lvalue(op) || (op->ty && op->ty->kind == TY_STRUCT)) {
             cc_error(cc, line, "operand of ++/-- is not an lvalue");
+            return NULL;
+        }
+        if (type_is_cap(op->ty)) {
+            cc_error(cc, line, "invalid ++/-- on capability handle");
             return NULL;
         }
         node_t *n = new_node(cc, inc ? ND_PREINC : ND_PREDEC, line);
@@ -3128,7 +3666,15 @@ static node_t *parse_cond(cc_t *cc)
         n->cond = c;
         n->then_b = t;
         n->else_b = e;
-        n->ty = (is_ptrish(t->ty) && is_ptrish(e->ty)) ? t->ty : &ty_long_s;
+        if (type_is_cap(t->ty) || type_is_cap(e->ty)) {
+            if (!(type_is_cap(t->ty) && type_is_cap(e->ty))) {
+                cc_error(cc, line, "conditional mixes capability and non-capability");
+                return NULL;
+            }
+            n->ty = t->ty;
+        } else {
+            n->ty = (is_ptrish(t->ty) && is_ptrish(e->ty)) ? t->ty : &ty_long_s;
+        }
         return n;
     }
     return c;
@@ -3165,6 +3711,12 @@ static node_t *parse_assign(cc_t *cc)
             return NULL;
         }
     }
+    if (op != OP_NONE && (type_is_cap(l->ty) || type_is_cap(r->ty))) {
+        cc_error(cc, line, "invalid compound assignment on capability handle");
+        return NULL;
+    }
+    check_cap_conv(cc, l->ty, r->ty, line, "implicit conversion between capability and non-capability");
+    if (cc->err) return NULL;
     node_t *n = new_node(cc, ND_ASSIGN, line);
     if (n == NULL) return NULL;
     n->lhs = l;
@@ -3198,66 +3750,84 @@ static node_t *parse_expr(cc_t *cc)
 
 static type_t *parse_base_type(cc_t *cc)
 {
-    skip_type_qualifiers(cc);
-    if (consume_kw(cc, "struct")) return parse_record_type(cc, false);
-    if (consume_kw(cc, "union")) return parse_record_type(cc, true);
-    if (consume_kw(cc, "enum")) return parse_enum_type(cc);
-
-    bool is_unsigned = false, is_signed = false, is_short = false;
-    for (;;) {
-        if (consume_kw(cc, "unsigned")) { is_unsigned = true; continue; }
-        if (consume_kw(cc, "signed")) { is_signed = true; continue; }
-        if (consume_kw(cc, "short")) { is_short = true; continue; }
-        break;
-    }
-    (void)is_signed;
-    if (consume_kw(cc, "int")) {
-        if (is_short) return is_unsigned ? &ty_ushort_s : &ty_short_s;
-        return is_unsigned ? &ty_uint_s : &ty_int_s;
-    }
-    if (consume_kw(cc, "long")) {
-        (void)consume_kw(cc, "long");
-        (void)consume_kw(cc, "int");
-        return is_unsigned ? &ty_ulong_s : &ty_long_s;
-    }
-    if (consume_kw(cc, "char")) return is_unsigned ? &ty_uchar_s : &ty_char_s;
-    if (consume_kw(cc, "_Bool")) return &ty_bool_s;
-    if (consume_kw(cc, "void")) return &ty_void_s;
-    if (is_short) return is_unsigned ? &ty_ushort_s : &ty_short_s;
-    if (is_unsigned || is_signed)
-        return is_unsigned ? &ty_uint_s : &ty_int_s;
-
-    if (is_kw(cc, "typeof") || is_kw(cc, "__typeof__") || is_kw(cc, "__typeof")) {
+    type_qual_t q;
+    memset(&q, 0, sizeof(q));
+    parse_type_qualifiers(cc, &q);
+    if (q.is_atomic && is_punct(cc, "(")) {
         advance(cc);
-        if (!expect_punct(cc, "("))
+        type_t *inner = parse_type(cc);
+        if (inner == NULL)
             return NULL;
-        type_t *ty = NULL;
-        if (is_type_start(cc))
-            ty = parse_type(cc);
-        else {
-            node_t *e = parse_expr(cc);
-            if (e == NULL) return NULL;
-            ty = e->ty;
-        }
-        if (ty == NULL || !expect_punct(cc, ")"))
+        if (!expect_punct(cc, ")"))
             return NULL;
-        return ty;
+        return apply_type_qual(cc, inner, &q);
     }
-
-    token_t *t = peek(cc);
-    if (t->kind == TK_IDENT) {
-        char name[128];
-        int n = t->len < 127 ? t->len : 127;
-        for (int i = 0; i < n; i++) name[i] = t->start[i];
-        name[n] = 0;
-        type_t *td = find_typedef(cc, name);
-        if (td != NULL) {
+    type_t *t = NULL;
+    if (consume_kw(cc, "struct")) t = parse_record_type(cc, false);
+    else if (consume_kw(cc, "union")) t = parse_record_type(cc, true);
+    else if (consume_kw(cc, "enum")) t = parse_enum_type(cc);
+    else {
+        bool is_unsigned = false, is_signed = false, is_short = false;
+        for (;;) {
+            if (consume_kw(cc, "unsigned")) { is_unsigned = true; continue; }
+            if (consume_kw(cc, "signed")) { is_signed = true; continue; }
+            if (consume_kw(cc, "short")) { is_short = true; continue; }
+            break;
+        }
+        (void)is_signed;
+        if (consume_kw(cc, "int")) {
+            t = is_short ? (is_unsigned ? &ty_ushort_s : &ty_short_s)
+                         : (is_unsigned ? &ty_uint_s : &ty_int_s);
+        } else if (consume_kw(cc, "long")) {
+            (void)consume_kw(cc, "long");
+            (void)consume_kw(cc, "int");
+            t = is_unsigned ? &ty_ulong_s : &ty_long_s;
+        } else if (consume_kw(cc, "char")) {
+            t = is_unsigned ? &ty_uchar_s : &ty_char_s;
+        } else if (consume_kw(cc, "_Bool")) {
+            t = &ty_bool_s;
+        } else if (consume_kw(cc, "void")) {
+            t = &ty_void_s;
+        } else if (is_short) {
+            t = is_unsigned ? &ty_ushort_s : &ty_short_s;
+        } else if (is_unsigned || is_signed) {
+            t = is_unsigned ? &ty_uint_s : &ty_int_s;
+        } else if (is_kw(cc, "typeof") || is_kw(cc, "__typeof__") || is_kw(cc, "__typeof")) {
             advance(cc);
-            return td;
+            if (!expect_punct(cc, "("))
+                return NULL;
+            type_t *ty = NULL;
+            if (is_type_start(cc))
+                ty = parse_type(cc);
+            else {
+                node_t *e = parse_expr(cc);
+                if (e == NULL) return NULL;
+                ty = e->ty;
+            }
+            if (ty == NULL || !expect_punct(cc, ")"))
+                return NULL;
+            t = ty;
+        } else {
+            token_t *tok = peek(cc);
+            if (tok->kind == TK_IDENT) {
+                char name[128];
+                int n = tok->len < 127 ? tok->len : 127;
+                for (int i = 0; i < n; i++) name[i] = tok->start[i];
+                name[n] = 0;
+                type_t *td = find_typedef(cc, name);
+                if (td != NULL) {
+                    advance(cc);
+                    t = td;
+                }
+            }
         }
     }
-    cc_error(cc, peek(cc)->line, "expected type");
-    return NULL;
+    if (t == NULL) {
+        if (!cc->err)
+            cc_error(cc, peek(cc)->line, "expected type");
+        return NULL;
+    }
+    return apply_type_qual(cc, t, &q);
 }
 
 // Parse: IDENT ( '[' [NUM] ']' )?
@@ -3306,7 +3876,7 @@ static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name
         return ty;
     }
 
-    skip_attributes(cc);
+    parse_attributes(cc, &cc->pending_attr);
     token_t *t = peek(cc);
     if (t->kind != TK_IDENT) {
         cc_error(cc, line, "expected identifier");
@@ -3317,7 +3887,7 @@ static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name
         name_out[i] = t->start[i];
     name_out[nlen] = 0;
     advance(cc);
-    skip_attributes(cc);
+    parse_attributes(cc, &cc->pending_attr);
 
     type_t *ty = base;
     int dims[4];
@@ -3339,12 +3909,14 @@ static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name
             if (!expect_punct(cc, "]"))
                 return NULL;
         }
+        parse_attributes(cc, &cc->pending_attr);
         if (ndims >= 4) {
             cc_error(cc, line, "too many array dimensions");
             return NULL;
         }
         dims[ndims++] = len;
     }
+    parse_attributes(cc, &cc->pending_attr);
     for (int i = ndims - 1; i >= 0; i--)
         ty = array_of(cc, ty, dims[i]);
     return ty;
@@ -3370,31 +3942,20 @@ static type_t *find_struct_tag(cc_t *cc, const char *name)
     return NULL;
 }
 
-static int parse_packed_attribute(cc_t *cc)
+static int parse_record_attributes(cc_t *cc, attr_info_t *out)
 {
-    int packed = 0;
-    while (is_kw(cc, "__attribute__") || is_kw(cc, "__attribute")) {
-        advance(cc);
-        if (consume_punct(cc, "(")) {
-            int depth = 1;
-            while (depth > 0 && peek(cc)->kind != TK_EOF) {
-                if (is_punct(cc, "(")) { depth++; advance(cc); }
-                else if (is_punct(cc, ")")) { depth--; advance(cc); }
-                else {
-                    if (is_kw(cc, "packed") || is_kw(cc, "__packed__"))
-                        packed = 1;
-                    advance(cc);
-                }
-            }
-        }
-    }
-    return packed;
+    parse_attributes(cc, out);
+    return out->packed;
 }
 
 static type_t *parse_record_type(cc_t *cc, bool is_union)
 {
     int line = peek(cc)->line;
-    int packed = parse_packed_attribute(cc);
+    attr_info_t saved_pending;
+    saved_pending = cc->pending_attr;
+    attr_info_t attrs;
+    memset(&attrs, 0, sizeof(attrs));
+    int packed = parse_record_attributes(cc, &attrs);
     char tag[128];
     tag[0] = 0;
     if (peek(cc)->kind == TK_IDENT) {
@@ -3404,7 +3965,7 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
         tag[n] = 0;
         advance(cc);
     }
-    packed |= parse_packed_attribute(cc);
+    packed |= parse_record_attributes(cc, &attrs);
     if (!is_punct(cc, "{")) {
         if (tag[0] == 0) {
             cc_error(cc, line, "expected struct tag or body");
@@ -3455,6 +4016,7 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
     size_t bit_unit_off = 0, bit_unit_size = 0, bit_pos = 0;
 
     while (!is_punct(cc, "}") && peek(cc)->kind != TK_EOF) {
+        memset(&cc->pending_attr, 0, sizeof(cc->pending_attr));
         type_t *base0 = parse_base_type(cc);
         if (cc->err) return NULL;
         for (;;) {
@@ -3558,11 +4120,23 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
                 return NULL;
             break;
         }
+        memset(&cc->pending_attr, 0, sizeof(cc->pending_attr));
     }
     if (!expect_punct(cc, "}"))
         return NULL;
-    if (parse_packed_attribute(cc)) {
+    attr_info_t post;
+    memset(&post, 0, sizeof(post));
+    parse_record_attributes(cc, &post);
+    if (post.packed)
         packed = 1;
+    size_t req_align = 0;
+    if (attrs.aligned > 0 && (size_t)attrs.aligned > req_align)
+        req_align = (size_t)attrs.aligned;
+    if (post.aligned > 0 && (size_t)post.aligned > req_align)
+        req_align = (size_t)post.aligned;
+    if (req_align > max_align)
+        max_align = req_align;
+    if (packed) {
         if (!is_union) {
             size_t off = 0;
             for (member_t *m = head; m != NULL; m = m->next) {
@@ -3577,9 +4151,10 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
         }
     }
     ty->members = head;
-    ty->align = packed ? 1 : max_align;
+    ty->align = packed ? (req_align ? req_align : 1) : max_align;
     ty->size = is_union ? max_size : (packed ? cur_off : align_up(cur_off, max_align));
     ty->is_packed = packed;
+    cc->pending_attr = saved_pending;
 
     return ty;
 }
@@ -3826,6 +4401,9 @@ static int parse_local_init_rec(cc_t *cc, type_t *ty, node_t *base, int line,
         }
         node_t *expr = parse_assign(cc);
         if (expr == NULL) return -1;
+        check_cap_conv(cc, ty, expr->ty, line,
+                       "initializer converts capability to non-capability or vice versa");
+        if (cc->err) return -1;
         node_t *as = new_node(cc, ND_ASSIGN, line);
         if (as == NULL) return -1;
         as->lhs = base;
@@ -3844,6 +4422,9 @@ static int parse_local_init_rec(cc_t *cc, type_t *ty, node_t *base, int line,
 
     node_t *expr = parse_assign(cc);
     if (expr == NULL) return -1;
+    check_cap_conv(cc, ty, expr->ty, line,
+                   "initializer converts capability to non-capability or vice versa");
+    if (cc->err) return -1;
     if (ty->kind == TY_ARRAY && ty->base->kind == TY_CHAR && expr->kind == ND_STR) {
         if (ty->array_len < 0) {
             cc_error(cc, line, "incomplete array initializer");
@@ -3871,6 +4452,7 @@ static int parse_local_init_rec(cc_t *cc, type_t *ty, node_t *base, int line,
 static node_t *parse_decl_stmt(cc_t *cc)
 {
     int line = peek(cc)->line;
+    memset(&cc->pending_attr, 0, sizeof(cc->pending_attr));
     bool is_typedef = consume_kw(cc, "typedef");
     bool is_static = false;
     while (is_kw(cc, "static")) {
@@ -3879,6 +4461,8 @@ static node_t *parse_decl_stmt(cc_t *cc)
     }
     type_t *base0 = parse_base_type(cc);
     if (cc->err) return NULL;
+    attr_info_t base_attr;
+    base_attr = cc->pending_attr;
     if (is_punct(cc, ";")) {
         advance(cc);
         return new_node(cc, ND_NULL_STMT, line);
@@ -3888,10 +4472,13 @@ static node_t *parse_decl_stmt(cc_t *cc)
     node_t *tail = NULL;
 
     for (;;) {
+        cc->pending_attr = base_attr;
         type_t *t = parse_stars(cc, base0);
         char name[128];
         type_t *ty = parse_declarator(cc, t, name, sizeof(name), peek(cc)->line);
         if (ty == NULL) return NULL;
+        attr_info_t attrs;
+        attrs = cc->pending_attr;
 
         if (is_typedef) {
             if (add_typedef(cc, name, ty) != 0) return NULL;
@@ -3902,6 +4489,7 @@ static node_t *parse_decl_stmt(cc_t *cc)
             break;
         }
 
+        memset(&cc->pending_attr, 0, sizeof(cc->pending_attr));
         node_t *init = NULL;
         bool list_init = false;
         if (consume_punct(cc, "=")) {
@@ -3910,6 +4498,9 @@ static node_t *parse_decl_stmt(cc_t *cc)
             } else {
                 init = parse_assign(cc);
                 if (init == NULL) return NULL;
+                check_cap_conv(cc, ty, init->ty, line,
+                               "initializer converts capability to non-capability or vice versa");
+                if (cc->err) return NULL;
             }
         }
 
@@ -3957,6 +4548,8 @@ static node_t *parse_decl_stmt(cc_t *cc)
             gsym->ty = ty;
             gsym->is_func = false;
             gsym->defined = true;
+            gsym->is_percore = (ty->addr_space == 256) ? 1 : 0;
+            apply_symbol_attrs(cc, gsym, &attrs);
             if (list_init) {
                 if (parse_global_init_rec(cc, gsym, ty, 0, line) != 0)
                     return NULL;
@@ -3974,6 +4567,7 @@ static node_t *parse_decl_stmt(cc_t *cc)
             alias->is_func = false;
             alias->gid = gsym->gid;
             alias->fid = -1;
+            alias->is_percore = gsym->is_percore;
             alias->next = cc->scope ? cc->scope->syms : NULL;
             if (cc->scope != NULL)
                 cc->scope->syms = alias;
@@ -3985,8 +4579,14 @@ static node_t *parse_decl_stmt(cc_t *cc)
             break;
         }
 
-        symbol_t *sym = declare_local(cc, name, ty, line);
+        if (ty->addr_space == 256) {
+            cc_error(cc, line, "per-core storage must be at file scope or static");
+            return NULL;
+        }
+        size_t lalign = attrs.aligned > 0 ? (size_t)attrs.aligned : 0;
+        symbol_t *sym = declare_local_aligned(cc, name, ty, line, lalign);
         if (sym == NULL) return NULL;
+        apply_symbol_attrs(cc, sym, &attrs);
 
         if (list_init) {
             node_t *vd = new_node(cc, ND_VARDECL, line);
@@ -4109,6 +4709,20 @@ static node_t *parse_static_assert(cc_t *cc)
         return NULL;
     }
     return new_node(cc, ND_NULL_STMT, line);
+}
+
+static void check_discarded_must_check(cc_t *cc, node_t *e, int line)
+{
+    if (e == NULL || cc->err)
+        return;
+    if (e->kind == ND_CALL && e->sym != NULL && e->sym->must_check) {
+        cc_error(cc, line, "ignored return value of __must_check function");
+        return;
+    }
+    if (e->kind == ND_COMMA) {
+        check_discarded_must_check(cc, e->lhs, line);
+        check_discarded_must_check(cc, e->rhs, line);
+    }
 }
 
 static node_t *parse_stmt(cc_t *cc)
@@ -4304,6 +4918,18 @@ static node_t *parse_stmt(cc_t *cc)
         if (!is_punct(cc, ";")) {
             n->lhs = parse_expr(cc);
             if (n->lhs == NULL) return NULL;
+            if (cc->cur_func >= 0 && cc->cur_func < cc->nfuncs) {
+                type_t *rt = cc->funcs[cc->cur_func].sym->ty;
+                check_cap_conv(cc, rt, n->lhs->ty, line,
+                               "return converts capability to non-capability or vice versa");
+                if (cc->err) return NULL;
+            }
+        } else if (cc->cur_func >= 0 && cc->cur_func < cc->nfuncs) {
+            type_t *rt = cc->funcs[cc->cur_func].sym->ty;
+            if (type_is_cap(rt)) {
+                cc_error(cc, line, "capability-returning function must return a capability");
+                return NULL;
+            }
         }
         if (!expect_punct(cc, ";")) return NULL;
         return n;
@@ -4325,6 +4951,8 @@ static node_t *parse_stmt(cc_t *cc)
     node_t *e = parse_expr(cc);
     if (e == NULL) return NULL;
     if (!expect_punct(cc, ";")) return NULL;
+    check_discarded_must_check(cc, e, line);
+    if (cc->err) return NULL;
     node_t *n = new_node(cc, ND_EXPR_STMT, line);
     n->lhs = e;
     return n;
@@ -4393,6 +5021,9 @@ static int parse_global_init_leaf(cc_t *cc, symbol_t *sym, type_t *ty, int off,
                                   node_t *expr, int line)
 {
     if (expr == NULL) return -1;
+    check_cap_conv(cc, ty, expr->ty, line,
+                   "global initializer converts capability to non-capability or vice versa");
+    if (cc->err) return -1;
     if (expr->kind == ND_VAR && expr->sym != NULL && expr->sym->is_func) {
         if (ty->kind == TY_PTR)
             return add_ginit(cc, sym, off, 4, 8, (int64_t)expr->sym->fid, 0);
@@ -4581,12 +5212,14 @@ static void parse_global_initializer(cc_t *cc, symbol_t *sym, node_t *init, int 
     sym->init_val = (sym->ty->is_bool && v != 0) ? 1 : v;
 }
 
-static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
+static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line,
+                           attr_info_t *attrs)
 {
     symbol_t *fsym = find_or_create_func(cc, name, line);
     if (fsym == NULL) return;
     bool was_defined = fsym->defined;
-    fsym->ty = ret_ty;
+    if (!was_defined)
+        fsym->ty = ret_ty;
     fsym->is_func = true;
     int fid = fsym->fid;
     func_t *fn = &cc->funcs[fid];
@@ -4604,7 +5237,9 @@ static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
             cc_error(cc, line, "unterminated function prototype");
             return;
         }
-        skip_attributes(cc);
+        if (attrs != NULL)
+            parse_attributes(cc, attrs);
+        apply_symbol_attrs(cc, fsym, attrs);
         if (consume_punct(cc, ";"))
             return;
         cc_error(cc, line, "duplicate function definition");
@@ -4628,6 +5263,7 @@ static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
             advance(cc);
         } else {
             for (;;) {
+                memset(&cc->pending_attr, 0, sizeof(cc->pending_attr));
                 type_t *pty = parse_type(cc);
                 if (cc->err) return;
                 char pname[128];
@@ -4657,7 +5293,9 @@ static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
         }
     }
 
-    skip_attributes(cc);
+    if (attrs != NULL)
+        parse_attributes(cc, attrs);
+    apply_symbol_attrs(cc, fsym, attrs);
     if (consume_punct(cc, ";")) {
         // prototype only; mark undefined so calls still resolve by symbol
         fn->defined = false;
@@ -4688,22 +5326,29 @@ static int parse_toplevel(cc_t *cc)
             if (parse_static_assert(cc) == NULL) return -1;
             continue;
         }
+        memset(&cc->pending_attr, 0, sizeof(cc->pending_attr));
         bool is_typedef = consume_kw(cc, "typedef");
         type_t *base0 = parse_base_type(cc);
         if (cc->err) return -1;
+        attr_info_t base_attr;
+    base_attr = cc->pending_attr;
         if (is_punct(cc, ";")) {
             // bare tag/enum definition: struct Foo { ... }; enum E { ... };
             advance(cc);
             continue;
         }
+        cc->pending_attr = base_attr;
         type_t *t = parse_stars(cc, base0);
         char name[128];
         type_t *ty = parse_declarator(cc, t, name, sizeof(name), line);
         if (ty == NULL) return -1;
+        attr_info_t attrs;
+        attrs = cc->pending_attr;
 
         if (is_typedef) {
             if (add_typedef(cc, name, ty) != 0) return -1;
             while (consume_punct(cc, ",")) {
+                cc->pending_attr = base_attr;
                 t = parse_stars(cc, base0);
                 ty = parse_declarator(cc, t, name, sizeof(name), peek(cc)->line);
                 if (ty == NULL) return -1;
@@ -4715,13 +5360,14 @@ static int parse_toplevel(cc_t *cc)
         }
 
         if (is_punct(cc, "(")) {
-            parse_function(cc, ty, name, line);
+            parse_function(cc, ty, name, line, &attrs);
             if (cc->err) return -1;
             continue;
         }
 
         // global variable declaration list
         for (;;) {
+            memset(&cc->pending_attr, 0, sizeof(cc->pending_attr));
             node_t *init = NULL;
             bool list_init = false;
             if (consume_punct(cc, "=")) {
@@ -4730,6 +5376,9 @@ static int parse_toplevel(cc_t *cc)
                 } else {
                     init = parse_assign(cc);
                     if (init == NULL) return -1;
+                    check_cap_conv(cc, ty, init->ty, line,
+                                   "global initializer converts capability to non-capability or vice versa");
+                    if (cc->err) return -1;
                 }
             }
             symbol_t *sym = find_or_create_global(cc, name, line);
@@ -4746,6 +5395,8 @@ static int parse_toplevel(cc_t *cc)
             sym->ty = ty;
             sym->is_func = false;
             sym->defined = true;
+            sym->is_percore = (ty->addr_space == 256) ? 1 : 0;
+            apply_symbol_attrs(cc, sym, &attrs);
             if (list_init) {
                 if (parse_global_init_rec(cc, sym, ty, 0, line) != 0)
                     return -1;
@@ -4755,9 +5406,11 @@ static int parse_toplevel(cc_t *cc)
             if (cc->err) return -1;
 
             if (consume_punct(cc, ",")) {
+                cc->pending_attr = base_attr;
                 t = parse_stars(cc, base0);
                 ty = parse_declarator(cc, t, name, sizeof(name), peek(cc)->line);
                 if (ty == NULL) return -1;
+                attrs = cc->pending_attr;
                 continue;
             }
             if (!expect_punct(cc, ";"))
@@ -4954,6 +5607,8 @@ static void emit_load_from_rax(cc_t *cc, type_t *ty)
 {
     size_t sz = ty ? ty->size : 8;
     bool uns = ty && ty->is_unsigned;
+    if (ty && ty->addr_space == 256)
+        emit8(cc, 0x65); // GS-relative per-core / TLS access
     if (sz == 1) {
         emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, uns ? 0xB6 : 0xBE); emit8(cc, 0x00); // movzbq/movsbq
     } else if (sz == 2) {
@@ -4972,6 +5627,8 @@ static void emit_load_from_rax(cc_t *cc, type_t *ty)
 static void emit_store_rax_to_rcx(cc_t *cc, type_t *ty)
 {
     size_t sz = ty ? ty->size : 8;
+    if (ty && ty->addr_space == 256)
+        emit8(cc, 0x65); // GS-relative per-core / TLS access
     if (sz == 1) {
         emit8(cc, 0x88); emit8(cc, 0x01); // mov %al,(%rcx)
     } else if (sz == 2) {
@@ -5138,7 +5795,7 @@ static void emit_bool_normalize(cc_t *cc)
 
 static void emit_bitfield_load(cc_t *cc, node_t *m)
 {
-    type_t uty = *m->ty;
+    type_t uty; uty = *m->ty;
     uty.is_unsigned = 1;
     emit_load_from_rax(cc, &uty);
     if (m->bit_offset > 0) {
@@ -5171,7 +5828,7 @@ static void emit_bitfield_store(cc_t *cc, node_t *m)
     emit8(cc, 0x49); emit8(cc, 0x89); emit8(cc, 0xC0); // mov r8, rax
     emit_pop_rdx(cc); // masked result
     emit8(cc, 0x4C); emit8(cc, 0x89); emit8(cc, 0xC8); // mov rax, r9 (addr)
-    type_t uty = *m->ty;
+    type_t uty; uty = *m->ty;
     uty.is_unsigned = 1;
     emit_load_from_rax(cc, &uty);
     emit_movabs_rcx_imm(cc, clear_mask);
@@ -5185,6 +5842,248 @@ static void emit_bitfield_store(cc_t *cc, node_t *m)
 static void gen_expr(cc_t *cc, node_t *n);
 static void gen_stmt(cc_t *cc, node_t *n);
 static void gen_vardecl(cc_t *cc, node_t *n);
+
+static type_t *node_ptr_base_type(node_t *a)
+{
+    if (a != NULL && a->ty != NULL) {
+        if ((a->ty->kind == TY_PTR || a->ty->kind == TY_ARRAY) &&
+            a->ty->base != NULL)
+            return a->ty->base;
+    }
+    return &ty_long_s;
+}
+
+static int node_ptr_size(node_t *a)
+{
+    type_t *t = node_ptr_base_type(a);
+    if (t != NULL && (t->size == 1 || t->size == 2 || t->size == 4 || t->size == 8))
+        return (int)t->size;
+    return 8;
+}
+
+static int node_mem_order(node_t *a)
+{
+    int64_t v = 5;
+    if (a != NULL && eval_const(a, &v)) {
+        if (v < 0) v = 0;
+        if (v > 5) v = 5;
+        return (int)v;
+    }
+    return 5;
+}
+
+static void emit_mfence(cc_t *cc)
+{
+    emit8(cc, 0x0F); emit8(cc, 0xAE); emit8(cc, 0xF0);
+}
+
+static void emit_lfence(cc_t *cc)
+{
+    emit8(cc, 0x0F); emit8(cc, 0xAE); emit8(cc, 0xE8);
+}
+
+static void emit_sfence(cc_t *cc)
+{
+    emit8(cc, 0x0F); emit8(cc, 0xAE); emit8(cc, 0xF8);
+}
+
+static void emit_fence_load(cc_t *cc, int order)
+{
+    if (order == 5) emit_mfence(cc);
+    else if (order >= 2) emit_lfence(cc);
+}
+
+static void emit_fence_store(cc_t *cc, int order)
+{
+    // x86-64 stores are release-ordered; seq_cst/acq_rel need a barrier after
+    // the store to prevent a later load from passing it.
+    if (order >= 4) emit_mfence(cc);
+}
+
+static void emit_thread_fence(cc_t *cc, int order)
+{
+    if (order <= 0) return;
+    if (order == 1 || order == 2) emit_lfence(cc);
+    else if (order == 3) emit_sfence(cc);
+    else emit_mfence(cc);
+}
+
+// Normalize rax to the signedness/width of ty (matches cast/load behavior).
+static void emit_normalize_rax(cc_t *cc, type_t *ty)
+{
+    if (ty == NULL)
+        return;
+    bool uns = ty->is_unsigned != 0;
+    if (ty->size == 1) {
+        emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, uns ? 0xB6 : 0xBE); emit8(cc, 0xC0);
+    } else if (ty->size == 2) {
+        emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, uns ? 0xB7 : 0xBF); emit8(cc, 0xC0);
+    } else if (ty->size == 4) {
+        if (uns) {
+            emit8(cc, 0x89); emit8(cc, 0xC0);
+        } else {
+            emit8(cc, 0x48); emit8(cc, 0x63); emit8(cc, 0xC0);
+        }
+    }
+}
+
+// rax = zero-extended load from [base+0]; rm=7 for rdi, rm=6 for rsi.
+static void emit_atomic_load_reg(cc_t *cc, int size, int rm, int gs)
+{
+    if (gs) emit8(cc, 0x65);
+    if (size == 1) {
+        emit8(cc, 0x0F); emit8(cc, 0xB6); emit8(cc, (uint8_t)rm);
+    } else if (size == 2) {
+        emit8(cc, 0x0F); emit8(cc, 0xB7); emit8(cc, (uint8_t)rm);
+    } else if (size == 4) {
+        emit8(cc, 0x8B); emit8(cc, (uint8_t)rm);
+    } else {
+        emit8(cc, 0x48); emit8(cc, 0x8B); emit8(cc, (uint8_t)rm);
+    }
+}
+
+// Store rax to [base+0] using size (used for compare-exchange failure update).
+static void emit_atomic_store_reg(cc_t *cc, int size, int rm, int gs)
+{
+    if (gs) emit8(cc, 0x65);
+    if (size == 1) {
+        emit8(cc, 0x88); emit8(cc, (uint8_t)rm);
+    } else if (size == 2) {
+        emit8(cc, 0x66); emit8(cc, 0x89); emit8(cc, (uint8_t)rm);
+    } else if (size == 4) {
+        emit8(cc, 0x89); emit8(cc, (uint8_t)rm);
+    } else {
+        emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, (uint8_t)rm);
+    }
+}
+
+// lock cmpxchg [rdi], rdx with the given width.
+static void emit_cmpxchg_mem(cc_t *cc, int size, int gs)
+{
+    if (gs) emit8(cc, 0x65);
+    emit8(cc, 0xF0);
+    if (size == 2) emit8(cc, 0x66);
+    if (size == 8) emit8(cc, 0x48);
+    emit8(cc, 0x0F);
+    emit8(cc, size == 1 ? 0xB0 : 0xB1);
+    emit8(cc, 0x17); // ModRM: [rdi], rdx
+}
+
+// rdx = rdx OP rsi; op: 0 add, 1 sub, 2 and, 3 or, 4 xor.
+static void emit_alu_reg_reg(cc_t *cc, int op, int size)
+{
+    uint8_t opcode = 0x01;
+    if (op == 0) opcode = (size == 1) ? 0x00 : 0x01;
+    else if (op == 1) opcode = (size == 1) ? 0x28 : 0x29;
+    else if (op == 2) opcode = (size == 1) ? 0x20 : 0x21;
+    else if (op == 3) opcode = (size == 1) ? 0x08 : 0x09;
+    else if (op == 4) opcode = (size == 1) ? 0x30 : 0x31;
+    if (size == 1) emit8(cc, 0x40);
+    else if (size == 2) emit8(cc, 0x66);
+    else if (size == 8) emit8(cc, 0x48);
+    emit8(cc, opcode);
+    emit8(cc, 0xF2); // mod=3, reg=rsi(6), rm=rdx(2)
+}
+
+// rax = rax OP rsi.
+static void emit_alu_rax_rsi(cc_t *cc, int op, int size)
+{
+    uint8_t opcode = 0x01;
+    if (op == 0) opcode = (size == 1) ? 0x00 : 0x01;
+    else if (op == 1) opcode = (size == 1) ? 0x28 : 0x29;
+    else if (op == 2) opcode = (size == 1) ? 0x20 : 0x21;
+    else if (op == 3) opcode = (size == 1) ? 0x08 : 0x09;
+    else if (op == 4) opcode = (size == 1) ? 0x30 : 0x31;
+    if (size == 1) emit8(cc, 0x40);
+    else if (size == 2) emit8(cc, 0x66);
+    else if (size == 8) emit8(cc, 0x48);
+    emit8(cc, opcode);
+    emit8(cc, 0xF0); // mod=3, reg=rsi(6), rm=rax(0)
+}
+
+// Atomic read-modify-write returning old (or new) value in rax.
+// op: 0 add, 1 sub, 2 and, 3 or, 4 xor, 5 exchange.
+static void emit_atomic_rmw(cc_t *cc, node_t *n, int op, int return_new)
+{
+    int size = node_ptr_size(n->args[0]);
+    int order = node_mem_order(n->args[2]);
+    type_t *bt = node_ptr_base_type(n->args[0]);
+    int gs = (bt != NULL && bt->addr_space == 256) ? 1 : 0;
+    gen_expr(cc, n->args[0]);
+    emit_push_rax(cc);
+    gen_expr(cc, n->args[1]);
+    emit_mov_rcx_rax(cc); // rcx = value
+    emit_pop_rax(cc);     // rax = address
+    emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xC7); // mov rdi, rax
+    emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xCE); // mov rsi, rcx
+    emit_atomic_load_reg(cc, size, 7, gs);
+    int loop = new_label(cc);
+    bind_label(cc, loop);
+    if (op == 5) {
+        emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF2); // mov rdx, rsi
+    } else {
+        emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xC2); // mov rdx, rax
+        emit_alu_reg_reg(cc, op, size);
+    }
+    emit_cmpxchg_mem(cc, size, gs);
+    emit_jcc_label(cc, 0x85, loop);
+    if (return_new && op != 5)
+        emit_alu_rax_rsi(cc, op, size);
+    emit_normalize_rax(cc, bt);
+    if (order >= 4)
+        emit_mfence(cc);
+}
+
+static void emit_atomic_cmpxchg(cc_t *cc, node_t *n)
+{
+    int size = node_ptr_size(n->args[0]);
+    type_t *bt = node_ptr_base_type(n->args[0]);
+    int gs = (bt != NULL && bt->addr_space == 256) ? 1 : 0;
+    gen_expr(cc, n->args[0]);
+    emit_push_rax(cc);
+    gen_expr(cc, n->args[1]);
+    emit_push_rax(cc);
+    gen_expr(cc, n->args[2]);
+    emit_mov_rcx_rax(cc); // rcx = desired
+    emit8(cc, 0x5E); // pop rsi (expected pointer)
+    emit8(cc, 0x5F); // pop rdi (object pointer)
+    emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xCA); // mov rdx, rcx
+    emit_atomic_load_reg(cc, size, 6, gs); // rax = *expected
+    emit_cmpxchg_mem(cc, size, gs);
+    int fail = new_label(cc);
+    int done = new_label(cc);
+    emit_jcc_label(cc, 0x85, fail);
+    emit8(cc, 0xB8); emit32(cc, 1);
+    emit_jmp_label(cc, done);
+    bind_label(cc, fail);
+    emit_atomic_store_reg(cc, size, 6, gs); // *expected = actual old value
+    emit8(cc, 0x31); emit8(cc, 0xC0);
+    bind_label(cc, done);
+}
+
+static void emit_sync_cas(cc_t *cc, node_t *n, int want_bool)
+{
+    int size = node_ptr_size(n->args[0]);
+    type_t *bt = node_ptr_base_type(n->args[0]);
+    int gs = (bt != NULL && bt->addr_space == 256) ? 1 : 0;
+    gen_expr(cc, n->args[0]);
+    emit_push_rax(cc);
+    gen_expr(cc, n->args[1]);
+    emit_push_rax(cc);
+    gen_expr(cc, n->args[2]);
+    emit_mov_rcx_rax(cc); // rcx = new
+    emit_pop_rax(cc);     // rax = old compare value
+    emit_pop_rdx(cc);     // rdx = pointer
+    emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xD7); // mov rdi, rdx
+    emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xCA); // mov rdx, rcx
+    emit_cmpxchg_mem(cc, size, gs);
+    if (want_bool) {
+        emit8(cc, 0x0F); emit8(cc, 0x94); emit8(cc, 0xC0); // sete al
+        emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, 0xB6); emit8(cc, 0xC0);
+    } else {
+        emit_normalize_rax(cc, bt);
+    }
+}
 
 // Copy ty->size bytes from (rax) to (rcx); clobbers rsi/rdi/rcx.
 static void emit_copy_struct(cc_t *cc, size_t size)
@@ -5203,6 +6102,8 @@ static void gen_addr(cc_t *cc, node_t *n)
     case ND_VAR:
         if (n->sym->is_local) {
             emit_lea_rax_rbp(cc, -n->sym->offset);
+        } else if (n->sym->is_percore) {
+            emit_movabs_rax_fixup(cc, 5, n->sym->gid);
         } else {
             emit_movabs_rax_fixup(cc, 2, n->sym->gid);
         }
@@ -5486,6 +6387,17 @@ static void gen_expr(cc_t *cc, node_t *n)
         return;
     }
     case ND_CALL: {
+        if (n->sym != NULL && n->sym->fid >= 0 && n->sym->fid < cc->nfuncs) {
+            func_t *callee = &cc->funcs[n->sym->fid];
+            for (int i = 0; i < n->nargs && i < callee->nparams; i++) {
+                if (callee->params[i] == NULL)
+                    continue;
+                check_cap_conv(cc, callee->params[i]->ty, n->args[i]->ty, n->line,
+                               "argument passes capability to non-capability or vice versa");
+                if (cc->err)
+                    return;
+            }
+        }
         for (int i = n->nargs - 1; i >= 0; i--) {
             gen_expr(cc, n->args[i]);
             emit_push_rax(cc);
@@ -5560,6 +6472,104 @@ static void gen_expr(cc_t *cc, node_t *n)
         return;
     }
     case ND_INTRIN: {
+        if (n->op == INTRIN_ATOMIC_LOAD_N) {
+            int order = node_mem_order(n->args[1]);
+            type_t *bt = node_ptr_base_type(n->args[0]);
+            gen_expr(cc, n->args[0]);
+            emit_load_from_rax(cc, bt);
+            emit_fence_load(cc, order);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_STORE_N) {
+            int order = node_mem_order(n->args[2]);
+            type_t *bt = node_ptr_base_type(n->args[0]);
+            gen_expr(cc, n->args[0]);
+            emit_push_rax(cc);
+            gen_expr(cc, n->args[1]);
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xC2); // mov rdx, rax (value)
+            emit_pop_rcx(cc); // rcx = address
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xD0); // mov rax, rdx
+            emit_store_rax_to_rcx(cc, bt);
+            emit_fence_store(cc, order);
+            emit8(cc, 0x31); emit8(cc, 0xC0);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_EXCHANGE_N) {
+            emit_atomic_rmw(cc, n, 5, 0);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_FETCH_ADD) {
+            emit_atomic_rmw(cc, n, 0, 0);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_FETCH_SUB) {
+            emit_atomic_rmw(cc, n, 1, 0);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_FETCH_AND) {
+            emit_atomic_rmw(cc, n, 2, 0);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_FETCH_OR) {
+            emit_atomic_rmw(cc, n, 3, 0);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_FETCH_XOR) {
+            emit_atomic_rmw(cc, n, 4, 0);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_ADD_FETCH) {
+            emit_atomic_rmw(cc, n, 0, 1);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_SUB_FETCH) {
+            emit_atomic_rmw(cc, n, 1, 1);
+            return;
+        }
+        if (n->op == INTRIN_ATOMIC_CMPXCHG_N) {
+            emit_atomic_cmpxchg(cc, n);
+            return;
+        }
+        if (n->op == INTRIN_SYNC_BOOL_CAS) {
+            emit_sync_cas(cc, n, 1);
+            return;
+        }
+        if (n->op == INTRIN_SYNC_VAL_CAS) {
+            emit_sync_cas(cc, n, 0);
+            return;
+        }
+        if (n->op == INTRIN_MMIO_READ8 || n->op == INTRIN_MMIO_READ16 ||
+            n->op == INTRIN_MMIO_READ32 || n->op == INTRIN_MMIO_READ64 ||
+            n->op == INTRIN_MMIO_WRITE8 || n->op == INTRIN_MMIO_WRITE16 ||
+            n->op == INTRIN_MMIO_WRITE32 || n->op == INTRIN_MMIO_WRITE64) {
+            int sz = 8;
+            if (n->op == INTRIN_MMIO_READ8 || n->op == INTRIN_MMIO_WRITE8) sz = 1;
+            else if (n->op == INTRIN_MMIO_READ16 || n->op == INTRIN_MMIO_WRITE16) sz = 2;
+            else if (n->op == INTRIN_MMIO_READ32 || n->op == INTRIN_MMIO_WRITE32) sz = 4;
+            type_t lt; lt = ty_ulong_s;
+            lt.size = (size_t)sz;
+            lt.is_unsigned = 1;
+            type_t *mbt = node_ptr_base_type(n->args[0]);
+            if (mbt != NULL)
+                lt.addr_space = mbt->addr_space;
+            for (int i = n->nargs - 1; i >= 0; i--) {
+                gen_expr(cc, n->args[i]);
+                emit_push_rax(cc);
+            }
+            emit8(cc, 0x5F); // pop rdi = address
+            if (n->op == INTRIN_MMIO_READ8 || n->op == INTRIN_MMIO_READ16 ||
+                n->op == INTRIN_MMIO_READ32 || n->op == INTRIN_MMIO_READ64) {
+                emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF8); // mov rax, rdi
+                emit_load_from_rax(cc, &lt);
+            } else {
+                emit8(cc, 0x5E); // pop rsi = value
+                emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF0); // mov rax, rsi
+                emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF9); // mov rcx, rdi
+                emit_store_rax_to_rcx(cc, &lt);
+                emit8(cc, 0x31); emit8(cc, 0xC0);
+            }
+            return;
+        }
         for (int i = n->nargs - 1; i >= 0; i--) {
             gen_expr(cc, n->args[i]);
             emit_push_rax(cc);
@@ -5644,6 +6654,15 @@ static void gen_expr(cc_t *cc, node_t *n)
             break;
         case INTRIN_SYNC_SYNCHRONIZE:
             emit8(cc, 0x0F); emit8(cc, 0xAE); emit8(cc, 0xF0); // mfence
+            break;
+        case INTRIN_ATOMIC_THREAD_FENCE:
+            if (n->nargs >= 1)
+                emit_thread_fence(cc, node_mem_order(n->args[0]));
+            else
+                emit_mfence(cc);
+            break;
+        case INTRIN_ATOMIC_SIGNAL_FENCE:
+        case INTRIN_BARRIER:
             break;
         default:
             break;
@@ -5876,6 +6895,19 @@ static void gen_vardecl(cc_t *cc, node_t *n)
     symbol_t *sym = n->sym;
     if (sym->ty->size == 0)
         return;
+    if (sym->ty->kind == TY_STRUCT && n->lhs != NULL) {
+        // Struct copy initializer (e.g. attr_info_t a = b;) must copy before
+        // the aggregate zero-initialization path below.
+        if (sym->is_local)
+            emit_lea_rax_rbp(cc, -sym->offset);
+        else
+            emit_movabs_rax_fixup(cc, 2, sym->gid);
+        emit_push_rax(cc);
+        gen_addr(cc, n->lhs);
+        emit_pop_rcx(cc);
+        emit_copy_struct(cc, sym->ty->size);
+        return;
+    }
     if (sym->ty->kind == TY_ARRAY || sym->ty->kind == TY_STRUCT) {
         // Zero the object byte-by-byte (small objects; keeps code tiny).
         if (sym->is_local)
@@ -5892,20 +6924,6 @@ static void gen_vardecl(cc_t *cc, node_t *n)
         emit8(cc, 0x48); emit8(cc, 0xFF); emit8(cc, 0xC0); // inc rax
         emit8(cc, 0x48); emit8(cc, 0xFF); emit8(cc, 0xC9); // dec rcx
         emit_jcc_label(cc, 0x85, lloop); // jnz
-        if (n->lhs != NULL) {
-            // (local array initializers are desugared by the parser)
-        }
-        return;
-    }
-    if (sym->ty->kind == TY_STRUCT && n->lhs != NULL) {
-        if (sym->is_local)
-            emit_lea_rax_rbp(cc, -sym->offset);
-        else
-            emit_movabs_rax_fixup(cc, 2, sym->gid);
-        emit_push_rax(cc);
-        gen_addr(cc, n->lhs);
-        emit_pop_rcx(cc);
-        emit_copy_struct(cc, sym->ty->size);
         return;
     }
     if (sym->is_local)
@@ -5924,27 +6942,79 @@ static void gen_vardecl(cc_t *cc, node_t *n)
     emit_store_rax_to_rcx(cc, sym->ty);
 }
 
+static int node_has_call(node_t *n)
+{
+    if (n == NULL)
+        return 0;
+    if (n->kind == ND_CALL || n->kind == ND_ICALL || n->kind == ND_SYSCALL)
+        return 1;
+    if (node_has_call(n->lhs) || node_has_call(n->rhs) ||
+        node_has_call(n->cond) || node_has_call(n->then_b) ||
+        node_has_call(n->else_b) || node_has_call(n->init) ||
+        node_has_call(n->inc) || node_has_call(n->body) ||
+        node_has_call(n->next))
+        return 1;
+    for (int i = 0; i < n->nargs; i++) {
+        if (node_has_call(n->args[i]))
+            return 1;
+    }
+    return 0;
+}
+
 static void gen_function(cc_t *cc, int fid)
 {
     func_t *fn = &cc->funcs[fid];
     if (!fn->defined || fn->body == NULL)
         return;
+    bool naked = fn->sym->naked != 0;
+    bool interrupt = fn->sym->interrupt != 0;
+    if (interrupt && fn->nparams > 0) {
+        cc_error(cc, 0, "interrupt handler cannot take parameters");
+        return;
+    }
+    if (naked && (fn->nparams > 0 || fn->frame_size > 0)) {
+        cc_error(cc, 0, "naked function cannot have parameters or locals");
+        return;
+    }
+    if (naked && node_has_call(fn->body)) {
+        cc_error(cc, 0, "naked function cannot call other functions");
+        return;
+    }
     fn->code_off = (int)cc->code_len;
     cc->cur_func = fid;
 
-    emit8(cc, 0x55); // push rbp
-    emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xE5); // mov rbp, rsp
     size_t frame = align_up((size_t)fn->frame_size, 16);
-    if (frame > 0) {
-        emit8(cc, 0x48); emit8(cc, 0x81); emit8(cc, 0xEC);
-        emit32(cc, (uint32_t)frame);
-    }
-    static const int arg_regs[6] = {7, 6, 2, 1, 8, 9}; // rdi rsi rdx rcx r8 r9
-    for (int i = 0; i < fn->nparams && i < 6; i++)
-        emit_store_reg_rbp(cc, arg_regs[i], -fn->params[i]->offset);
-    for (int i = 6; i < fn->nparams; i++) {
-        emit_load_rax_rbp(cc, 16 + (i - 6) * 8);
-        emit_store_reg_rbp(cc, 0, -fn->params[i]->offset);
+    if (!naked) {
+        if (interrupt) {
+            // Save all general-purpose registers; the CPU interrupt frame sits
+            // above them and iretq restores control at the epilogue.
+            static const uint8_t push_lo[7] = {0x50, 0x51, 0x52, 0x53, 0x55, 0x56, 0x57};
+            for (int i = 0; i < 7; i++) emit8(cc, push_lo[i]);
+            for (int r = 8; r <= 15; r++) {
+                emit8(cc, 0x41);
+                emit8(cc, (uint8_t)(0x50 + (r - 8)));
+            }
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xE5); // mov rbp, rsp
+            emit8(cc, 0x48); emit8(cc, 0x83); emit8(cc, 0xE4); emit8(cc, 0xF0); // and rsp, -16
+            if (frame > 0) {
+                emit8(cc, 0x48); emit8(cc, 0x81); emit8(cc, 0xEC);
+                emit32(cc, (uint32_t)frame);
+            }
+        } else {
+            emit8(cc, 0x55); // push rbp
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xE5); // mov rbp, rsp
+            if (frame > 0) {
+                emit8(cc, 0x48); emit8(cc, 0x81); emit8(cc, 0xEC);
+                emit32(cc, (uint32_t)frame);
+            }
+            static const int arg_regs[6] = {7, 6, 2, 1, 8, 9}; // rdi rsi rdx rcx r8 r9
+            for (int i = 0; i < fn->nparams && i < 6; i++)
+                emit_store_reg_rbp(cc, arg_regs[i], -fn->params[i]->offset);
+            for (int i = 6; i < fn->nparams; i++) {
+                emit_load_rax_rbp(cc, 16 + (i - 6) * 8);
+                emit_store_reg_rbp(cc, 0, -fn->params[i]->offset);
+            }
+        }
     }
 
     int ep = new_label(cc);
@@ -5955,9 +7025,6 @@ static void gen_function(cc_t *cc, int fid)
     cc->cont_sp = 0;
     cc->fn_label_count = 0;
 
-    // gen_stmt handles ND_VARDECL via gen_vardecl? We need to wire it:
-    // gen_stmt has a stub for ND_VARDECL that does nothing. Instead walk with a
-    // patched statement generator below: simplest is to handle in gen_stmt.
     gen_stmt(cc, fn->body);
 
     cc->break_sp = saved_break;
@@ -5973,6 +7040,21 @@ static void gen_function(cc_t *cc, int fid)
 
     emit8(cc, 0x31); emit8(cc, 0xC0); // xor eax,eax
     bind_label(cc, ep);
+    if (naked) {
+        emit8(cc, 0xC3); // ret
+        return;
+    }
+    if (interrupt) {
+        emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xEC); // mov rsp, rbp
+        for (int r = 15; r >= 8; r--) {
+            emit8(cc, 0x41);
+            emit8(cc, (uint8_t)(0x58 + (r - 8)));
+        }
+        static const uint8_t pop_lo[7] = {0x5F, 0x5E, 0x5D, 0x5B, 0x5A, 0x59, 0x58};
+        for (int i = 0; i < 7; i++) emit8(cc, pop_lo[i]);
+        emit8(cc, 0x48); emit8(cc, 0xCF); // iretq
+        return;
+    }
     emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xEC); // mov rsp, rbp
     emit8(cc, 0x5D); // pop rbp
     emit8(cc, 0xC3); // ret
@@ -5988,54 +7070,195 @@ static void write_le(uint8_t *p, uint64_t v, int n)
         p[i] = (uint8_t)(v >> (8 * i));
 }
 
+typedef struct elf_sec {
+    char name[64];
+    int sh_name;
+    int kind; // 1 code, 2 data, 3 bss
+    size_t off;
+    size_t len;
+    size_t align;
+} elf_sec_t;
+
+static size_t global_align(symbol_t *g)
+{
+    size_t al = g->ty->align;
+    if (al < 1) al = 1;
+    if (g->aligned > 0 && (size_t)g->aligned > al)
+        al = (size_t)g->aligned;
+    return al;
+}
+
+static void elf_sec_set_name(char *dst, const char *src)
+{
+    int i = 0;
+    while (src[i] != 0 && i < 63) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+static int elf_sec_find(elf_sec_t *arr, int count, const char *name)
+{
+    for (int i = 0; i < count; i++)
+        if (strcmp(arr[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+static int elf_sec_add(elf_sec_t *arr, int *count, int max, const char *name,
+                       int kind)
+{
+    int idx = elf_sec_find(arr, *count, name);
+    if (idx >= 0)
+        return idx;
+    if (*count >= max)
+        return -1;
+    elf_sec_t *sec = &arr[*count];
+    memset(sec, 0, sizeof(*sec));
+    elf_sec_set_name(sec->name, name);
+    sec->kind = kind;
+    sec->sh_name = 0;
+    sec->off = 0;
+    sec->len = 0;
+    sec->align = 0;
+    (*count)++;
+    return *count - 1;
+}
+
+static int shstr_append(char *buf, size_t cap, size_t *len, const char *name)
+{
+    size_t off = *len;
+    size_t n = strlen(name);
+    if (*len + n + 1 > cap)
+        return -1;
+    for (size_t i = 0; i < n; i++)
+        buf[*len + i] = name[i];
+    buf[*len + n] = 0;
+    *len += n + 1;
+    return (int)off;
+}
+
 static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
 {
-    // Locate main and emit the _start stub if present.
+    // Locate main / explicit entry attribute and emit the _start stub if needed.
     int main_fid = -1;
+    int entry_fid = -1;
     for (int i = 0; i < cc->nfuncs; i++) {
-        if (strcmp(cc->funcs[i].sym->name, "main") == 0 && cc->funcs[i].defined)
+        if (!cc->funcs[i].defined)
+            continue;
+        if (strcmp(cc->funcs[i].sym->name, "main") == 0)
             main_fid = i;
+        if (cc->funcs[i].sym->is_entry)
+            entry_fid = i;
     }
 
     uint64_t entry = 0;
     int first_fid = -1;
     for (int i = 0; i < cc->nfuncs; i++) {
-        if (cc->funcs[i].defined) {
-            if (first_fid < 0)
-                first_fid = i;
-            gen_function(cc, i);
-            if (cc->err)
-                return -1;
-        }
+        if (cc->funcs[i].defined && first_fid < 0)
+            first_fid = i;
     }
-
-    if (main_fid >= 0) {
-        entry = text_base + cc->code_len;
-        // call main
-        emit8(cc, 0xE8);
-        size_t call_off = cc->code_len;
-        emit32(cc, 0);
-        add_fixup(cc, 1, call_off, main_fid);
-        // End the user task via syscall set 0 / handler 7 (task_end_syscall),
-        // then spin if it somehow returns.
-        emit8(cc, 0x45); emit8(cc, 0x31); emit8(cc, 0xED); // xor r13d,r13d
-        emit8(cc, 0x41); emit8(cc, 0xBC); emit32(cc, 7);   // mov r12d,7
-        emit8(cc, 0x0F); emit8(cc, 0x05);                  // syscall
-        emit8(cc, 0xEB); emit8(cc, 0xFE);                  // jmp $
-    } else if (first_fid >= 0) {
-        entry = text_base + (uint64_t)cc->funcs[first_fid].code_off;
-    } else {
+    if (first_fid < 0) {
         cc_error(cc, 0, "no functions to compile");
         return -1;
     }
 
-    size_t text_len = cc->code_len;
-    uint64_t data_base = align_up(text_base + text_len, 4096);
+    // Group functions by requested section (default .text). .text is always
+    // emitted first and holds the _start stub when main is present.
+    elf_sec_t fsecs[16];
+    int nfsecs = 0;
+    if (elf_sec_add(fsecs, &nfsecs, 16, ".text", 1) < 0) {
+        cc_error(cc, 0, "too many function sections");
+        return -1;
+    }
+    for (int i = 0; i < cc->nfuncs; i++) {
+        if (!cc->funcs[i].defined)
+            continue;
+        const char *sec = cc->funcs[i].sym->section[0] != 0
+                              ? cc->funcs[i].sym->section : ".text";
+        if (elf_sec_add(fsecs, &nfsecs, 16, sec, 1) < 0) {
+            cc_error(cc, 0, "too many function sections");
+            return -1;
+        }
+    }
+    for (int s = 0; s < nfsecs; s++) {
+        size_t falign = 16;
+        for (int i = 0; i < cc->nfuncs; i++) {
+            if (!cc->funcs[i].defined)
+                continue;
+            const char *sec = cc->funcs[i].sym->section[0] != 0
+                                  ? cc->funcs[i].sym->section : ".text";
+            if (strcmp(sec, fsecs[s].name) != 0)
+                continue;
+            if (cc->funcs[i].sym->aligned > 0 &&
+                (size_t)cc->funcs[i].sym->aligned > falign)
+                falign = (size_t)cc->funcs[i].sym->aligned;
+        }
+        while ((text_base + cc->code_len) % falign != 0)
+            emit8(cc, 0x90); // NOP padding for section/function alignment
+        fsecs[s].align = falign;
+        fsecs[s].off = cc->code_len;
+        for (int i = 0; i < cc->nfuncs; i++) {
+            if (!cc->funcs[i].defined)
+                continue;
+            const char *sec = cc->funcs[i].sym->section[0] != 0
+                                  ? cc->funcs[i].sym->section : ".text";
+            if (strcmp(sec, fsecs[s].name) != 0)
+                continue;
+            if (cc->funcs[i].sym->aligned > 1) {
+                size_t fa = (size_t)cc->funcs[i].sym->aligned;
+                while ((text_base + cc->code_len) % fa != 0)
+                    emit8(cc, 0x90);
+            }
+            gen_function(cc, i);
+            if (cc->err)
+                return -1;
+        }
+        if (strcmp(fsecs[s].name, ".text") == 0 &&
+            entry_fid < 0 && main_fid >= 0) {
+            entry = text_base + cc->code_len;
+            // call main
+            emit8(cc, 0xE8);
+            size_t call_off = cc->code_len;
+            emit32(cc, 0);
+            add_fixup(cc, 1, call_off, main_fid);
+            // End the user task via syscall set 0 / handler 7 (task_end_syscall),
+            // then spin if it somehow returns.
+            emit8(cc, 0x45); emit8(cc, 0x31); emit8(cc, 0xED); // xor r13d,r13d
+            emit8(cc, 0x41); emit8(cc, 0xBC); emit32(cc, 7);   // mov r12d,7
+            emit8(cc, 0x0F); emit8(cc, 0x05);                  // syscall
+            emit8(cc, 0xEB); emit8(cc, 0xFE);                  // jmp $
+        }
+        fsecs[s].len = cc->code_len - fsecs[s].off;
+    }
 
-    // Layout globals: zero-initialized objects go to .bss (NOBITS) so large
-    // kernel arrays do not bloat the image.
-    size_t data_cursor = 0;
-    size_t bss_cursor = 0;
+    if (entry_fid >= 0) {
+        entry = text_base + (uint64_t)cc->funcs[entry_fid].code_off;
+    } else if (main_fid < 0) {
+        entry = text_base + (uint64_t)cc->funcs[first_fid].code_off;
+    }
+
+    size_t text_len = cc->code_len;
+    uint64_t data_base = 0;
+
+    // Group globals by requested section. Default zero-initialized objects go
+    // to .bss (NOBITS) so large kernel arrays do not bloat the image. A custom
+    // section that contains any initialized object becomes PROGBITS (data).
+    elf_sec_t dsecs[16];
+    elf_sec_t bsecs[16];
+    int ndsecs = 0, nbsecs = 0;
+    if (elf_sec_add(dsecs, &ndsecs, 16, ".data", 2) < 0 ||
+        elf_sec_add(bsecs, &nbsecs, 16, ".bss", 3) < 0) {
+        cc_error(cc, 0, "too many data sections");
+        return -1;
+    }
+    char cnames[16][64];
+    int chas[16];
+    int ncustom = 0;
+    memset(cnames, 0, sizeof(cnames));
+    memset(chas, 0, sizeof(chas));
+
     for (int i = 0; i < cc->nglobals; i++) {
         symbol_t *g = cc->globals[i];
         if (!g->defined) {
@@ -6046,28 +7269,200 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
             cc_error(cc, 0, "incomplete global array");
             return -1;
         }
-        size_t al = g->ty->align;
-        if (al < 1) al = 1;
-        if (g->init_kind == 0 && g->ginit == NULL) {
-            bss_cursor = align_up(bss_cursor, al);
-            g->data_off = (int)bss_cursor;
-            g->in_bss = 1;
-            bss_cursor += g->ty->size;
-        } else {
-            data_cursor = align_up(data_cursor, al);
-            g->data_off = (int)data_cursor;
+        size_t al = global_align(g);
+        if (g->is_percore) {
+            int has_pinit = (g->init_kind != 0 || g->ginit != NULL);
+            if (has_pinit &&
+                !(g->init_kind == 1 && g->init_val == 0 && g->ginit == NULL)) {
+                cc_error(cc, 0, "per-core global initializer must be zero");
+                return -1;
+            }
+            if (g->section[0] == 0)
+                elf_sec_set_name(g->section, ".percore");
+            cc->percore_cursor = align_up(cc->percore_cursor, al);
+            g->data_off = (int)cc->percore_cursor;
+            g->in_bss = 2;
+            cc->percore_cursor += g->ty->size;
+            continue;
+        }
+        int has_init = !(g->init_kind == 0 && g->ginit == NULL);
+        if (g->section[0] == 0) {
+            if (has_init)
+                elf_sec_set_name(g->section, ".data");
+            else
+                elf_sec_set_name(g->section, ".bss");
+        }
+        if (strcmp(g->section, ".data") == 0) {
             g->in_bss = 0;
-            data_cursor += g->ty->size;
+        } else if (strcmp(g->section, ".bss") == 0) {
+            if (has_init) {
+                cc_error(cc, 0, "initialized object cannot be placed in .bss");
+                return -1;
+            }
+            g->in_bss = 1;
+        } else {
+            int idx = -1;
+            for (int k = 0; k < ncustom; k++) {
+                if (strcmp(cnames[k], g->section) == 0) { idx = k; break; }
+            }
+            if (idx < 0) {
+                if (ncustom >= 16) {
+                    cc_error(cc, 0, "too many custom data sections");
+                    return -1;
+                }
+                idx = ncustom++;
+                elf_sec_set_name(cnames[idx], g->section);
+                chas[idx] = 0;
+            }
+            if (has_init)
+                chas[idx] = 1;
         }
     }
-    // Layout string literals.
+
+    for (int i = 0; i < cc->nglobals; i++) {
+        symbol_t *g = cc->globals[i];
+        if (g->is_percore)
+            continue;
+        if (strcmp(g->section, ".data") == 0 ||
+            strcmp(g->section, ".bss") == 0)
+            continue;
+        int idx = -1;
+        for (int k = 0; k < ncustom; k++) {
+            if (strcmp(cnames[k], g->section) == 0) { idx = k; break; }
+        }
+        int is_data = (idx >= 0 && chas[idx]) ? 1 : 0;
+        g->in_bss = is_data ? 0 : 1;
+        if (is_data) {
+            if (elf_sec_add(dsecs, &ndsecs, 16, g->section, 2) < 0) {
+                cc_error(cc, 0, "too many data sections");
+                return -1;
+            }
+        } else {
+            if (elf_sec_add(bsecs, &nbsecs, 16, g->section, 3) < 0) {
+                cc_error(cc, 0, "too many data sections");
+                return -1;
+            }
+        }
+    }
+
+    size_t data_cursor = 0;
+    size_t bss_cursor = 0;
+    size_t max_dalign = 16;
+    size_t max_balign = 16;
+    // Default .data section, followed by string literals, then custom data.
+    dsecs[0].align = 16;
+    for (int i = 0; i < cc->nglobals; i++) {
+        symbol_t *g = cc->globals[i];
+        if (g->is_percore || g->in_bss != 0)
+            continue;
+        if (strcmp(g->section, dsecs[0].name) != 0)
+            continue;
+        size_t al = global_align(g);
+        if (al > dsecs[0].align) dsecs[0].align = al;
+    }
+    if (dsecs[0].align > max_dalign) max_dalign = dsecs[0].align;
+    data_cursor = align_up(data_cursor, dsecs[0].align);
+    dsecs[0].off = data_cursor;
+    for (int i = 0; i < cc->nglobals; i++) {
+        symbol_t *g = cc->globals[i];
+        if (g->is_percore || g->in_bss != 0)
+            continue;
+        if (strcmp(g->section, dsecs[0].name) != 0)
+            continue;
+        data_cursor = align_up(data_cursor, global_align(g));
+        g->data_off = (int)data_cursor;
+        data_cursor += g->ty->size;
+    }
     for (int i = 0; i < cc->nstrings; i++) {
         cc->strings[i].off = (int)data_cursor;
         data_cursor += (size_t)cc->strings[i].len + 1;
     }
+    dsecs[0].len = data_cursor - dsecs[0].off;
+    for (int s = 1; s < ndsecs; s++) {
+        size_t salign = 1;
+        for (int i = 0; i < cc->nglobals; i++) {
+            symbol_t *g = cc->globals[i];
+            if (g->is_percore || g->in_bss != 0)
+                continue;
+            if (strcmp(g->section, dsecs[s].name) != 0)
+                continue;
+            size_t al = global_align(g);
+            if (al > salign) salign = al;
+        }
+        dsecs[s].align = salign;
+        if (salign > max_dalign) max_dalign = salign;
+        data_cursor = align_up(data_cursor, salign);
+        dsecs[s].off = data_cursor;
+        for (int i = 0; i < cc->nglobals; i++) {
+            symbol_t *g = cc->globals[i];
+            if (g->is_percore || g->in_bss != 0)
+                continue;
+            if (strcmp(g->section, dsecs[s].name) != 0)
+                continue;
+            data_cursor = align_up(data_cursor, global_align(g));
+            g->data_off = (int)data_cursor;
+            data_cursor += g->ty->size;
+        }
+        dsecs[s].len = data_cursor - dsecs[s].off;
+    }
+    // Default .bss section, then custom bss sections.
+    bsecs[0].align = 16;
+    for (int i = 0; i < cc->nglobals; i++) {
+        symbol_t *g = cc->globals[i];
+        if (g->is_percore || g->in_bss != 1)
+            continue;
+        if (strcmp(g->section, bsecs[0].name) != 0)
+            continue;
+        size_t al = global_align(g);
+        if (al > bsecs[0].align) bsecs[0].align = al;
+    }
+    if (bsecs[0].align > max_balign) max_balign = bsecs[0].align;
+    bss_cursor = align_up(bss_cursor, bsecs[0].align);
+    bsecs[0].off = bss_cursor;
+    for (int i = 0; i < cc->nglobals; i++) {
+        symbol_t *g = cc->globals[i];
+        if (g->is_percore || g->in_bss != 1)
+            continue;
+        if (strcmp(g->section, bsecs[0].name) != 0)
+            continue;
+        bss_cursor = align_up(bss_cursor, global_align(g));
+        g->data_off = (int)bss_cursor;
+        bss_cursor += g->ty->size;
+    }
+    bsecs[0].len = bss_cursor - bsecs[0].off;
+    for (int s = 1; s < nbsecs; s++) {
+        size_t salign = 1;
+        for (int i = 0; i < cc->nglobals; i++) {
+            symbol_t *g = cc->globals[i];
+            if (g->is_percore || g->in_bss != 1)
+                continue;
+            if (strcmp(g->section, bsecs[s].name) != 0)
+                continue;
+            size_t al = global_align(g);
+            if (al > salign) salign = al;
+        }
+        bsecs[s].align = salign;
+        if (salign > max_balign) max_balign = salign;
+        bss_cursor = align_up(bss_cursor, salign);
+        bsecs[s].off = bss_cursor;
+        for (int i = 0; i < cc->nglobals; i++) {
+            symbol_t *g = cc->globals[i];
+            if (g->is_percore || g->in_bss != 1)
+                continue;
+            if (strcmp(g->section, bsecs[s].name) != 0)
+                continue;
+            bss_cursor = align_up(bss_cursor, global_align(g));
+            g->data_off = (int)bss_cursor;
+            bss_cursor += g->ty->size;
+        }
+        bsecs[s].len = bss_cursor - bsecs[s].off;
+    }
     size_t data_len = data_cursor;
     size_t bss_len = bss_cursor;
-    uint64_t bss_base = align_up(data_base + data_len, 4096);
+    size_t data_base_align = max_dalign > 4096 ? max_dalign : 4096;
+    size_t bss_base_align = max_balign > 4096 ? max_balign : 4096;
+    data_base = align_up(text_base + text_len, data_base_align);
+    uint64_t bss_base = align_up(data_base + data_len, bss_base_align);
     size_t data_alloc = data_len ? data_len : 1;
     uint8_t *data = (uint8_t *)malloc(data_alloc);
     if (data == NULL) {
@@ -6188,6 +7583,13 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
             }
             uint64_t addr = text_base + (uint64_t)cc->funcs[f->id].code_off;
             write_le(p, addr, 8);
+        } else if (f->kind == 5) {
+            if (f->id < 0 || f->id >= cc->nglobals) {
+                cc_error(cc, 0, "bad per-core reference");
+                free(data);
+                return -1;
+            }
+            write_le(p, (uint64_t)cc->globals[f->id]->data_off, 8);
         }
     }
     for (int i = 0; i < cc->ndfixes; i++) {
@@ -6206,15 +7608,84 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
         write_le(data + f->off, addr, 8);
     }
 
-    // Build ELF file.
-    const char shstr[] = "\0.text\0.data\0.bss\0.shstrtab\0";
-    const size_t shstr_len = sizeof(shstr) - 1;
-    size_t text_off = 64;
-    size_t data_off = align_up(text_off + text_len, 16);
-    size_t bss_off = align_up(data_off + data_len, 16);
+    // Build ELF file with custom section headers.
+    elf_sec_t extra[48];
+    int nextra = 0;
+    for (int i = 1; i < nfsecs; i++) {
+        extra[nextra] = fsecs[i];
+        extra[nextra].kind = 1;
+        nextra++;
+    }
+    for (int i = 1; i < ndsecs; i++) {
+        extra[nextra] = dsecs[i];
+        extra[nextra].kind = 2;
+        nextra++;
+    }
+    for (int i = 1; i < nbsecs; i++) {
+        extra[nextra] = bsecs[i];
+        extra[nextra].kind = 3;
+        nextra++;
+    }
+
+    for (int i = 0; i < nextra; i++) {
+        if (strcmp(extra[i].name, ".text") == 0 ||
+            strcmp(extra[i].name, ".data") == 0 ||
+            strcmp(extra[i].name, ".bss") == 0) {
+            cc_error(cc, 0, "custom section name collides with a standard section");
+            free(data);
+            return -1;
+        }
+        for (int j = 0; j < i; j++) {
+            if (strcmp(extra[i].name, extra[j].name) == 0) {
+                cc_error(cc, 0, "duplicate custom section name");
+                free(data);
+                return -1;
+            }
+        }
+    }
+
+    char *shstr = (char *)arena_alloc(cc, 4096);
+    if (shstr == NULL) {
+        cc_error(cc, 0, "out of memory");
+        free(data);
+        return -1;
+    }
+    size_t shstr_len = 1;
+    shstr[0] = 0;
+    int sh_name_text = shstr_append(shstr, 4096, &shstr_len, ".text");
+    int sh_name_data = shstr_append(shstr, 4096, &shstr_len, ".data");
+    int sh_name_bss = shstr_append(shstr, 4096, &shstr_len, ".bss");
+    if (sh_name_text < 0 || sh_name_data < 0 || sh_name_bss < 0) {
+        cc_error(cc, 0, "section name table overflow");
+        free(data);
+        return -1;
+    }
+    for (int i = 0; i < nextra; i++) {
+        extra[i].sh_name = shstr_append(shstr, 4096, &shstr_len, extra[i].name);
+        if (extra[i].sh_name < 0) {
+            cc_error(cc, 0, "section name table overflow");
+            free(data);
+            return -1;
+        }
+    }
+    int sh_name_shstr = shstr_append(shstr, 4096, &shstr_len, ".shstrtab");
+    if (sh_name_shstr < 0) {
+        cc_error(cc, 0, "section name table overflow");
+        free(data);
+        return -1;
+    }
+
+    size_t shstrtab_index = 4 + (size_t)nextra;
+    size_t shnum = 5 + (size_t)nextra;
+    size_t max_falign = 16;
+    for (int i = 0; i < nfsecs; i++)
+        if (fsecs[i].align > max_falign) max_falign = fsecs[i].align;
+    size_t text_off = align_up(64, max_falign);
+    size_t data_off = align_up(text_off + text_len, max_dalign > 16 ? max_dalign : 16);
+    size_t bss_off = align_up(data_off + data_len, max_balign > 16 ? max_balign : 16);
     size_t shstr_off = bss_off;
     size_t shoff = align_up(shstr_off + shstr_len, 8);
-    size_t total = shoff + 5 * 64;
+    size_t total = shoff + shnum * 64;
 
     uint8_t *elf = (uint8_t *)malloc(total);
     if (elf == NULL) {
@@ -6240,8 +7711,8 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     write_le(elf + 54, 0, 2); // e_phentsize
     write_le(elf + 56, 0, 2); // e_phnum
     write_le(elf + 58, 64, 2); // e_shentsize
-    write_le(elf + 60, 5, 2); // e_shnum
-    write_le(elf + 62, 4, 2); // e_shstrndx
+    write_le(elf + 60, shnum, 2); // e_shnum
+    write_le(elf + 62, shstrtab_index, 2); // e_shstrndx
 
     if (text_len) memcpy(elf + text_off, cc->code, text_len);
     if (data_len) memcpy(elf + data_off, data, data_len);
@@ -6250,37 +7721,65 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     // Section headers
     uint8_t *sh = elf + shoff;
     // [1] .text
-    write_le(sh + 64 + 0, 1, 4); // sh_name ".text"
+    write_le(sh + 64 + 0, (uint64_t)sh_name_text, 4);
     write_le(sh + 64 + 4, SHT_PROGBITS, 4);
     write_le(sh + 64 + 8, SHF_ALLOC | SHF_EXECINSTR, 8);
-    write_le(sh + 64 + 16, text_base, 8);
-    write_le(sh + 64 + 24, text_off, 8);
-    write_le(sh + 64 + 32, text_len, 8);
-    write_le(sh + 64 + 48, 16, 8); // align
+    write_le(sh + 64 + 16, text_base + (uint64_t)fsecs[0].off, 8);
+    write_le(sh + 64 + 24, text_off + fsecs[0].off, 8);
+    write_le(sh + 64 + 32, fsecs[0].len, 8);
+    write_le(sh + 64 + 48, fsecs[0].align ? fsecs[0].align : 16, 8); // align
     // [2] .data
-    write_le(sh + 128 + 0, 7, 4); // ".data"
+    write_le(sh + 128 + 0, (uint64_t)sh_name_data, 4);
     write_le(sh + 128 + 4, SHT_PROGBITS, 4);
     write_le(sh + 128 + 8, SHF_ALLOC | SHF_WRITE, 8);
-    write_le(sh + 128 + 16, data_base, 8);
-    write_le(sh + 128 + 24, data_off, 8);
-    write_le(sh + 128 + 32, data_len, 8);
-    write_le(sh + 128 + 48, 16, 8);
+    write_le(sh + 128 + 16, data_base + (uint64_t)dsecs[0].off, 8);
+    write_le(sh + 128 + 24, data_off + dsecs[0].off, 8);
+    write_le(sh + 128 + 32, dsecs[0].len, 8);
+    write_le(sh + 128 + 48, dsecs[0].align ? dsecs[0].align : 16, 8);
     // [3] .bss (NOBITS; occupies no file bytes)
-    write_le(sh + 192 + 0, 13, 4); // ".bss"
+    write_le(sh + 192 + 0, (uint64_t)sh_name_bss, 4);
     write_le(sh + 192 + 4, SHT_NOBITS, 4);
     write_le(sh + 192 + 8, SHF_ALLOC | SHF_WRITE, 8);
-    write_le(sh + 192 + 16, bss_base, 8);
-    write_le(sh + 192 + 24, bss_off, 8);
-    write_le(sh + 192 + 32, bss_len, 8);
-    write_le(sh + 192 + 48, 16, 8);
-    // [4] .shstrtab
-    write_le(sh + 256 + 0, 18, 4);
-    write_le(sh + 256 + 4, SHT_STRTAB, 4);
-    write_le(sh + 256 + 8, 0, 8);
-    write_le(sh + 256 + 16, 0, 8);
-    write_le(sh + 256 + 24, shstr_off, 8);
-    write_le(sh + 256 + 32, shstr_len, 8);
-    write_le(sh + 256 + 48, 1, 8);
+    write_le(sh + 192 + 16, bss_base + (uint64_t)bsecs[0].off, 8);
+    write_le(sh + 192 + 24, bss_off + bsecs[0].off, 8);
+    write_le(sh + 192 + 32, bsecs[0].len, 8);
+    write_le(sh + 192 + 48, bsecs[0].align ? bsecs[0].align : 16, 8);
+    // Custom sections
+    for (int i = 0; i < nextra; i++) {
+        uint8_t *es = sh + (size_t)(4 + i) * 64;
+        uint64_t addr = 0, foff = 0, flags = SHF_ALLOC;
+        uint64_t stype = SHT_PROGBITS;
+        if (extra[i].kind == 1) {
+            flags |= SHF_EXECINSTR;
+            addr = text_base + (uint64_t)extra[i].off;
+            foff = text_off + extra[i].off;
+        } else if (extra[i].kind == 2) {
+            flags |= SHF_WRITE;
+            addr = data_base + (uint64_t)extra[i].off;
+            foff = data_off + extra[i].off;
+        } else {
+            flags |= SHF_WRITE;
+            stype = SHT_NOBITS;
+            addr = bss_base + (uint64_t)extra[i].off;
+            foff = bss_off + extra[i].off;
+        }
+        write_le(es + 0, (uint64_t)extra[i].sh_name, 4);
+        write_le(es + 4, stype, 4);
+        write_le(es + 8, flags, 8);
+        write_le(es + 16, addr, 8);
+        write_le(es + 24, foff, 8);
+        write_le(es + 32, extra[i].len, 8);
+        write_le(es + 48, extra[i].align ? extra[i].align : 16, 8);
+    }
+    // .shstrtab
+    uint8_t *ss = sh + shstrtab_index * 64;
+    write_le(ss + 0, (uint64_t)sh_name_shstr, 4);
+    write_le(ss + 4, SHT_STRTAB, 4);
+    write_le(ss + 8, 0, 8);
+    write_le(ss + 16, 0, 8);
+    write_le(ss + 24, shstr_off, 8);
+    write_le(ss + 32, shstr_len, 8);
+    write_le(ss + 48, 1, 8);
 
     // Populate result.
     out->elf = elf;
@@ -6292,6 +7791,7 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     out->data_len = data_len;
     out->bss_addr = bss_base;
     out->bss_len = bss_len;
+    out->percore_len = cc->percore_cursor;
 
     out->text = (uint8_t *)malloc(text_len ? text_len : 1);
     out->data = (uint8_t *)malloc(data_alloc);
@@ -6316,6 +7816,7 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
         cc_error(cc, 0, "out of memory");
         return -1;
     }
+    memset(out->syms, 0, nsyms * sizeof(tinycc_symbol_t));
     size_t si = 0;
     for (int i = 0; i < cc->nfuncs; i++) {
         func_t *fn = &cc->funcs[i];
@@ -6328,6 +7829,38 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
         out->syms[si].addr = text_base + (uint64_t)fn->code_off;
         out->syms[si].size = 0;
         out->syms[si].kind = 1;
+        symbol_t *fs = fn->sym;
+        out->syms[si].binding = fs->is_weak ? 1 : 0;
+        out->syms[si].visibility = fs->visibility;
+        int flags = 0;
+        if (fs->is_weak) flags |= TINYCC_SYM_WEAK;
+        if (fs->must_check) flags |= TINYCC_SYM_MUST_CHECK;
+        if (fs->naked) flags |= TINYCC_SYM_NAKED;
+        if (fs->interrupt) flags |= TINYCC_SYM_INTERRUPT;
+        if (fs->is_export) flags |= TINYCC_SYM_EXPORT;
+        if (fs->is_entry) flags |= TINYCC_SYM_ENTRY;
+        out->syms[si].flags = flags;
+        if (fs->section[0] != 0) {
+            int k = 0;
+            while (fs->section[k] != 0 && k < 31) {
+                out->syms[si].section[k] = fs->section[k];
+                k++;
+            }
+            out->syms[si].section[k] = 0;
+        } else {
+            int k = 0;
+            const char *d = ".text";
+            while (d[k] != 0 && k < 31) { out->syms[si].section[k] = d[k]; k++; }
+            out->syms[si].section[k] = 0;
+        }
+        if (fs->export_name[0] != 0) {
+            int k = 0;
+            while (fs->export_name[k] != 0 && k < 31) {
+                out->syms[si].export_name[k] = fs->export_name[k];
+                k++;
+            }
+            out->syms[si].export_name[k] = 0;
+        }
         si++;
     }
     for (int i = 0; i < cc->nglobals; i++) {
@@ -6338,9 +7871,40 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
         if (nm == NULL) { cc_error(cc, 0, "out of memory"); return -1; }
         for (int j = 0; j <= nl; j++) nm[j] = g->name[j];
         out->sym_names[si] = nm;
-        out->syms[si].addr = (g->in_bss ? bss_base : data_base) + (uint64_t)g->data_off;
+        if (g->in_bss == 2)
+            out->syms[si].addr = (uint64_t)g->data_off;
+        else
+            out->syms[si].addr = (g->in_bss ? bss_base : data_base) + (uint64_t)g->data_off;
         out->syms[si].size = g->ty->size;
         out->syms[si].kind = 2;
+        out->syms[si].binding = g->is_weak ? 1 : 0;
+        out->syms[si].visibility = g->visibility;
+        int flags = 0;
+        if (g->is_weak) flags |= TINYCC_SYM_WEAK;
+        if (g->is_export) flags |= TINYCC_SYM_EXPORT;
+        if (g->is_percore) flags |= TINYCC_SYM_PERCORE;
+        out->syms[si].flags = flags;
+        if (g->section[0] != 0) {
+            int k = 0;
+            while (g->section[k] != 0 && k < 31) {
+                out->syms[si].section[k] = g->section[k];
+                k++;
+            }
+            out->syms[si].section[k] = 0;
+        } else {
+            const char *d = g->is_percore ? ".percore" : (g->in_bss ? ".bss" : ".data");
+            int k = 0;
+            while (d[k] != 0 && k < 31) { out->syms[si].section[k] = d[k]; k++; }
+            out->syms[si].section[k] = 0;
+        }
+        if (g->export_name[0] != 0) {
+            int k = 0;
+            while (g->export_name[k] != 0 && k < 31) {
+                out->syms[si].export_name[k] = g->export_name[k];
+                k++;
+            }
+            out->syms[si].export_name[k] = 0;
+        }
         si++;
     }
     out->nsyms = si;
@@ -6426,6 +7990,12 @@ int tinycc_compile_ex(const char *src, uint64_t text_base,
     cc.include_fn = include_fn;
     cc.include_ctx = include_ctx;
     (void)define_macro(&cc, "__TINYC__", "1", 0);
+    (void)define_macro(&cc, "__ATOMIC_RELAXED", "0", 0);
+    (void)define_macro(&cc, "__ATOMIC_CONSUME", "1", 0);
+    (void)define_macro(&cc, "__ATOMIC_ACQUIRE", "2", 0);
+    (void)define_macro(&cc, "__ATOMIC_RELEASE", "3", 0);
+    (void)define_macro(&cc, "__ATOMIC_ACQ_REL", "4", 0);
+    (void)define_macro(&cc, "__ATOMIC_SEQ_CST", "5", 0);
 
     int rc = 0;
     if (preprocess_source(&cc) != 0) {

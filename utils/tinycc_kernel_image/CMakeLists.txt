@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 SET(TINYCC_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 SET(TINYCC_KERNEL_HEADER "${TINYCC_GEN_DIR}/tinycc_kernel_generated.h")
+FILE(GLOB_RECURSE TINYCC_KERNEL_DEPS
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../common/inc/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/inc/*.h")
 ADD_CUSTOM_COMMAND(
     OUTPUT "${TINYCC_KERNEL_HEADER}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${TINYCC_GEN_DIR}"
@@ -21,6 +24,7 @@ ADD_CUSTOM_COMMAND(
             "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/time.c"
             "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/boot.S"
             "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/trampoline.S"
+            ${TINYCC_KERNEL_DEPS}
     COMMENT "Generating TinyCC kernel amalgamation for host image tool"
 )
 ADD_CUSTOM_TARGET(tinycc_kernel_generated DEPENDS "${TINYCC_KERNEL_HEADER}")

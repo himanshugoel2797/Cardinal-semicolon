@@ -40,6 +40,7 @@ SCALAR_TYPES = {
     "i32": "int32_t",
     "i64": "int64_t",
     "bool": "bool",
+    "cap": "ipc_cap_t",
 }
 
 # C size/alignment for each generated scalar type (x86_64/aarch64 SysV layout).
@@ -53,7 +54,10 @@ SCALAR_LAYOUT = {
     "int32_t": (4, 4),
     "uint64_t": (8, 8),
     "int64_t": (8, 8),
+    "ipc_cap_t": (8, 8),
 }
+
+SHARED_BUF_LAYOUT = (16, 8)
 
 IPC_MAX_OPS = 256
 UINT32_MAX = 0xFFFFFFFF
@@ -104,10 +108,18 @@ RESERVED_IDENTIFIERS = frozenset(
         "CS_NOMAPPING", "CS_CONTINUE",
         # SysIPC/ipc.h types, constants and runtime API
         "ipc_cap_t", "ipc_handler_fn", "ipc_dispatch_entry_t",
-        "IPC_CAP_INVALID", "IPC_MAX_OPS", "IPC_MAX_NAME",
+        "ipc_shared_buf_t",
+        "IPC_CAP_INVALID", "IPC_CAP_QUALIFIER", "IPC_MUST_CHECK",
+        "IPC_MAX_OPS", "IPC_MAX_NAME",
         "ipc_endpoint_create", "ipc_endpoint_lookup", "ipc_call",
-        "ipc_cap_release", "ipc_live_endpoint_count",
+        "ipc_call_oneway", "ipc_cap_release", "ipc_live_endpoint_count",
         "ipc_current_task_cap_count",
+        # common/inc/types.h dialect macros/qualifiers and compiler macros
+        "MUST_CHECK", "INTERRUPT", "CARDINAL_EXPORT", "CARDINAL_ENTRY",
+        "PERCORE", "__user", "__kernel", "__shared", "__dma", "__mmio",
+        "__TINYC__", "__ATOMIC_RELAXED", "__ATOMIC_CONSUME",
+        "__ATOMIC_ACQUIRE", "__ATOMIC_RELEASE", "__ATOMIC_ACQ_REL",
+        "__ATOMIC_SEQ_CST",
     }
 )
 
@@ -130,6 +142,7 @@ class Field:
     name: str
     is_bytes: bool = False
     array_len: Optional[int] = None
+    is_shared: bool = False
     line: int = dataclass_field(default=0, compare=False, repr=False)
 
 
@@ -144,7 +157,9 @@ def _struct_size(fields: Tuple[Field, ...]) -> int:
     offset = 0
     max_align = 1
     for field in fields:
-        if field.is_bytes:
+        if field.is_shared:
+            size, align = SHARED_BUF_LAYOUT
+        elif field.is_bytes:
             size = field.array_len or 0
             align = 1
         else:
@@ -162,6 +177,7 @@ class Operation:
     name: str
     fields: Tuple[Field, ...]
     opcode: int
+    oneway: bool = False
 
     @property
     def in_fields(self) -> Tuple[Field, ...]:
@@ -242,8 +258,8 @@ class Parser:
 
     file      := interface EOF
     interface := 'interface' IDENT 'version' NUMBER '{' op+ '}'
-    op        := 'op' IDENT '(' field_list? ')' ';'
-    field     := direction (type IDENT | 'bytes' IDENT '[' NUMBER ']')
+    op        := 'op' IDENT '(' field_list? ')' 'oneway'? ';'
+    field     := direction ('shared')? (type IDENT | 'bytes' IDENT '[' NUMBER ']')
     direction := 'in' | 'out'
     """
 
@@ -402,6 +418,23 @@ class Parser:
 
         op_lower = op_name.lower()
         op_upper = op_name.upper()
+
+        self._expect_text("(")
+        fields: List[Field] = []
+        seen_fields = set()
+        if not (self._peek().kind == "punct" and self._peek().text == ")"):
+            fields.append(self._parse_field(op_name, seen_fields))
+            while self._peek().kind == "punct" and self._peek().text == ",":
+                self._next()
+                fields.append(self._parse_field(op_name, seen_fields))
+        self._expect_text(")")
+        oneway = False
+        oneway_tok = None
+        if self._peek().kind == "ident" and self._peek().text == "oneway":
+            oneway_tok = self._next()
+            oneway = True
+        self._expect_text(";")
+
         self._register_generated_symbol(
             f"{self._upper}_OP_{op_upper}",
             f"opcode macro for operation {op_name!r}",
@@ -412,11 +445,12 @@ class Parser:
             f"request struct for operation {op_name!r}",
             name_tok,
         )
-        self._register_generated_symbol(
-            f"{self._prefix}_{op_lower}_rep_t",
-            f"reply struct for operation {op_name!r}",
-            name_tok,
-        )
+        if not oneway:
+            self._register_generated_symbol(
+                f"{self._prefix}_{op_lower}_rep_t",
+                f"reply struct for operation {op_name!r}",
+                name_tok,
+            )
         self._register_generated_symbol(
             f"{self._prefix}_{op_lower}_handler_t",
             f"handler typedef for operation {op_name!r}",
@@ -438,19 +472,13 @@ class Parser:
             name_tok,
         )
 
-        self._expect_text("(")
-        fields: List[Field] = []
-        seen_fields = set()
-        if not (self._peek().kind == "punct" and self._peek().text == ")"):
-            fields.append(self._parse_field(op_name, seen_fields))
-            while self._peek().kind == "punct" and self._peek().text == ",":
-                self._next()
-                fields.append(self._parse_field(op_name, seen_fields))
-        self._expect_text(")")
-        self._expect_text(";")
-
         in_fields = tuple(f for f in fields if f.direction == "in")
         out_fields = tuple(f for f in fields if f.direction == "out")
+        if oneway and out_fields:
+            raise self._error(
+                f"oneway operation {op_name!r} cannot have out fields",
+                oneway_tok or name_tok,
+            )
         if _struct_size(in_fields) > UINT32_MAX:
             raise self._error(
                 f"operation {op_name!r} request size does not fit in uint32_t",
@@ -462,7 +490,8 @@ class Parser:
                 name_tok,
             )
 
-        return Operation(name=op_name, fields=tuple(fields), opcode=opcode)
+        return Operation(name=op_name, fields=tuple(fields), opcode=opcode,
+                         oneway=oneway)
 
     def _check_field_name(
         self, name_tok: Token, op_name: str, seen_fields: set
@@ -488,7 +517,17 @@ class Parser:
         self._next()
         direction = dir_tok.text
 
+        is_shared = False
+        if self._peek().kind == "ident" and self._peek().text == "shared":
+            self._next()
+            is_shared = True
+
         type_tok = self._expect_kind("ident", "field type or 'bytes'")
+        if is_shared and type_tok.text != "bytes":
+            raise self._error(
+                f"'shared' is only supported on bytes fields, not {type_tok.text!r}",
+                type_tok,
+            )
         if type_tok.text == "bytes":
             name_tok = self._expect_identifier("field name")
             self._check_field_name(name_tok, op_name, seen_fields)
@@ -497,6 +536,15 @@ class Parser:
             if length < 1:
                 raise self._error("byte array length must be >= 1", len_tok)
             self._expect_text("]")
+            if is_shared:
+                return Field(
+                    direction=direction,
+                    c_type="ipc_shared_buf_t",
+                    name=name_tok.text,
+                    array_len=length,
+                    is_shared=True,
+                    line=name_tok.line,
+                )
             return Field(
                 direction=direction,
                 c_type="uint8_t",
@@ -552,6 +600,8 @@ def _struct_name(prefix: str, op: Operation, kind: str) -> str:
 
 
 def _field_decl(field: Field) -> str:
+    if field.is_shared:
+        return f"    {field.c_type} {field.name};"
     if field.is_bytes:
         return f"    {field.c_type} {field.name}[{field.array_len}];"
     return f"    {field.c_type} {field.name};"
@@ -608,22 +658,38 @@ def generate_header(interface: Interface) -> str:
 
         lines.extend(_emit_struct(prefix, op, "req", op.in_fields))
         lines.append("")
-        lines.extend(_emit_struct(prefix, op, "rep", op.out_fields))
-        lines.append("")
+        if not op.oneway:
+            lines.extend(_emit_struct(prefix, op, "rep", op.out_fields))
+            lines.append("")
 
-        lines.append(
-            f"cs_error {prefix}_handle_{op_lower}(void *ctx, "
-            f"const {req_t} *req, {rep_t} *rep);"
-        )
-        lines.append(
-            f"typedef cs_error (*{prefix}_{op_lower}_handler_t)(void *ctx, "
-            f"const {req_t} *req, {rep_t} *rep);"
-        )
-        lines.append("")
-        lines.append(
-            f"cs_error {prefix}_{op_lower}(ipc_cap_t cap, "
-            f"const {req_t} *req, {rep_t} *rep);"
-        )
+        if op.oneway:
+            lines.append(
+                f"cs_error {prefix}_handle_{op_lower}(void *ctx, "
+                f"const {req_t} *req);"
+            )
+            lines.append(
+                f"typedef cs_error (*{prefix}_{op_lower}_handler_t)(void *ctx, "
+                f"const {req_t} *req);"
+            )
+            lines.append("")
+            lines.append(
+                f"IPC_MUST_CHECK cs_error {prefix}_{op_lower}(ipc_cap_t cap, "
+                f"const {req_t} *req);"
+            )
+        else:
+            lines.append(
+                f"cs_error {prefix}_handle_{op_lower}(void *ctx, "
+                f"const {req_t} *req, {rep_t} *rep);"
+            )
+            lines.append(
+                f"typedef cs_error (*{prefix}_{op_lower}_handler_t)(void *ctx, "
+                f"const {req_t} *req, {rep_t} *rep);"
+            )
+            lines.append("")
+            lines.append(
+                f"IPC_MUST_CHECK cs_error {prefix}_{op_lower}(ipc_cap_t cap, "
+                f"const {req_t} *req, {rep_t} *rep);"
+            )
         lines.append("")
 
     lines.append(f"extern const ipc_dispatch_entry_t {prefix}_dispatch[];")
@@ -646,6 +712,22 @@ def generate_source(interface: Interface, header_basename: str) -> str:
     lines.append(f'#include "{header_basename}"')
     lines.append("")
 
+    def _shared_checks(fields, expr_prefix, indent):
+        checks = []
+        for field in fields:
+            if not field.is_shared:
+                continue
+            max_len = field.array_len
+            ref = f"{expr_prefix}->{field.name}"
+            checks.append(
+                f"{indent}if ({ref}.len > {ref}.max_len || "
+                f"{ref}.len > {max_len}u || {ref}.max_len > {max_len}u || "
+                f"({ref}.len > 0 && {ref}.cap == IPC_CAP_INVALID)) {{"
+            )
+            checks.append(f"{indent}    return CS_INVALIDARG;")
+            checks.append(f"{indent}}}")
+        return checks
+
     # Client stubs.
     for op in interface.operations:
         op_lower = op.name.lower()
@@ -654,17 +736,43 @@ def generate_source(interface: Interface, header_basename: str) -> str:
         rep_t = _struct_name(prefix, op, "rep")
         fn = f"{prefix}_{op_lower}"
 
-        lines.append(
-            f"cs_error {fn}(ipc_cap_t cap, const {req_t} *req, {rep_t} *rep) {{"
-        )
-        lines.append("    if (req == NULL || rep == NULL) {")
-        lines.append("        return CS_INVALIDARG;")
-        lines.append("    }")
-        lines.append(
-            f"    return ipc_call(cap, {upper}_OP_{op_upper}, req, "
-            f"(uint32_t)sizeof(*req), rep, (uint32_t)sizeof(*rep));"
-        )
-        lines.append("}")
+        if op.oneway:
+            lines.append(
+                f"cs_error {fn}(ipc_cap_t cap, const {req_t} *req) {{"
+            )
+            lines.append("    if (req == NULL) {")
+            lines.append("        return CS_INVALIDARG;")
+            lines.append("    }")
+            lines.extend(_shared_checks(op.in_fields, "req", "    "))
+            lines.append(
+                f"    return ipc_call_oneway(cap, {upper}_OP_{op_upper}, req, "
+                f"(uint32_t)sizeof(*req));"
+            )
+            lines.append("}")
+        else:
+            lines.append(
+                f"cs_error {fn}(ipc_cap_t cap, const {req_t} *req, {rep_t} *rep) {{"
+            )
+            lines.append("    if (req == NULL || rep == NULL) {")
+            lines.append("        return CS_INVALIDARG;")
+            lines.append("    }")
+            lines.extend(_shared_checks(op.in_fields, "req", "    "))
+            out_shared = _shared_checks(op.out_fields, "rep", "    ")
+            if out_shared:
+                lines.append(
+                    f"    cs_error _err = ipc_call(cap, {upper}_OP_{op_upper}, req, "
+                    f"(uint32_t)sizeof(*req), rep, (uint32_t)sizeof(*rep));"
+                )
+                lines.append("    if (_err == CS_OK) {")
+                lines.extend(_shared_checks(op.out_fields, "rep", "        "))
+                lines.append("    }")
+                lines.append("    return _err;")
+            else:
+                lines.append(
+                    f"    return ipc_call(cap, {upper}_OP_{op_upper}, req, "
+                    f"(uint32_t)sizeof(*req), rep, (uint32_t)sizeof(*rep));"
+                )
+            lines.append("}")
         lines.append("")
 
     # Dispatch wrappers. These adapt the generic IPC handler ABI to the typed
@@ -679,20 +787,54 @@ def generate_source(interface: Interface, header_basename: str) -> str:
             f"static cs_error {wrapper}(void *ctx, const void *req, "
             f"uint32_t req_len, void *rep, uint32_t rep_len) {{"
         )
-        lines.append("    if (req == NULL || rep == NULL) {")
-        lines.append("        return CS_INVALIDARG;")
-        lines.append("    }")
-        lines.append(
-            f"    if (req_len != (uint32_t)sizeof({req_t}) || "
-            f"rep_len != (uint32_t)sizeof({rep_t})) {{"
-        )
-        lines.append("        return CS_INVALIDARG;")
-        lines.append("    }")
-        lines.append(
-            f"    return {prefix}_handle_{op_lower}(ctx, "
-            f"(const {req_t} *)req, ({rep_t} *)rep);"
-        )
-        lines.append("}")
+        if op.oneway:
+            lines.append("    (void)rep;")
+            lines.append("    if (req == NULL) {")
+            lines.append("        return CS_INVALIDARG;")
+            lines.append("    }")
+            lines.append(
+                f"    if (req_len != (uint32_t)sizeof({req_t}) || rep_len != 0) {{"
+            )
+            lines.append("        return CS_INVALIDARG;")
+            lines.append("    }")
+            lines.extend(_shared_checks(
+                op.in_fields, f"((const {req_t} *)req)", "    "))
+            lines.append(
+                f"    return {prefix}_handle_{op_lower}(ctx, "
+                f"(const {req_t} *)req);"
+            )
+            lines.append("}")
+        else:
+            lines.append("    if (req == NULL || rep == NULL) {")
+            lines.append("        return CS_INVALIDARG;")
+            lines.append("    }")
+            lines.append(
+                f"    if (req_len != (uint32_t)sizeof({req_t}) || "
+                f"rep_len != (uint32_t)sizeof({rep_t})) {{"
+            )
+            lines.append("        return CS_INVALIDARG;")
+            lines.append("    }")
+            in_shared = _shared_checks(
+                op.in_fields, f"((const {req_t} *)req)", "    ")
+            out_shared = _shared_checks(
+                op.out_fields, f"(({rep_t} *)rep)", "    ")
+            lines.extend(in_shared)
+            if out_shared:
+                lines.append(
+                    f"    cs_error _err = {prefix}_handle_{op_lower}(ctx, "
+                    f"(const {req_t} *)req, ({rep_t} *)rep);"
+                )
+                lines.append("    if (_err == CS_OK) {")
+                lines.extend(_shared_checks(
+                    op.out_fields, f"(({rep_t} *)rep)", "        "))
+                lines.append("    }")
+                lines.append("    return _err;")
+            else:
+                lines.append(
+                    f"    return {prefix}_handle_{op_lower}(ctx, "
+                    f"(const {req_t} *)req, ({rep_t} *)rep);"
+                )
+            lines.append("}")
         lines.append("")
 
     # Dispatch table, in opcode order.
@@ -705,7 +847,11 @@ def generate_source(interface: Interface, header_basename: str) -> str:
         lines.append("    {")
         lines.append(f"        .op = {upper}_OP_{op_upper},")
         lines.append(f"        .req_size = (uint32_t)sizeof({req_t}),")
-        lines.append(f"        .rep_size = (uint32_t)sizeof({rep_t}),")
+        if op.oneway:
+            lines.append("        .rep_size = 0,")
+            lines.append("        .oneway = 1,")
+        else:
+            lines.append(f"        .rep_size = (uint32_t)sizeof({rep_t}),")
         lines.append(f"        .handler = {prefix}_wrap_{op_lower},")
         lines.append("    },")
     lines.append("};")

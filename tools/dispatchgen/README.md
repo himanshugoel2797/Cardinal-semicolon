@@ -5,11 +5,13 @@ Host-side C code generator for Cardinal microkernel IPC interfaces.
 `dispatchgen.py` reads a small, strict interface definition language (IDL)
 file and emits a C header and source file containing:
 
-- request/reply structs for every operation,
+- request/reply structs for every operation (oneway operations have no reply
+  struct),
 - opcode macros (`1..N`, in declaration order),
-- a dispatch-table type entry list (`ipc_dispatch_entry_t`) with
-  size-checking wrappers around the server handlers,
-- client stub functions that forward to `ipc_call()`.
+- a dispatch-table entry list (`ipc_dispatch_entry_t`) with size/bounds
+  checking wrappers around the server handlers,
+- `MUST_CHECK` client stub functions that forward to `ipc_call()` or
+  `ipc_call_oneway()`.
 
 The generator uses only the Python 3 standard library and produces
 deterministic output (no timestamps, no machine-specific paths).
@@ -41,11 +43,12 @@ The grammar is intentionally small and strict:
 ```text
 file      := interface EOF
 interface := 'interface' IDENT 'version' NUMBER '{' op+ '}'
-op        := 'op' IDENT '(' field_list? ')' ';'
-field     := direction (type IDENT | 'bytes' IDENT '[' NUMBER ']')
+op        := 'op' IDENT '(' field_list? ')' 'oneway'? ';'
+field     := direction 'shared'? (type IDENT | 'bytes' IDENT '[' NUMBER ']')
 field_list:= field (',' field)*
 direction := 'in' | 'out'
-type      := 'u8' | 'u16' | 'u32' | 'u64' | 'i8' | 'i16' | 'i32' | 'i64' | 'bool'
+type      := 'u8' | 'u16' | 'u32' | 'u64' | 'i8' | 'i16' | 'i32' | 'i64'
+           | 'bool' | 'cap'
 ```
 
 - `#` starts a comment that runs to the end of the line. Blank lines are
@@ -57,6 +60,16 @@ type      := 'u8' | 'u16' | 'u32' | 'u64' | 'i8' | 'i16' | 'i32' | 'i64' | 'bool
   symbols lowercase them).
 - Field names must be unique within an operation, across both `in` and `out`.
 - `bytes` fields must have an explicit array length of at least `1`.
+- `cap` fields map to `ipc_cap_t` and are opaque capability handles (type
+  checked by TinyCC; plain 64-bit values on host Clang).
+- `shared bytes name[N]` maps to `ipc_shared_buf_t { cap, len, max_len }`.
+  Generated stubs and wrappers reject `len > max_len`, lengths above `N`, and
+  non-empty buffers with `IPC_CAP_INVALID`; both request and reply shared
+  buffers are validated.
+- `oneway` operations cannot have `out` fields; they generate a request-only
+  handler/client signature and dispatch entries with `rep_size = 0` and
+  `oneway = 1`. The current in-kernel runtime still executes the handler
+  synchronously and returns its `cs_error`.
 - Names must be valid C identifiers and must not be C keywords.
 - An operation may have no fields (`op ping();`).
 - Whitespace (including newlines) is free-form between tokens.
@@ -85,12 +98,15 @@ interface blk version 2 {
 | `i32`    | `int32_t`       |
 | `i64`     | `int64_t`       |
 | `bool`   | `bool`          |
+| `cap`    | `ipc_cap_t`     |
 | `bytes name[N]` | `uint8_t name[N]` |
+| `shared bytes name[N]` | `ipc_shared_buf_t name` |
 
 `in` fields become fields of the `_req_t` struct; `out` fields become fields
 of the `_rep_t` struct, both in declaration order. If an operation has no `in`
 fields (or no `out` fields), the corresponding struct contains a single
-`uint8_t reserved;` member so the C struct is never empty.
+`uint8_t reserved;` member so the C struct is never empty. Oneway operations
+do not generate a `_rep_t` struct or reply pointer parameter.
 
 ## Generated API
 
@@ -138,10 +154,18 @@ functions/structs and uppercased for macros.
   typedef cs_error (*blk_read_handler_t)(void *ctx, const blk_read_req_t *req, blk_read_rep_t *rep);
   ```
 
-- Client stub declaration:
+- Client stub declaration (`IPC_MUST_CHECK` comes from `SysIPC/ipc.h`):
 
   ```c
-  cs_error blk_read(ipc_cap_t cap, const blk_read_req_t *req, blk_read_rep_t *rep);
+  IPC_MUST_CHECK cs_error blk_read(ipc_cap_t cap, const blk_read_req_t *req, blk_read_rep_t *rep);
+  ```
+
+  For a oneway op `notify(in u32 v) oneway;`:
+
+  ```c
+  cs_error blk_handle_notify(void *ctx, const blk_notify_req_t *req);
+  typedef cs_error (*blk_notify_handler_t)(void *ctx, const blk_notify_req_t *req);
+  IPC_MUST_CHECK cs_error blk_notify(ipc_cap_t cap, const blk_notify_req_t *req);
   ```
 
 - Dispatch table declaration:
@@ -152,13 +176,17 @@ functions/structs and uppercased for macros.
 
 ### Source (`--source`)
 
-- Client stub: returns `CS_INVALIDARG` if `req` or `rep` is `NULL`,
-  otherwise calls
-  `ipc_call(cap, <OPCODE>, req, sizeof(*req), rep, sizeof(*rep))`.
-- Static dispatch wrapper `<lower>_wrap_<op>`: rejects `NULL` pointers and
+- Client stub: returns `CS_INVALIDARG` if `req` or `rep` is `NULL` or a
+  shared-buffer field fails its bounds check, otherwise calls
+  `ipc_call(cap, <OPCODE>, req, sizeof(*req), rep, sizeof(*rep))` (or
+  `ipc_call_oneway(cap, <OPCODE>, req, sizeof(*req))` for oneway) and
+  validates any out shared-buffer fields before returning `CS_OK`.
+- Static dispatch wrapper `<lower>_wrap_<op>`: rejects `NULL` pointers,
   requests/replies whose lengths do not exactly match `sizeof(<req_t>)` /
-  `sizeof(<rep_t>)` with `CS_INVALIDARG`, then forwards to
-  `<lower>_handle_<op>(ctx, ...)`.
+  `sizeof(<rep_t>)` (or `rep_len != 0` for oneway), and invalid shared-buffer
+  fields with `CS_INVALIDARG`, then forwards to
+  `<lower>_handle_<op>(ctx, ...)`. Out shared-buffer fields are validated
+  after a `CS_OK` handler return.
 - Dispatch table `<lower>_dispatch[]` with one entry per operation in opcode
   order:
 
@@ -170,6 +198,7 @@ functions/structs and uppercased for macros.
           .rep_size = (uint32_t)sizeof(blk_read_rep_t),
           .handler = blk_wrap_read,
       },
+      /* oneway: .rep_size = 0, .oneway = 1, */
       ...
   };
   ```
@@ -179,7 +208,21 @@ functions/structs and uppercased for macros.
 `"SysIPC/ipc.h"` is assumed to provide:
 
 ```c
-typedef uint64_t ipc_cap_t;
+#ifdef __TINYC__
+#define IPC_CAP_QUALIFIER __cap
+#define IPC_MUST_CHECK __attribute__((must_check))
+#else
+#define IPC_CAP_QUALIFIER
+#define IPC_MUST_CHECK __attribute__((warn_unused_result))
+#endif
+typedef IPC_CAP_QUALIFIER uint64_t ipc_cap_t;
+#define IPC_CAP_INVALID ((ipc_cap_t)0)
+
+typedef struct {
+    ipc_cap_t cap;
+    uint32_t len;
+    uint32_t max_len;
+} ipc_shared_buf_t;
 
 typedef cs_error (*ipc_handler_fn)(void *ctx, const void *req, uint32_t req_len,
                                    void *rep, uint32_t rep_len);
@@ -189,10 +232,13 @@ typedef struct {
     uint32_t req_size;
     uint32_t rep_size;
     ipc_handler_fn handler;
+    uint32_t oneway;
 } ipc_dispatch_entry_t;
 
-cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req, uint32_t req_len,
-                  void *rep, uint32_t rep_len);
+IPC_MUST_CHECK cs_error ipc_call(ipc_cap_t cap, uint32_t op, const void *req,
+                                 uint32_t req_len, void *rep, uint32_t rep_len);
+IPC_MUST_CHECK cs_error ipc_call_oneway(ipc_cap_t cap, uint32_t op,
+                                        const void *req, uint32_t req_len);
 ```
 
 ## Tests
