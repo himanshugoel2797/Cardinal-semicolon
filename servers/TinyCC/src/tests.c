@@ -691,6 +691,24 @@ static void test_forward_structs(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 10);
 }
 
+static void test_unions(test_ctx_t *ctx)
+{
+    const char *src =
+        "union U { int i; char c[4]; };\n"
+        "union U gu = { .i = 0x01020304 };\n"
+        "int main() {\n"
+        "  union U u;\n"
+        "  u.i = 0x01020304;\n"
+        "  int s = 0;\n"
+        "  for (int k = 0; k < 4; k++) s += u.c[k];\n"
+        "  return s + gu.c[0] + sizeof(union U);\n"
+        "}\n";
+    // little-endian bytes 4+3+2+1 = 10, global c[0]=4, size=4 => 18
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 18);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -800,6 +818,7 @@ void tinycc_register_tests(void)
         {"designated_initializers", test_designated_initializers, TEST_RUN_INLINE},
         {"qualifiers_attributes", test_qualifiers_attributes, TEST_RUN_INLINE},
         {"forward_structs", test_forward_structs, TEST_RUN_INLINE},
+        {"unions", test_unions, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };

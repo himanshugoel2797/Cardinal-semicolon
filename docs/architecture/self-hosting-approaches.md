@@ -27,16 +27,16 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,760 lines C (`servers/TinyCC/src/tinycc.c`) | 129.9 KiB | Parses a practical C subset (structs/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 23 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,760 lines C (`servers/TinyCC/src/tinycc.c`) | 130.4 KiB | Parses a practical C subset (structs/unions/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 24 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
-| C. Extensible Forth runtime | `Forth.celf` | 790 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.4 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, memory, `."` string output, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
+| C. Extensible Forth runtime | `Forth.celf` | 800 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~8,000 lines of C and
-~187 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~8,005 lines of C and
+~188 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **182 tests, 0 failed** under KVM and TCG.
+the suite is **183 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -103,7 +103,7 @@ globals.
 
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases (23) compile on-device and execute the emitted native
+`TinyCC.*` SysTest cases (24) compile on-device and execute the emitted native
 code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
@@ -153,6 +153,8 @@ code:
   `_Alignas` -> 60.
 - `forward_structs`: forward-declared mutually-referential structs through
   pointers -> 10.
+- `unions`: union member overlap, byte-array aliasing, global designated union
+  initializer and `sizeof(union)` -> 18.
 - `user_task_executes_compiled_elf`: compiles a prime-summation program
   (structs, loops, recursion-free helpers, switch, global pointer, `__syscall`)
   on-device, maps a result page into a fresh `task_permissions_none` address
@@ -272,7 +274,7 @@ a threaded-code colon compiler:
   memory (`@ ! +! c@ c!`), output (`emit . .s cr space`), return stack, and data
   space (`here , allot`).
 - Interpreter and colon compiler: `: ... ;`, `variable`, `create`, `constant`,
-  numbers (decimal/hex/negative), `\` and `( ... )` comments.
+  `words`, numbers (decimal/hex/negative), `\` and `( ... )` comments.
 - Compile-time control words: `if`/`else`/`then`, `begin`/`until`/`again`,
   `begin`/`while`/`repeat`, with unmatched-structure detection.
 - Recursion, runtime bounds checks, and clean error reporting.
@@ -292,7 +294,7 @@ a threaded-code colon compiler:
 - colon definitions and recursion (`square`, recursive `fact(6)` -> 720)
 - `begin/until`, `begin/while/repeat` loops
 - variables, `create`/`,` data fields, constants, memory, `emit`/`cr`, `.s`,
-  `." ..."` string output
+  `." ..."` string output, `words`
 - errors: divide-by-zero, undefined words, unmatched control structures
 - interactive REPL over QEMU's Unix-socket serial link (`cardinal.forth` ISO,
   `scripts/run-forth-qemu.py`): arithmetic (`20`), colon words (`49`),
@@ -397,5 +399,5 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 182 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 183 tests, 0 failed ============`.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.

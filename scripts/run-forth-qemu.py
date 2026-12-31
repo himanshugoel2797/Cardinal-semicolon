@@ -80,6 +80,7 @@ try:
         (b"variable x 42 x ! x @ .\n", b"42 "),
         (b"65 emit 66 emit cr\n", b"AB"),
         (b": greet .\" hello-forth\" ; greet\n", b"hello-forth"),
+        (b"words\n", b"dup"),
         (b"1 0 /\n", b"error"),
     ]
     ok = True

@@ -182,6 +182,16 @@ static int bi_tor(forth_t *f) { int64_t a; if (pop(f, &a)) return -1; if (f->rsp
 static int bi_fromr(forth_t *f) { if (f->rsp <= 0) return fail(f, "return stack underflow"); return push(f, f->rstack[--f->rsp]); }
 static int bi_rfetch(forth_t *f) { if (f->rsp <= 0) return fail(f, "return stack underflow"); return push(f, f->rstack[f->rsp - 1]); }
 
+static int bi_words(forth_t *f)
+{
+    for (int i = 0; i < f->nwords; i++) {
+        for (const char *p = f->words[i].name; *p != 0; p++)
+            out_char(f, *p);
+        out_char(f, ' ');
+    }
+    return 0;
+}
+
 static int bi_here(forth_t *f) { return push(f, f->here); }
 static int bi_comma(forth_t *f) { int64_t v; if (pop(f, &v)) return -1; if (f->here >= DATA_CELLS) return fail(f, "data space full"); f->data[f->here++] = v; return 0; }
 static int bi_allot(forth_t *f) { int64_t n; if (pop(f, &n)) return -1; if (n < 0 || f->here + n > DATA_CELLS) return fail(f, "data space overflow"); for (int64_t i = 0; i < n; i++) f->data[f->here + i] = 0; f->here += (int)n; return 0; }
@@ -627,7 +637,7 @@ static const struct {
     {"emit", bi_emit}, {".", bi_dot}, {".s", bi_dots}, {"cr", bi_cr},
     {"space", bi_space},
     {">r", bi_tor}, {"r>", bi_fromr}, {"r@", bi_rfetch},
-    {"here", bi_here}, {",", bi_comma}, {"allot", bi_allot},
+    {"here", bi_here}, {",", bi_comma}, {"allot", bi_allot}, {"words", bi_words},
 };
 
 forth_t *forth_create(void)
