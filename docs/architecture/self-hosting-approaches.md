@@ -27,12 +27,12 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,725 lines C (`servers/TinyCC/src/tinycc.c`) | 130.6 KiB | Parses a practical C subset (structs/unions/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 24 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,766 lines C (`servers/TinyCC/src/tinycc.c`) | 131.7 KiB | Parses a practical C subset (structs/unions/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 24 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 800 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~7,970 lines of C and
-~188 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~8,010 lines of C and
+~189 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
@@ -72,10 +72,10 @@ assembler, no linker, no external headers, and no libc dependency**:
   `#define`/`#undef` (up to 8 params, nested expansion),
   conditional `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif` with a full
   `#if` expression evaluator (`defined()`, arithmetic/bitwise/comparison/logical
-  operators, parentheses, ternary), `#error`/`#warning`/`#pragma`, and `#include`
-  handled during preprocessing via a host/module-supplied resolver callback
-  (`tinycc_compile_ex`), sharing macros/conditionals and skipping includes in
-  inactive branches.
+  operators, parentheses, ternary), `#error`/`#warning`/`#pragma` (incl.
+  `#pragma once`), and `#include` handled during preprocessing via a
+  host/module-supplied resolver callback (`tinycc_compile_ex`), sharing
+  macros/conditionals and skipping includes in inactive branches.
 - `_Static_assert`/`static_assert` and forward struct declarations
   (`struct B;` before pointers to it / later completion).
 - `goto`/labels with per-function resolution and undefined-label errors.
@@ -138,7 +138,8 @@ code:
 - `includes`: virtual `#include "..."`/`<...>` resolver callback with nested
   include, macro sharing across headers and execution of the resulting program
   (-> 16), inactive-branch includes skipped (`#if 0 #include "missing"`), active
-  conditional include (`-> 10`), plus missing-include error.
+  conditional include (`-> 10`), `#pragma once` include guard, plus
+  missing-include error.
 - `unsigned_semantics`: unsigned compare/div/mod/right-shift, zero-extension of
   `unsigned char`/`int` casts and loads -> 31.
 - `short_types`: 16-bit signed/unsigned loads/stores/casts and `sizeof(short)` -> 31.

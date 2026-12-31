@@ -34,6 +34,11 @@ typedef struct macro {
     struct macro *next;
 } macro_t;
 
+typedef struct once_file {
+    char *name;
+    struct once_file *next;
+} once_file_t;
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -333,6 +338,7 @@ struct cc {
 
     tinycc_include_fn include_fn;
     void *include_ctx;
+    once_file_t *once_files;
 
     // codegen state
     int epilogue_label;
@@ -1031,9 +1037,30 @@ static int pp_eval_expr(cc_t *cc, const char *s, int64_t *out)
     return 0;
 }
 
+static int is_once_file(cc_t *cc, const char *name)
+{
+    for (once_file_t *f = cc->once_files; f != NULL; f = f->next)
+        if (strcmp(f->name, name) == 0)
+            return 1;
+    return 0;
+}
+
+static void mark_once_file(cc_t *cc, const char *name)
+{
+    if (is_once_file(cc, name))
+        return;
+    once_file_t *f = (once_file_t *)arena_alloc(cc, sizeof(once_file_t));
+    if (f == NULL)
+        return;
+    f->name = arena_strndup(cc, name, (int)strlen(name));
+    f->next = cc->once_files;
+    cc->once_files = f;
+}
+
 static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                            pp_cond_t *cond_stack, int *cond_sp,
-                           int *block_comment, int *line_no, int depth)
+                           int *block_comment, int *line_no, int depth,
+                           const char *filename)
 {
     const char *p = src;
     const char *end = src + len;
@@ -1208,6 +1235,13 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                     cc_error(cc, (*line_no), "include nesting too deep");
                     return -1;
                 }
+                if (is_once_file(cc, iname)) {
+                    if (has_nl && sb_putc(out, '\n') != 0) {
+                        cc_error(cc, (*line_no), "out of memory");
+                        return -1;
+                    }
+                    continue;
+                }
                 size_t ilen = 0;
                 const char *inc = cc->include_fn(cc->include_ctx, iname, is_angle, &ilen);
                 if (inc == NULL) {
@@ -1216,7 +1250,7 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                 }
                 int start_sp = *cond_sp;
                 if (preprocess_into(cc, out, inc, ilen, cond_stack, cond_sp,
-                                    block_comment, line_no, depth + 1) != 0)
+                                    block_comment, line_no, depth + 1, iname) != 0)
                     return -1;
                 if (*cond_sp != start_sp) {
                     cc_error(cc, (*line_no), "unterminated conditional in include");
@@ -1241,7 +1275,14 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
             }
             if (q + 6 <= line_end && strncmp(q, "pragma", 6) == 0 &&
                 (q + 6 == line_end || q[6] == ' ' || q[6] == '\t')) {
-                if (has_nl && sb_putc(out, '\n') != 0) {  cc_error(cc, (*line_no), "out of memory"); return -1; }
+                const char *pq = q + 6;
+                while (pq < line_end && (*pq == ' ' || *pq == '\t')) pq++;
+                if (pq + 4 <= line_end && strncmp(pq, "once", 4) == 0 &&
+                    (pq + 4 == line_end || pq[4] == ' ' || pq[4] == '\t' ||
+                     pq[4] == '\r') && filename != NULL) {
+                    mark_once_file(cc, filename);
+                }
+                if (has_nl && sb_putc(out, '\n') != 0) { cc_error(cc, (*line_no), "out of memory"); return -1; }
                 continue;
             }
             if (q + 6 <= line_end && strncmp(q, "define", 6) == 0 &&
@@ -1357,7 +1398,7 @@ static int preprocess_source(cc_t *cc)
     int block_comment = 0;
     int line_no = 0;
     if (preprocess_into(cc, &out, cc->src, cc->src_len, cond_stack, &cond_sp,
-                        &block_comment, &line_no, 0) != 0) {
+                        &block_comment, &line_no, 0, NULL) != 0) {
         free(out.buf);
         return -1;
     }

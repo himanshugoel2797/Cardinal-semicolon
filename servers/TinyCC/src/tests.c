@@ -491,6 +491,13 @@ static const char *test_include_cb(void *ctx, const char *name, int is_angle, si
         *len = sizeof(more) - 1;
         return more;
     }
+    if (strcmp(name, "once.h") == 0) {
+        static const char once[] =
+            "#pragma once\n"
+            "int once_fn(void) { return 5; }\n";
+        *len = sizeof(once) - 1;
+        return once;
+    }
     return NULL;
 }
 
@@ -568,6 +575,13 @@ static void test_includes(test_ctx_t *ctx)
     }
     tinycc_result_free(&res);
     vmem_vfree(b2, EXEC_REGION);
+
+    const char *once_src =
+        "#include \"once.h\"\n"
+        "#include \"once.h\"\n"
+        "int main() { return once_fn(); }\n";
+    TEST_CHECK_EQ_U(ctx, tinycc_compile_ex(once_src, 0x400000ULL, test_include_cb, NULL, &res), 0);
+    tinycc_result_free(&res);
 }
 
 static void test_unsigned_semantics(test_ctx_t *ctx)
