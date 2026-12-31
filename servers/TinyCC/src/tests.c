@@ -864,6 +864,22 @@ static void test_bool_type(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 5);
 }
 
+static void test_packed_structs(test_ctx_t *ctx)
+{
+    const char *src =
+        "struct __attribute__((packed)) P { char c; int i; short s; };\n"
+        "struct Q { char c; int i; } __attribute__((packed));\n"
+        "int main() {\n"
+        "  return sizeof(struct P) + sizeof(struct Q)\n"
+        "       + __builtin_offsetof(struct P, i)\n"
+        "       + __builtin_offsetof(struct Q, i);\n"
+        "}\n";
+    // P size 7, Q size 5, offsets 1 + 1 = 14
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 14);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -975,6 +991,7 @@ void tinycc_register_tests(void)
         {"forward_structs", test_forward_structs, TEST_RUN_INLINE},
         {"unions", test_unions, TEST_RUN_INLINE},
         {"bool_type", test_bool_type, TEST_RUN_INLINE},
+        {"packed_structs", test_packed_structs, TEST_RUN_INLINE},
         {"language_edge_cases", test_language_edge_cases, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},

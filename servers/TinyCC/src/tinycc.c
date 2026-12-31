@@ -74,18 +74,19 @@ typedef struct type {
     int is_union;
     int is_unsigned;
     int is_bool;
+    int is_packed;
 } type_t;
 
-static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0, NULL, 0, 0, 0};
-static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 0, 0};
-static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 0, 0};
-static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 0, 0};
-static type_t ty_uchar_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 0};
-static type_t ty_uint_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 1, 0};
-static type_t ty_ulong_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 1, 0};
-static type_t ty_short_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 0, 0};
-static type_t ty_ushort_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 1, 0};
-static type_t ty_bool_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 1};
+static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0, NULL, 0, 0, 0, 0};
+static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 0, 0, 0};
+static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 0, 0, 0};
+static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 0, 0, 0};
+static type_t ty_uchar_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 0, 0};
+static type_t ty_uint_s = {TY_INT, 4, 4, NULL, 0, NULL, 0, 1, 0, 0};
+static type_t ty_ulong_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0, 1, 0, 0};
+static type_t ty_short_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 0, 0, 0};
+static type_t ty_ushort_s = {TY_INT, 2, 2, NULL, 0, NULL, 0, 1, 0, 0};
+static type_t ty_bool_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0, 1, 1, 0};
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -3109,9 +3110,31 @@ static type_t *find_struct_tag(cc_t *cc, const char *name)
     return NULL;
 }
 
+static int parse_packed_attribute(cc_t *cc)
+{
+    int packed = 0;
+    while (is_kw(cc, "__attribute__") || is_kw(cc, "__attribute")) {
+        advance(cc);
+        if (consume_punct(cc, "(")) {
+            int depth = 1;
+            while (depth > 0 && peek(cc)->kind != TK_EOF) {
+                if (is_punct(cc, "(")) { depth++; advance(cc); }
+                else if (is_punct(cc, ")")) { depth--; advance(cc); }
+                else {
+                    if (is_kw(cc, "packed") || is_kw(cc, "__packed__"))
+                        packed = 1;
+                    advance(cc);
+                }
+            }
+        }
+    }
+    return packed;
+}
+
 static type_t *parse_record_type(cc_t *cc, bool is_union)
 {
     int line = peek(cc)->line;
+    int packed = parse_packed_attribute(cc);
     char tag[128];
     tag[0] = 0;
     if (peek(cc)->kind == TK_IDENT) {
@@ -3121,6 +3144,7 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
         tag[n] = 0;
         advance(cc);
     }
+    packed |= parse_packed_attribute(cc);
     if (!is_punct(cc, "{")) {
         if (tag[0] == 0) {
             cc_error(cc, line, "expected struct tag or body");
@@ -3216,6 +3240,10 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
             m->name = arena_strndup(cc, mname, (int)strlen(mname));
             m->ty = mt;
             m->bit_width = bit_width;
+            if (bit_width > 0 && packed) {
+                cc_error(cc, line, "packed bitfields unsupported");
+                return NULL;
+            }
             if (bit_width > 0) {
                 if (is_union) {
                     m->offset = 0;
@@ -3244,7 +3272,8 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
                 if (mt->size > max_size) max_size = mt->size;
             } else {
                 bit_active = 0;
-                cur_off = align_up(cur_off, mt->align);
+                if (!packed)
+                    cur_off = align_up(cur_off, mt->align);
                 m->offset = (int)cur_off;
                 cur_off += mt->size;
             }
@@ -3260,9 +3289,25 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
     }
     if (!expect_punct(cc, "}"))
         return NULL;
+    if (parse_packed_attribute(cc)) {
+        packed = 1;
+        if (!is_union) {
+            size_t off = 0;
+            for (member_t *m = head; m != NULL; m = m->next) {
+                if (m->bit_width > 0) {
+                    cc_error(cc, line, "packed bitfields unsupported");
+                    return NULL;
+                }
+                m->offset = (int)off;
+                off += m->ty->size;
+            }
+            cur_off = off;
+        }
+    }
     ty->members = head;
-    ty->align = max_align;
-    ty->size = is_union ? max_size : align_up(cur_off, max_align);
+    ty->align = packed ? 1 : max_align;
+    ty->size = is_union ? max_size : (packed ? cur_off : align_up(cur_off, max_align));
+    ty->is_packed = packed;
 
     return ty;
 }

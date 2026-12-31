@@ -27,16 +27,16 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,965 lines C (`servers/TinyCC/src/tinycc.c`) | 140.0 KiB | Parses a practical C subset (structs/unions/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like/variadic macros, `#`/`##`, `#if` expressions, `#include`/`#pragma once`, `_Bool`/unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, `__builtin_offsetof`/`__builtin_expect`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 26 |
+| A. Tiny native C compiler | `TinyCC.celf` | 6,010 lines C (`servers/TinyCC/src/tinycc.c`) | 141.4 KiB | Parses a practical C subset (structs/unions/bitfields/packed structs/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like/variadic macros, `#`/`##`, `#if` expressions, `#include`/`#pragma once`, `_Bool`/unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, `__builtin_offsetof`/`__builtin_expect`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 27 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 800 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~8,210 lines of C and
-~198 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~8,250 lines of C and
+~199 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **185 tests, 0 failed** under KVM and TCG.
+the suite is **186 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -54,8 +54,8 @@ assembler, no linker, no external headers, and no libc dependency**:
 - Type system: `char` (1), `short` (2), `int` (4), `long`/`long long` (8),
   signed/unsigned variants, `_Bool` (normalized 0/1), `void`, pointers,
   multi-dimensional arrays,
-  `struct`/`union` (including integer bitfields), `typedef`, `enum`, function
-  pointer types.
+  `struct`/`union` (including integer bitfields and `__attribute__((packed))`),
+  `typedef`, `enum`, function pointer types.
 - Globals (constant, string, function-address, and brace/designated initializer
   lists), string literals, local variables/arrays/structs, functions with up to
   16 arguments (first 6 SysV registers + stack args), function
@@ -109,7 +109,7 @@ globals.
 
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases (26) compile on-device and execute the emitted native
+`TinyCC.*` SysTest cases (27) compile on-device and execute the emitted native
 code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
@@ -169,6 +169,8 @@ code:
   difference, array decay, nested loop/switch break/continue -> 23.
 - `bool_type`: `_Bool` assignment/cast/global/initializer normalization and
   `sizeof(_Bool)` -> 5.
+- `packed_structs`: `__attribute__((packed))` before/after body, offsets and
+  sizes -> 14.
 - `user_task_executes_compiled_elf`: compiles a prime-summation program
   (structs, loops, recursion-free helpers, switch, global pointer, `__syscall`)
   on-device, maps a result page into a fresh `task_permissions_none` address
@@ -412,5 +414,5 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 185 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 186 tests, 0 failed ============`.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.
