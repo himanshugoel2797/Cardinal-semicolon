@@ -133,6 +133,35 @@ static int bi_rot(forth_t *f) { int64_t c, b, a; if (pop(f, &c) || pop(f, &b) ||
 static int bi_mrot(forth_t *f) { int64_t c, b, a; if (pop(f, &c) || pop(f, &b) || pop(f, &a)) return -1; if (push(f, c) || push(f, a) || push(f, b)) return -1; return 0; }
 static int bi_nip(forth_t *f) { int64_t b, a; if (pop(f, &b) || pop(f, &a)) return -1; return push(f, b); }
 static int bi_tuck(forth_t *f) { int64_t b, a; if (pop(f, &b) || pop(f, &a)) return -1; if (push(f, b) || push(f, a) || push(f, b)) return -1; return 0; }
+static int bi_2dup(forth_t *f)
+{
+    if (f->sp < 2) return fail(f, "stack underflow");
+    int64_t a = f->stack[f->sp - 2], b = f->stack[f->sp - 1];
+    if (push(f, a) || push(f, b)) return -1;
+    return 0;
+}
+static int bi_2drop(forth_t *f)
+{
+    if (f->sp < 2) return fail(f, "stack underflow");
+    f->sp -= 2;
+    return 0;
+}
+static int bi_2swap(forth_t *f)
+{
+    if (f->sp < 4) return fail(f, "stack underflow");
+    int64_t a = f->stack[f->sp - 4], b = f->stack[f->sp - 3];
+    int64_t c = f->stack[f->sp - 2], d = f->stack[f->sp - 1];
+    f->stack[f->sp - 4] = c; f->stack[f->sp - 3] = d;
+    f->stack[f->sp - 2] = a; f->stack[f->sp - 1] = b;
+    return 0;
+}
+static int bi_pick(forth_t *f)
+{
+    int64_t n;
+    if (pop(f, &n)) return -1;
+    if (n < 0 || n >= f->sp) return fail(f, "pick out of range");
+    return push(f, f->stack[f->sp - 1 - (int)n]);
+}
 static int bi_qdup(forth_t *f) { if (f->sp < 1) return fail(f, "stack underflow"); if (f->stack[f->sp - 1] != 0) return push(f, f->stack[f->sp - 1]); return 0; }
 static int bi_depth(forth_t *f) { return push(f, f->sp); }
 
@@ -622,6 +651,7 @@ static const struct {
 } builtins[] = {
     {"dup", bi_dup}, {"drop", bi_drop}, {"swap", bi_swap}, {"over", bi_over},
     {"rot", bi_rot}, {"-rot", bi_mrot}, {"nip", bi_nip}, {"tuck", bi_tuck},
+    {"2dup", bi_2dup}, {"2drop", bi_2drop}, {"2swap", bi_2swap}, {"pick", bi_pick},
     {"?dup", bi_qdup}, {"depth", bi_depth},
     {"+", bi_add}, {"-", bi_sub}, {"*", bi_mul}, {"/", bi_div},
     {"mod", bi_mod}, {"/mod", bi_divmod}, {"negate", bi_negate},

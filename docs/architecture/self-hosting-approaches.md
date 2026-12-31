@@ -29,10 +29,10 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 |---|---|---|---|---|---|
 | A. Tiny native C compiler | `TinyCC.celf` | 6,075 lines C (`servers/TinyCC/src/tinycc.c`) | 143.6 KiB | Parses a practical C subset (structs/unions/bitfields/packed structs/flexible array members/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like/variadic macros, `#`/`##`, `#if` expressions, `#include`/`#pragma once`, `_Bool`/unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, `_Generic`, `__builtin_offsetof`/`__builtin_expect`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 28 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
-| C. Extensible Forth runtime | `Forth.celf` | 800 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
+| C. Extensible Forth runtime | `Forth.celf` | 830 lines C (`servers/Forth/src/forth.c` + `main.c`) | 22.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, stack words (`2dup`/`2drop`/`2swap`/`pick`), memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~8,320 lines of C and
-~201 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~8,350 lines of C and
+~202 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch

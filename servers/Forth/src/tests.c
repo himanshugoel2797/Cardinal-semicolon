@@ -48,6 +48,10 @@ static void test_forth_arithmetic(test_ctx_t *ctx)
     run_src(ctx, "10 3 / . 10 3 mod .", "3 1 ");
     run_src(ctx, "0x10 2 lshift . 0xff 3 and .", "64 3 ");
     run_src(ctx, "5 >r r@ r> + .", "10 ");
+    run_src(ctx, "1 2 2dup + . . .", "3 2 1 ");
+    run_src(ctx, "5 1 2 2drop .", "5 ");
+    run_src(ctx, "1 2 3 4 2swap . . . .", "2 1 4 3 ");
+    run_src(ctx, "10 20 30 2 pick .", "10 ");
 }
 
 static void test_forth_definitions(test_ctx_t *ctx)
