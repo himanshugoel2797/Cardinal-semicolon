@@ -51,7 +51,8 @@ link real library sources via the `tests/CMakeLists.txt` rather than copying cod
 
 - **`test_wasmvm.c`** — host-side WasmVM tests against the compiled wasm32
   fixture: arithmetic/calls, recursion, strings/memory, globals, tables/
-  `call_indirect`, switch, `memory.size`/`grow`, and malformed input.
+  `call_indirect`, switch, `memory.size`/`grow`, explicit host-import
+  resolution (including rejection of missing imports), and malformed input.
 - **`test_forth.c`** — host-side Forth runtime tests: stack/arithmetic, colon
   definitions, recursion, `begin/until`/`while/repeat`, variables, `create`/`,`,
   output/`."`, `words`, and error handling.

@@ -1024,8 +1024,8 @@ static void virtio_gpu_cleanup(void)
         device.avail[i] = NULL;
         device.qlen[i] = 0;
     }
-    gpu_poll_state.inited = false;
-    gpu_poll_state.signalled = false;
+    virtio_poll_set_inited(&gpu_poll_state, 0);
+    virtio_poll_set_signalled(&gpu_poll_state, 0);
 }
 
 int module_init(void *ecam)
@@ -1035,9 +1035,9 @@ int module_init(void *ecam)
     device.submit_lock = 0;
     pending_frees = NULL;
     pending_frees_lock = 0;
-    gpu_poll_state.signalled = false;
-    gpu_poll_state.inited = false;
-    gpu_poll_state.poll_always = true;
+    virtio_poll_set_signalled(&gpu_poll_state, 0);
+    virtio_poll_set_inited(&gpu_poll_state, 0);
+    virtio_poll_set_poll_always(&gpu_poll_state, 1);
     gpu_poll_state.queue_avl = 0;
 
     if (ecam == NULL)
@@ -1177,7 +1177,7 @@ int module_init(void *ecam)
         goto fail;
     }
 
-    gpu_poll_state.inited = true;
+    virtio_poll_set_inited(&gpu_poll_state, 1);
 
     return 0;
 

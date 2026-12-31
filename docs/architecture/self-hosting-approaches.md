@@ -28,7 +28,7 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
 | A. Tiny native C compiler | `TinyCC.celf` | 6,481 lines C (`servers/TinyCC/src/tinycc.c`) + 1,542 lines boot assembler + 297 lines image linker + 291 lines selfhost runtime/driver/probe | 123.4 KiB compiler-core `.text` + 29.7 KiB boot assembler (module includes embedded bootstrap/kernel source) | Parses a practical C subset (structs/unions/bitfields/packed structs/flexible array members/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like/variadic macros, `#`/`##`, `#if` expressions, `#include`/`#pragma once`, `_Bool`/unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, `_Generic`, `__builtin_offsetof`/`__builtin_expect`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task; **on-device two-stage bootstrap**: stage-1 compiles stage-2, stage-2 compiles stage-3, stage-3 compiles a probe program; **kernel compilation + boot image**: compiles the real `kernel/src` + `platform/x86_64/pc` + `common/src` amalgamation on-device with OS headers, intrinsics and `.bss`, and builds a bootable ELF image; a TinyCC-built kernel image boots the full OS and passes the in-OS test suite | 32 |
-| B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
+| B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | ~1.6k lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang (including explicit host imports), interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 5 |
 | C. Extensible Forth runtime | `Forth.celf` | 830 lines C (`servers/Forth/src/forth.c` + `main.c`) | 22.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, stack words (`2dup`/`2drop`/`2swap`/`pick`), memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
 For scale: these implementations together are roughly 8,700 lines of C
@@ -37,7 +37,7 @@ Clang/LLVM port is measured in millions of lines and hundreds of megabytes,
 before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **195 tests, 0 failed** under KVM and TCG.
+the suite is **196 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -123,7 +123,8 @@ amalgamation plus its header map for the `kernel_compile` test.
 To compile the kernel C sources, TinyCC now also handles the kernel dialect:
 backslash-newline splicing and macro-expanded `#include` (including argument
 prescan), `long int` spellings, abstract function-pointer types in casts,
-prototypes after definitions, `_Atomic` as a qualifier, `.bss` NOBITS emission
+prototypes after definitions, explicit `__atomic_*` intrinsics (the `_Atomic`
+qualifier is intentionally rejected by the reduced kernel C spec), `.bss` NOBITS emission
 for zero-initialized globals, a predefined `__TINYC__` macro, and x86 intrinsics
 for the OS's low-level helpers (`__builtin_outb`/`inb`/`outw`/`inw`/`outl`/
 `inl`, `wrmsr`/`rdmsr`, `halt`, `cli`/`sti`, `pause`, `popcnt*`,
@@ -303,7 +304,7 @@ cmake --build build --target tinycc-kernel-image
 
 A QEMU boot of an ISO with `build/kernel/kernel-tinycc.bin` replacing
 `kernel.bin` boots the full OS and passes the complete in-OS suite
-(**195 tests, 0 failed** under KVM and TCG). The kernel C is compiled by
+(**196 tests, 0 failed** under KVM and TCG). The kernel C is compiled by
 TinyCC and the boot/trampoline stubs are assembled by the in-tree mini
 assembler; no host assembler is involved.
 
@@ -381,8 +382,9 @@ capability-oriented dialect for the microkernel (implemented in
   (entry/relocation/symbol/layout checks, boot stack split out of the
   executable segment, accurate `.multiboot`/`.trampoline_data` section
   headers, strict assembler encoding/bounds/convergence errors). Remaining
-  known gaps: `_Atomic`-qualified objects are not automatically lowered to
-  atomic RMW (use `__atomic_*`/`__sync_*`), call arity/type checks are still
+  known gaps: `_Atomic` is rejected in favor of explicit `__atomic_*`/`__sync_*`
+  intrinsics (see `docs/architecture/reduced-kernel-c-and-wasm-services.md`),
+  call arity/type checks are still
   partial (especially indirect calls), integer literal suffixes/octal and full
   C integer-promotion rules are incomplete, stack canaries are deterministic
   compile-time values, and the 4 KiB boot scratch page remains W+X because
@@ -615,7 +617,7 @@ portability", pursue WasmVM.
 ## Verification commands
 
 ```sh
-# host tests (incl. TinyCC/WasmVM/Forth checks; 1146 checks) + dispatchgen
+# host tests (incl. TinyCC/WasmVM/Forth checks; 1158 checks) + dispatchgen
 ./scripts/run-tests.sh
 python3 tools/dispatchgen/tests/test_dispatchgen.py
 
@@ -635,6 +637,6 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 195 tests, 0 failed ============`
+Expected in-OS result: `[SysTest] ============ 196 tests, 0 failed ============`
 and `TINYCC-SELFHOST-OK` in the serial log.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.

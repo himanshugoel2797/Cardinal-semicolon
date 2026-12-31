@@ -20,12 +20,12 @@
 
 // Optional MSI wake flag; the RX pump always polls so a missing or unrouted MSI
 // (e.g. 82540EM INTx-only, or 82574L MSI-X without IVAR programming) is fine.
-static _Atomic volatile int e1000e_isr_pending = 0;
+static int e1000e_isr_pending = 0;
 
 void e1000e_intr_routine(int isr)
 {
     (void)isr;
-    e1000e_isr_pending = 1;
+    __atomic_store_n(&e1000e_isr_pending, 1, __ATOMIC_RELEASE);
 }
 
 static void e1000e_log_mac(const uint8_t *mac)
@@ -217,10 +217,10 @@ void e1000e_rx_poll(void *arg)
 
     while (true)
     {
-        e1000e_isr_pending = 0;
+        __atomic_store_n(&e1000e_isr_pending, 0, __ATOMIC_RELAXED);
         (void)e1000e_read32(state->memar, E1000E_ICR); // ack (read-to-clear)
         e1000e_rx_sweep(state);
-        if (e1000e_isr_pending)
+        if (__atomic_load_n(&e1000e_isr_pending, __ATOMIC_ACQUIRE))
             task_yield();
         else
             task_sleep(task_current(), MS(1));

@@ -904,8 +904,8 @@ int module_init(void *ecam_addr)
         goto fail;
     }
 
-    d->poll.poll_always = true;
-    d->poll.inited = true;
+    virtio_poll_set_poll_always(&d->poll, 1);
+    virtio_poll_set_inited(&d->poll, 1);
     if (task_start_kernel(task_id, virtio_input_task_handler, d) != CS_OK)
     {
         DEBUG_PRINT("[VirtioInput] task_start_kernel failed\r\n");
@@ -938,8 +938,8 @@ fail:
         virtio_shutdown(d->common_state);
         d->common_state = NULL;
     }
-    d->poll.inited = false;
-    d->poll.poll_always = false;
+    virtio_poll_set_inited(&d->poll, 0);
+    virtio_poll_set_poll_always(&d->poll, 0);
     d->in_use = false;
     return 0;
 }

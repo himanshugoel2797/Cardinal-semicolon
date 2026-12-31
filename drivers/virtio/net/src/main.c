@@ -254,8 +254,8 @@ static network_device_desc_t device_desc = {
 static void virtio_net_cleanup(void)
 {
     device.ready = false;
-    net_poll_state.inited = false;
-    net_poll_state.signalled = false;
+    virtio_poll_set_inited(&net_poll_state, 0);
+    virtio_poll_set_signalled(&net_poll_state, 0);
 
     if (device.common_state != NULL)
     {
@@ -303,9 +303,9 @@ int module_init(void *ecam)
     device_desc.features = 0;
     device_desc.spec_features.ether = 0;
     memset(device_desc.mac, 0, sizeof(device_desc.mac));
-    net_poll_state.signalled = false;
-    net_poll_state.inited = false;
-    net_poll_state.poll_always = false;
+    virtio_poll_set_signalled(&net_poll_state, 0);
+    virtio_poll_set_inited(&net_poll_state, 0);
+    virtio_poll_set_poll_always(&net_poll_state, 0);
     net_poll_state.queue_avl = 0;
 
     if (ecam == NULL)
@@ -469,7 +469,7 @@ int module_init(void *ecam)
     virtio_notify(device.common_state, VIRTIO_NET_Q_RX);
     virtio_notify(device.common_state, VIRTIO_NET_Q_TX);
 
-    net_poll_state.inited = true;
+    virtio_poll_set_inited(&net_poll_state, 1);
 
     /*arp_t packet_a;
     arp_t *packet = (arp_t*)&packet_a;

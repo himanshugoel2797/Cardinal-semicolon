@@ -33,7 +33,18 @@ typedef struct {
     uint8_t *local_types;
     uint32_t *match_end;
     uint32_t *match_else;
+    int is_import;
+    wasm_host_fn host_fn;
+    void *host_ctx;
 } wasm_func_t;
+
+typedef struct {
+    char *module;
+    char *name;
+    uint32_t type_idx;
+    wasm_host_fn fn;
+    void *ctx;
+} wasm_import_t;
 
 typedef struct {
     char *name;
@@ -67,6 +78,8 @@ struct wasm_module {
 
     wasm_func_t *funcs;
     uint32_t nfuncs;
+    wasm_import_t *imports;
+    uint32_t nimports; // imported functions, indices 0..nimports-1
 
     uint32_t *table;
     uint32_t table_size;
@@ -419,18 +432,63 @@ static int parse_type_section(rd_t *s, wasm_module_t *m)
     return 0;
 }
 
+static int parse_import_section(rd_t *s, wasm_module_t *m,
+                                const wasm_host_import_t *imports,
+                                uint32_t nimports)
+{
+    uint32_t n = rd_u32(s);
+    if (s->err || n > 256) return -1;
+    m->imports = (wasm_import_t *)malloc((size_t)(n ? n : 1) * sizeof(wasm_import_t));
+    if (m->imports == NULL) return -1;
+    memset(m->imports, 0, (size_t)(n ? n : 1) * sizeof(wasm_import_t));
+    m->nimports = n;
+    for (uint32_t i = 0; i < n; i++) {
+        m->imports[i].module = rd_name(s);
+        m->imports[i].name = rd_name(s);
+        uint8_t kind = rd_u8(s);
+        if (s->err) return -1;
+        if (kind != 0) return -1; // only function imports are supported
+        m->imports[i].type_idx = rd_u32(s);
+        if (s->err || m->imports[i].type_idx >= m->ntypes) return -1;
+        int found = 0;
+        for (uint32_t j = 0; j < nimports; j++) {
+            if (imports != NULL && imports[j].module != NULL &&
+                imports[j].name != NULL &&
+                strcmp(imports[j].module, m->imports[i].module) == 0 &&
+                strcmp(imports[j].name, m->imports[i].name) == 0 &&
+                imports[j].fn != NULL) {
+                m->imports[i].fn = imports[j].fn;
+                m->imports[i].ctx = imports[j].ctx;
+                found = 1;
+                break;
+            }
+        }
+        if (!found)
+            return -1;
+    }
+    return 0;
+}
+
 static int parse_function_section(rd_t *s, wasm_module_t *m)
 {
     uint32_t n = rd_u32(s);
-    if (s->err || n > 4096) return -1;
-    m->funcs = (wasm_func_t *)malloc((size_t)(n ? n : 1) * sizeof(wasm_func_t));
+    if (s->err || n > 4096 || m->nimports > 4096 - n) return -1;
+    uint32_t total = m->nimports + n;
+    m->funcs = (wasm_func_t *)malloc((size_t)(total ? total : 1) * sizeof(wasm_func_t));
     if (m->funcs == NULL) return -1;
-    memset(m->funcs, 0, (size_t)(n ? n : 1) * sizeof(wasm_func_t));
-    m->nfuncs = n;
+    memset(m->funcs, 0, (size_t)(total ? total : 1) * sizeof(wasm_func_t));
+    m->nfuncs = total;
+    for (uint32_t i = 0; i < m->nimports; i++) {
+        m->funcs[i].type_idx = m->imports[i].type_idx;
+        m->funcs[i].is_import = 1;
+        m->funcs[i].host_fn = m->imports[i].fn;
+        m->funcs[i].host_ctx = m->imports[i].ctx;
+    }
     for (uint32_t i = 0; i < n; i++) {
-        m->funcs[i].type_idx = rd_u32(s);
-        if (s->err || m->funcs[i].type_idx >= m->ntypes) return -1;
-        m->funcs[i].match_end = NULL;
+        wasm_func_t *f = &m->funcs[m->nimports + i];
+        f->type_idx = rd_u32(s);
+        if (s->err || f->type_idx >= m->ntypes) return -1;
+        f->match_end = NULL;
     }
     return 0;
 }
@@ -568,7 +626,7 @@ static int parse_element_section(rd_t *s, wasm_module_t *m)
 static int parse_code_section(rd_t *s, wasm_module_t *m)
 {
     uint32_t n = rd_u32(s);
-    if (s->err || n != m->nfuncs) return -1;
+    if (s->err || n != m->nfuncs - m->nimports) return -1;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t body_size = rd_u32(s);
         if (s->err || body_size > s->len - s->off) return -1;
@@ -593,7 +651,7 @@ static int parse_code_section(rd_t *s, wasm_module_t *m)
         }
         if (b.err) return -1;
         b.off = save;
-        wasm_func_t *f = &m->funcs[i];
+        wasm_func_t *f = &m->funcs[m->nimports + i];
         f->nlocals = nlocals;
         f->local_types = NULL;
         if (nlocals > 0) {
@@ -650,7 +708,9 @@ static int parse_data_section(rd_t *s, wasm_module_t *m)
     return 0;
 }
 
-int wasm_load(const uint8_t *bytes, size_t len, wasm_module_t **out)
+int wasm_load_ex(const uint8_t *bytes, size_t len,
+                 const wasm_host_import_t *imports, uint32_t nimports,
+                 wasm_module_t **out)
 {
     if (bytes == NULL || out == NULL || len < 8)
         return -1;
@@ -687,7 +747,10 @@ int wasm_load(const uint8_t *bytes, size_t len, wasm_module_t **out)
         switch (id) {
         case 0: break; // custom
         case 1: if (parse_type_section(&s, m) != 0) goto fail; break;
-        case 2: goto fail; // imports unsupported (freestanding wasm only)
+        case 2:
+            if (parse_import_section(&s, m, imports, nimports) != 0)
+                goto fail;
+            break;
         case 3: if (parse_function_section(&s, m) != 0) goto fail; break;
         case 4: if (parse_table_section(&s, m) != 0) goto fail; break;
         case 5: if (parse_memory_section(&s, m) != 0) goto fail; break;
@@ -724,6 +787,11 @@ int wasm_load(const uint8_t *bytes, size_t len, wasm_module_t **out)
 fail:
     wasm_free(m);
     return -1;
+}
+
+int wasm_load(const uint8_t *bytes, size_t len, wasm_module_t **out)
+{
+    return wasm_load_ex(bytes, len, NULL, 0, out);
 }
 
 static int wasm_call_index(wasm_module_t *m, uint32_t fidx,
@@ -799,6 +867,19 @@ static int exec_func(wasm_module_t *m, uint32_t fidx, const uint64_t *args,
     wasm_type_t *ty = &m->types[f->type_idx];
     if ((uint32_t)nargs != ty->nparams)
         return -1;
+
+    if (f->is_import) {
+        if (f->host_fn == NULL)
+            return -1;
+        uint64_t hres[4] = {0, 0, 0, 0};
+        if (f->host_fn(f->host_ctx, args, ty->nparams, hres) != 0)
+            return -1;
+        if (res != NULL) {
+            for (uint32_t i = 0; i < ty->nresults; i++)
+                res[i] = hres[i];
+        }
+        return 0;
+    }
 
     uint32_t base_v = m->vsp;
     uint32_t base_l = m->lsp;
@@ -1428,6 +1509,13 @@ void wasm_free(wasm_module_t *m)
         free(m->funcs[i].match_else);
     }
     free(m->funcs);
+    if (m->imports != NULL) {
+        for (uint32_t i = 0; i < m->nimports; i++) {
+            free(m->imports[i].module);
+            free(m->imports[i].name);
+        }
+        free(m->imports);
+    }
     free(m->types);
     free(m->table);
     free(m->mem);

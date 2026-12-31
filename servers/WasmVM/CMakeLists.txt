@@ -37,7 +37,21 @@ ADD_CUSTOM_COMMAND(
     DEPENDS "${WASM_TEST_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/wasm/embed.py"
     COMMENT "Compiling C -> wasm32 -O0 fixture (br_table/unoptimized) and embedding it"
     VERBATIM)
-ADD_CUSTOM_TARGET(wasm_test_fixture DEPENDS "${WASM_TEST_HDR}" "${WASM_TEST_HDR_O0}")
+SET(WASM_TEST_SERVICE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/testdata/service.c")
+SET(WASM_TEST_SERVICE_WASM "${WASM_GEN_DIR}/service.wasm")
+SET(WASM_TEST_SERVICE_HDR "${WASM_GEN_DIR}/wasm_test_service.h")
+ADD_CUSTOM_COMMAND(
+    OUTPUT "${WASM_TEST_SERVICE_HDR}"
+    COMMAND "${CMAKE_C_COMPILER}" --target=wasm32 -nostdlib -O1
+            -Wl,--no-entry -Wl,--export-all
+            "${WASM_TEST_SERVICE_SRC}" -o "${WASM_TEST_SERVICE_WASM}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/wasm/embed.py"
+            "${WASM_TEST_SERVICE_WASM}" wasm_test_service "${WASM_TEST_SERVICE_HDR}"
+    DEPENDS "${WASM_TEST_SERVICE_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/wasm/embed.py"
+    COMMENT "Compiling C -> wasm32 service fixture with host imports and embedding it"
+    VERBATIM)
+ADD_CUSTOM_TARGET(wasm_test_fixture DEPENDS "${WASM_TEST_HDR}" "${WASM_TEST_HDR_O0}"
+                  "${WASM_TEST_SERVICE_HDR}")
 ADD_DEPENDENCIES(${CELF_NAME}.elf wasm_test_fixture)
 
 ADD_CUSTOM_TARGET(${CELF_NAME}.celf ALL

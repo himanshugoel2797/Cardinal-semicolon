@@ -216,16 +216,37 @@ PRIVATE void virtio_shutdown(virtio_state_t *state);
  * --------------------------------------------------------------------------- */
 
 typedef struct {
-    _Atomic int signalled;
-    _Atomic int inited;
-    _Atomic int poll_always; /* poll even without an interrupt (missed-MSI fallback) */
-    int         queue_avl;   /* local_spinlock — 0 = unlocked */
+    int signalled;
+    int inited;
+    int poll_always; /* poll even without an interrupt (missed-MSI fallback) */
+    int queue_avl;   /* local_spinlock — 0 = unlocked */
 } virtio_poll_state_t;
+
+static inline void virtio_poll_set_inited(virtio_poll_state_t *ps, int v)
+{
+    __atomic_store_n(&ps->inited, v, __ATOMIC_RELEASE);
+}
+static inline int virtio_poll_get_inited(virtio_poll_state_t *ps)
+{
+    return __atomic_load_n(&ps->inited, __ATOMIC_ACQUIRE);
+}
+static inline void virtio_poll_set_signalled(virtio_poll_state_t *ps, int v)
+{
+    __atomic_store_n(&ps->signalled, v, __ATOMIC_RELEASE);
+}
+static inline void virtio_poll_set_poll_always(virtio_poll_state_t *ps, int v)
+{
+    __atomic_store_n(&ps->poll_always, v, __ATOMIC_RELEASE);
+}
+static inline int virtio_poll_get_poll_always(virtio_poll_state_t *ps)
+{
+    return __atomic_load_n(&ps->poll_always, __ATOMIC_ACQUIRE);
+}
 
 /* Called from the driver's ISR (void(*)(int)) to mark a pending event. */
 static inline void virtio_poll_signal(virtio_poll_state_t *ps)
 {
-    ps->signalled = true;
+    virtio_poll_set_signalled(ps, 1);
 }
 
 /*
@@ -239,18 +260,19 @@ static inline void virtio_run_poll_loop(virtio_poll_state_t *ps,
                                         void (*poll_cb)(void *ctx),
                                         void *ctx)
 {
-    while (!ps->inited)
+    while (!virtio_poll_get_inited(ps))
         task_yield();
 
     while (true)
     {
         bool ran = false;
         bool signalled = false;
-        if (ps->signalled || ps->poll_always)
+        if (__atomic_load_n(&ps->signalled, __ATOMIC_ACQUIRE) ||
+            virtio_poll_get_poll_always(ps))
         {
             local_spinlock_lock(&ps->queue_avl);
-            signalled = ps->signalled;
-            ps->signalled = false;
+            signalled = __atomic_load_n(&ps->signalled, __ATOMIC_ACQUIRE);
+            virtio_poll_set_signalled(ps, 0);
             poll_cb(ctx);
             local_spinlock_unlock(&ps->queue_avl);
             ran = true;

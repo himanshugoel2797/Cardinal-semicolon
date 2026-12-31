@@ -11,6 +11,7 @@
 
 #include "test_framework.h"
 #include "wasmvm.h"
+#include "wasm_service_fixture.h"
 
 static const unsigned char prog_wasm[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x13, 0x04, 0x60,
@@ -142,6 +143,68 @@ static const unsigned char prog_wasm[] = {
 };
 static const size_t prog_wasm_len = sizeof(prog_wasm);
 
+typedef struct {
+    int log_value;
+    int ipc_endpoint;
+    int ipc_op;
+    int ipc_arg;
+} service_host_state_t;
+
+static int host_log(void *ctx, const uint64_t *args, uint32_t nargs,
+                    uint64_t *results)
+{
+    (void)results;
+    if (nargs != 1)
+        return -1;
+    ((service_host_state_t *)ctx)->log_value = (int)(uint32_t)args[0];
+    return 0;
+}
+
+static int host_ipc_call(void *ctx, const uint64_t *args, uint32_t nargs,
+                         uint64_t *results)
+{
+    if (nargs != 3)
+        return -1;
+    service_host_state_t *st = (service_host_state_t *)ctx;
+    st->ipc_endpoint = (int)(uint32_t)args[0];
+    st->ipc_op = (int)(uint32_t)args[1];
+    st->ipc_arg = (int)(uint32_t)args[2];
+    results[0] = (uint32_t)(st->ipc_endpoint * 100 + st->ipc_op * 10 + st->ipc_arg);
+    return 0;
+}
+
+static void test_wasm_host_imports(void)
+{
+    service_host_state_t st;
+    memset(&st, 0, sizeof(st));
+    wasm_host_import_t imports[2] = {
+        {"cardinal", "log", host_log, &st},
+        {"cardinal", "ipc_call", host_ipc_call, &st},
+    };
+    wasm_module_t *m = NULL;
+    CHECK_EQ_U(wasm_load_ex(wasm_service_fixture, wasm_service_fixture_len,
+                            imports, 2, &m), 0);
+    if (m != NULL) {
+        uint64_t arg = 5;
+        uint64_t r = 0;
+        CHECK_EQ_U(wasm_call(m, "service_main", &arg, 1, &r), 0);
+        CHECK_EQ_U(r, 130);
+        CHECK_EQ_U(st.log_value, 15);
+        CHECK_EQ_U(st.ipc_endpoint, 1);
+        CHECK_EQ_U(st.ipc_op, 2);
+        CHECK_EQ_U(st.ipc_arg, 10);
+        wasm_free(m);
+    }
+
+    m = NULL;
+    CHECK(wasm_load(wasm_service_fixture, wasm_service_fixture_len, &m) != 0);
+    CHECK(m == NULL);
+    wasm_host_import_t partial[1] = {{"cardinal", "log", host_log, &st}};
+    CHECK(wasm_load_ex(wasm_service_fixture, wasm_service_fixture_len,
+                       partial, 1, &m) != 0);
+    CHECK(m == NULL);
+}
+
 void test_wasmvm(void)
 {
     wasm_module_t *m = NULL;
@@ -193,4 +256,6 @@ void test_wasmvm(void)
     static const uint8_t bad_magic[8] = {0, 'x', 's', 'm', 1, 0, 0, 0};
     CHECK(wasm_load(bad_magic, sizeof(bad_magic), &bad) != 0);
     CHECK(bad == NULL);
+
+    test_wasm_host_imports();
 }

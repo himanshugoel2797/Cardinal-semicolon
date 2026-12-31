@@ -179,7 +179,7 @@ static int console_wait_tx(uint16_t before)
     {
         if (timer_timeout_expired(&to))
             return -1;
-        if (console_poll_state.inited)
+        if (virtio_poll_get_inited(&console_poll_state))
             task_yield();
         else
             __asm__ volatile("pause");
@@ -324,8 +324,8 @@ static void console_cleanup(virtio_state_t *common)
     console_dev.rx_buf_virt = NULL;
     console_dev.tx_buf_virt = NULL;
     console_dev.common = NULL;
-    console_poll_state.inited = false;
-    console_poll_state.signalled = false;
+    virtio_poll_set_inited(&console_poll_state, 0);
+    virtio_poll_set_signalled(&console_poll_state, 0);
     if (common != NULL)
         virtio_shutdown(common);
 }
@@ -338,9 +338,9 @@ int module_init(void *ecam_addr)
     console_avail_idx[1] = 0;
     console_used_idx[0] = 0;
     console_used_idx[1] = 0;
-    console_poll_state.signalled = false;
-    console_poll_state.inited = false;
-    console_poll_state.poll_always = true;
+    virtio_poll_set_signalled(&console_poll_state, 0);
+    virtio_poll_set_inited(&console_poll_state, 0);
+    virtio_poll_set_poll_always(&console_poll_state, 1);
     console_poll_state.queue_avl = 0;
 
     if (ecam_addr == NULL)
@@ -487,7 +487,7 @@ int module_init(void *ecam_addr)
         task_end_kernel(task_id);
         goto fail;
     }
-    console_poll_state.inited = true;
+    virtio_poll_set_inited(&console_poll_state, 1);
 
     return 0;
 

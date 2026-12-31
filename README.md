@@ -136,7 +136,8 @@ approaches, each a loadable CELF module with SysTest coverage:
   attributes/sections, atomics, per-core GS addressing, address-space
   qualifiers), and links them into a bootable kernel image
   (`build/kernel/kernel-tinycc.bin`) that boots the full OS.
-- **WasmVM** (`servers/WasmVM`): a ~1.4k-line wasm32 interpreter; host Clang
+- **WasmVM** (`servers/WasmVM`): a ~1.6k-line wasm32 interpreter with explicit
+  host-import resolution (`wasm_load_ex`); host Clang
   compiles C to wasm32 and the OS executes it with a small sandboxed VM.
 - **Forth** (`servers/Forth`): a ~800-line extensible stack-language runtime
   for scripting/shell-style on-device development, including a cmdline-gated

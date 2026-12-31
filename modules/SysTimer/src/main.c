@@ -62,9 +62,9 @@ PRIVATE int timer_register(timer_features_t features, timer_handlers_t *handlers
 // fallback is only taken on a platform with no readable counter timer.)
 typedef struct
 {
-    _Atomic uint64_t pending;
-    _Atomic uint64_t count;
-    _Atomic uint64_t target;
+    uint64_t pending;
+    uint64_t count;
+    uint64_t target;
 } timer_wait_state_t;
 
 static int timer_wait_tls_off = -1;
@@ -78,10 +78,12 @@ PRIVATE void timer_wait_handler(int irq)
 {
     irq = 0;
     timer_wait_state_t *w = timer_wait_self();
-    if (++w->count >= w->target && w->pending != 0)
+    uint64_t count = __atomic_add_fetch(&w->count, 1, __ATOMIC_RELAXED);
+    if (count >= __atomic_load_n(&w->target, __ATOMIC_RELAXED) &&
+        __atomic_load_n(&w->pending, __ATOMIC_RELAXED) != 0)
     {
         DEBUG_PRINT("[SysTimer] Timer Wait Done\r\n");
-        w->pending = 0;
+        __atomic_store_n(&w->pending, 0, __ATOMIC_RELEASE);
     }
 }
 
@@ -138,9 +140,9 @@ void timer_wait(uint64_t ns)
         uint64_t ticks = ns_to_ticks(ns, timer_defs[idx].handlers.rate);
         if (ticks == 0)
             ticks = 1;
-        w->count = 0;
-        w->target = ticks;
-        w->pending = 1;
+        __atomic_store_n(&w->count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->target, ticks, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->pending, 1, __ATOMIC_RELEASE);
         DEBUG_PRINT("[SysTimer] Timer wait start!\r\n");
 
         timer_defs_t *t = &timer_defs[idx];
@@ -162,7 +164,7 @@ void timer_wait(uint64_t ns)
         t->handlers.set_enable(&t->handlers, true);
 
         //Halt the cpu until this core's handler signals completion.
-        while (w->pending)
+        while (__atomic_load_n(&w->pending, __ATOMIC_ACQUIRE))
             halt();
 
         t->handlers.set_enable(&t->handlers, false);

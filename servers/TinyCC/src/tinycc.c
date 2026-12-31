@@ -2454,9 +2454,10 @@ static void parse_type_qualifiers(cc_t *cc, type_qual_t *q)
             continue;
         }
         if (is_kw(cc, "_Atomic")) {
+            cc_error(cc, peek(cc)->line,
+                     "_Atomic is not supported in Cardinal Kernel C; use __atomic_* intrinsics");
             advance(cc);
-            q->is_atomic = 1;
-            continue;
+            return;
         }
         if (is_kw(cc, "__cap")) {
             advance(cc);

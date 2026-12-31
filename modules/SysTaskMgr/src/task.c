@@ -33,9 +33,9 @@
 #define TASK_MAX_MAP_SIZE GiB(1)
 
 // thread/process id allocator
-static _Atomic cs_id cur_id = 1;
+static cs_id cur_id = 1;
 
-static _Atomic int process_count = 0;
+static int process_count = 0;
 
 // Per-core run queues. Shared-nothing scheduling: a task is created, scheduled,
 // and freed by a single owning core, so the cross-core use-after-free of an
@@ -49,8 +49,8 @@ static _Atomic int process_count = 0;
 // owner, so the shareable parts of a queue (its head + lock) must live here.
 static process_desc_t *run_queues[MAX_CORES] = {0};
 static int rq_locks[MAX_CORES] = {0};
-static _Atomic int registered_cores = 0; // also the next free run-queue index
-static _Atomic int rr_cursor = 0;        // round-robin assignment cursor
+static int registered_cores = 0; // also the next free run-queue index
+static int rr_cursor = 0;        // round-robin assignment cursor
 
 // current core description
 static TLS core_desc_t *core_descs = NULL;
@@ -213,10 +213,10 @@ static void rq_insert(int idx, process_desc_t *t)
 // must run on the BSP, and APs only begin pulling work once they register.
 static int pick_target_core(void)
 {
-    int n = registered_cores;
+    int n = __atomic_load_n(&registered_cores, __ATOMIC_ACQUIRE);
     if (n <= 1)
         return 0;
-    return (rr_cursor++) % n;
+    return __atomic_fetch_add(&rr_cursor, 1, __ATOMIC_RELAXED) % n;
 }
 
 // Find a task by id across every core's run queue. On success returns the task
@@ -241,7 +241,7 @@ static process_desc_t *find_task_locked(cs_id id)
         PANIC("[SysTaskMgr] find_task_locked called with interrupts enabled.");
     }
 
-    int n = registered_cores;
+    int n = __atomic_load_n(&registered_cores, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++)
     {
         local_spinlock_lock(&rq_locks[i]);
@@ -266,7 +266,7 @@ static cs_error create_task_core(const char *name, task_permissions_t perms, cs_
     if (perms != task_permissions_none && perms != task_permissions_kernel)
         return CS_INVALIDARG;
 
-    cs_id alloc_id = cur_id++;
+    cs_id alloc_id = __atomic_fetch_add(&cur_id, 1, __ATOMIC_RELAXED);
     uint8_t *kernel_stack = NULL;
 
     //Create the process address space and add it to the list
@@ -340,7 +340,7 @@ static cs_error create_task_core(const char *name, task_permissions_t perms, cs_
         target_core = 0;
     rq_insert(target_core, proc_info);
 
-    process_count++;
+    __atomic_fetch_add(&process_count, 1, __ATOMIC_RELAXED);
     *id = alloc_id;
     return CS_OK;
 
@@ -366,7 +366,7 @@ cs_error task_create_kernel(const char *name, task_permissions_t perms, cs_id *i
 //normal round-robin placement.
 cs_error task_create_kernel_oncore(const char *name, task_permissions_t perms, int core, cs_id *id)
 {
-    if (core < 0 || core >= registered_cores)
+    if (core < 0 || core >= __atomic_load_n(&registered_cores, __ATOMIC_ACQUIRE))
         core = -1;
     return create_task_core(name, perms, id, core);
 }
@@ -375,7 +375,7 @@ cs_error task_create_kernel_oncore(const char *name, task_permissions_t perms, i
 //index 0..task_corecount()-1). Grows as APs come online after task_release_aps.
 int task_corecount(void)
 {
-    return registered_cores;
+    return __atomic_load_n(&registered_cores, __ATOMIC_ACQUIRE);
 }
 
 static void NORETURN kernel_entry_handler(void *handler, void *arg)
@@ -766,7 +766,7 @@ static void destroy_task(process_desc_t *t)
     if (t->kernel_stack != NULL)
         free(t->kernel_stack - KERNEL_STACK_LEN);
     free(t);
-    process_count--;
+    __atomic_fetch_sub(&process_count, 1, __ATOMIC_RELAXED);
 }
 
 // Global reclaim list drained by the idle task with interrupts enabled and no
@@ -1878,7 +1878,7 @@ static void task_core_setup()
     //it can index run_queues[]/rq_locks[]. The slot's head/lock are statically
     //zero-initialized, so publishing the index (the atomic increment) is enough
     //to make the queue usable by other cores.
-    int idx = registered_cores++;
+    int idx = __atomic_fetch_add(&registered_cores, 1, __ATOMIC_ACQ_REL);
     if (idx >= MAX_CORES)
         PANIC("[SysTaskMgr] Too many cores.");
     core_descs->core_idx = idx;

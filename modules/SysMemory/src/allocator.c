@@ -35,7 +35,7 @@ _Static_assert(sizeof(mem_node_t) % 16 == 0,
                "mem_node_t header must keep data 16-byte aligned");
 
 static mem_node_t *root = NULL;
-static _Atomic uint32_t node_cnt = 0;
+static uint32_t node_cnt = 0;
 //Guards the shared free list across cores. cli() only blocks local-core
 //preemption; this lock blocks concurrent malloc/free on other cores. Always
 //taken after cli() so an interrupt on this core cannot deadlock against itself.

@@ -20,9 +20,9 @@
 #define KERNEL_GS_BASE_MSR (0xC0000102)
 
 static int mp_loc = 0;
-static _Atomic volatile int pos = 0;
+static int pos = 0;
 static TLS uint64_t* g_tls;
-static _Atomic int coreCount = 1;
+static int coreCount = 1;
 static volatile int core_ready = 0;
 
 void alloc_ap_stack(void);
@@ -80,7 +80,7 @@ int mp_init() {
 
         if((int)apic_id != interrupt_get_cpu_idx()) {
 
-            core_ready = 0;
+            __atomic_store_n(&core_ready, 0, __ATOMIC_RELEASE);
 
             alloc_ap_stack();
             interrupt_sendipi(apic_id, 0x0, ipi_delivery_mode_init);
@@ -94,7 +94,7 @@ int mp_init() {
 
                 // Bounded wait so a disabled/unresponsive AP cannot hang boot.
                 for(int waited = 0; waited < MP_AP_TIMEOUT_MS; waited += 10) {
-                    if(core_ready) {
+                    if(__atomic_load_n(&core_ready, __ATOMIC_ACQUIRE)) {
                         ready = true;
                         break;
                     }
@@ -115,7 +115,7 @@ int mp_init() {
 }
 
 int mp_corecount(void) {
-    return coreCount;
+    return __atomic_load_n(&coreCount, __ATOMIC_ACQUIRE);
 }
 
 //Entry point the scheduler hands to parked APs (set via mp_set_ap_entry).
@@ -127,8 +127,8 @@ void mp_set_ap_entry(void (*entry)(void)) {
 
 int mp_signalready() {
 
-    coreCount++;
-    core_ready = 1;
+    __atomic_fetch_add(&coreCount, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&core_ready, 1, __ATOMIC_RELEASE);
 
     //Park until the scheduler is online and hands us an entry point, then join it.
     while(ap_entry == NULL)

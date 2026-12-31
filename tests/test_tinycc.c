@@ -2400,6 +2400,13 @@ static void test_tinycc_review_regressions(void)
     CHECK(gs != NULL && gs->size == 16);
     tinycc_result_free(&res);
 
+    // The narrowed Cardinal Kernel C dialect rejects implicit `_Atomic`
+    // (explicit __atomic_* / __sync_* intrinsics are required instead).
+    CHECK(compile_fails_src(
+        "_Atomic int x;\n"
+        "int main(void) { return x; }\n",
+        "_Atomic is not supported"));
+
     // Language/layout fixes.
     CHECK_EQ_U(compile_ok_src(
         "struct U { char a[12]; long l; };\n"
