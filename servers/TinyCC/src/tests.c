@@ -15,6 +15,7 @@
 #include "tinycc.h"
 #include "tinycc_selfhost.h"
 #include "tinycc_selfhost_generated.h"
+#include "tinycc_kernel_generated.h"
 #include "SysTest/test.h"
 #include "SysTaskMgr/task.h"
 #include "SysVirtualMemory/vmem.h"
@@ -70,7 +71,7 @@ static int map_and_copy(map_rec_t *recs, int *nrec, uint64_t addr,
         recs[*nrec].used = true;
         (*nrec)++;
     }
-    if (len > 0)
+    if (len > 0 && src != NULL)
         memcpy((void *)(uintptr_t)addr, src, len);
     return 0;
 }
@@ -103,6 +104,8 @@ static int compile_and_call(const char *src, const char *sym, long a1, long a2,
     if (map_and_copy(recs, &nrec, res.text_addr, res.text, res.text_len) != 0)
         goto done;
     if (map_and_copy(recs, &nrec, res.data_addr, res.data, res.data_len) != 0)
+        goto done;
+    if (map_and_copy(recs, &nrec, res.bss_addr, NULL, res.bss_len) != 0)
         goto done;
 
     long (*f)(long, long) = (long (*)(long, long))(uintptr_t)fn;
@@ -584,6 +587,8 @@ static void test_includes(test_ctx_t *ctx)
         int mr = map_and_copy(recs, &nrec, res.text_addr, res.text, res.text_len);
         if (mr == 0)
             mr = map_and_copy(recs, &nrec, res.data_addr, res.data, res.data_len);
+        if (mr == 0)
+            mr = map_and_copy(recs, &nrec, res.bss_addr, NULL, res.bss_len);
         if (mr == 0) {
             long (*f)(long, long) = (long (*)(long, long))(uintptr_t)fn;
             TEST_CHECK_EQ_U(ctx, f(0, 0), 16);
@@ -624,6 +629,8 @@ static void test_includes(test_ctx_t *ctx)
         int mr = map_and_copy(recs, &nrec, res.text_addr, res.text, res.text_len);
         if (mr == 0)
             mr = map_and_copy(recs, &nrec, res.data_addr, res.data, res.data_len);
+        if (mr == 0)
+            mr = map_and_copy(recs, &nrec, res.bss_addr, NULL, res.bss_len);
         if (mr == 0) {
             long (*f)(long, long) = (long (*)(long, long))(uintptr_t)fn;
             TEST_CHECK_EQ_U(ctx, f(0, 0), 10);
@@ -987,6 +994,20 @@ static void test_user_task_executes_compiled_elf(test_ctx_t *ctx)
 }
 
 
+static const char *kernel_include_cb(void *ctx, const char *name, int is_angle,
+                                     size_t *len)
+{
+    (void)ctx;
+    (void)is_angle;
+    for (int i = 0; i < tinycc_kernel_file_count; i++) {
+        if (strcmp(name, tinycc_kernel_files[i].name) == 0) {
+            *len = strlen(tinycc_kernel_files[i].data);
+            return tinycc_kernel_files[i].data;
+        }
+    }
+    return NULL;
+}
+
 static const char *selfhost_include_cb(void *ctx, const char *name, int is_angle,
                                        size_t *len)
 {
@@ -1064,6 +1085,49 @@ static bool wait_user_magic(volatile unsigned long *alias,
     while (*alias != want && !timer_timeout_expired(&to))
         task_yield();
     return *alias == want;
+}
+
+// Compile the real kernel/common C amalgamation on-device. This is the
+// "TinyCC compiles the kernel" milestone: it exercises the OS headers, kernel
+// C dialect, intrinsics, and large .bss placement without needing a toy shim.
+static void test_kernel_compile(test_ctx_t *ctx)
+{
+    tinycc_result_t res;
+    int rc = tinycc_compile_ex(tinycc_kernel_src, 0x400000ULL,
+                               kernel_include_cb, NULL, &res);
+    TEST_CHECK_EQ_U(ctx, rc, 0);
+    if (rc != 0) {
+        DEBUG_PRINT("[TinyCC] kernel compile failed: ");
+        DEBUG_PRINT(res.err);
+        DEBUG_PRINT(" line=");
+        { char lb[24]; DEBUG_PRINT(ltoa((long long)res.line, lb, 10)); }
+        DEBUG_PRINT("\r\n");
+        tinycc_result_free(&res);
+        return;
+    }
+    TEST_CHECK(ctx, res.elf != NULL);
+    TEST_CHECK(ctx, res.bss_len >= 128UL * 1024 * 1024);
+    TEST_CHECK(ctx, res.elf_len < 4UL * 1024 * 1024);
+
+    static const char *const syms[] = {
+        "main", "elf_load", "ParseAndSaveBootInformation",
+        "bootstrap_malloc", "memset", "itoa",
+    };
+    for (unsigned i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
+        uint64_t addr = 0, size = 0;
+        int kind = 0;
+        TEST_CHECK_EQ_U(ctx, tinycc_find_symbol(&res, syms[i], &addr, &size, &kind), 0);
+        TEST_CHECK(ctx, kind == 1);
+    }
+    uint64_t addr = 0, size = 0;
+    int kind = 0;
+    TEST_CHECK_EQ_U(ctx, tinycc_find_symbol(&res, "bootstrap_alloc_area",
+                                            &addr, &size, &kind), 0);
+    TEST_CHECK_EQ_U(ctx, kind, 2);
+    TEST_CHECK_EQ_U(ctx, size, 128UL * 1024 * 1024);
+    TEST_CHECK(ctx, addr >= res.bss_addr &&
+                    addr + size <= res.bss_addr + res.bss_len);
+    tinycc_result_free(&res);
 }
 
 // Full two-stage on-device bootstrap: stage-1 (this module) compiles the
@@ -1247,6 +1311,7 @@ void tinycc_register_tests(void)
         {"language_edge_cases", test_language_edge_cases, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"char_escapes", test_char_escapes, TEST_RUN_INLINE},
+        {"kernel_compile", test_kernel_compile, TEST_RUN_TASK},
         {"selfhost_bootstrap", test_selfhost_bootstrap, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };

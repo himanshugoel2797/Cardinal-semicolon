@@ -20,7 +20,7 @@ int WEAK debug_handle_trap()
 
     const char *p = priv_s;
     print_str(p);
-    __asm__("cli\n\thlt");
+    cli(); halt();
     return 0;
 }
 

@@ -11,7 +11,7 @@
 static inline void local_spinlock_lock(int *x) {
     while (__sync_lock_test_and_set(x, 1)) {
         while (*x)
-            __asm__ volatile("pause");
+            pause();
     }
 }
 

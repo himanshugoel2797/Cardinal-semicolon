@@ -14,6 +14,7 @@
 #include "test_framework.h"
 #include "tinycc.h"
 #include "tinycc_selfhost_generated.h"
+#include "tinycc_kernel_generated.h"
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 static uint32_t rd32(const uint8_t *p) {
@@ -43,6 +44,20 @@ static const char *host_include(void *ctx, const char *name, int is_angle, size_
             "int helper(int x) { return x + BASE; }\n";
         *len = sizeof(more) - 1;
         return more;
+    }
+    return NULL;
+}
+
+static const char *kernel_host_include(void *ctx, const char *name,
+                                       int is_angle, size_t *len)
+{
+    (void)ctx;
+    (void)is_angle;
+    for (int i = 0; i < tinycc_kernel_file_count; i++) {
+        if (strcmp(name, tinycc_kernel_files[i].name) == 0) {
+            *len = strlen(tinycc_kernel_files[i].data);
+            return tinycc_kernel_files[i].data;
+        }
     }
     return NULL;
 }
@@ -84,7 +99,7 @@ void test_tinycc(void)
         CHECK_EQ_U(rd16(res.elf + 16), 2); // ET_EXEC
         CHECK_EQ_U(rd16(res.elf + 18), 62); // EM_x86_64
         CHECK_EQ_U(rd16(res.elf + 58), 64); // shentsize
-        CHECK_EQ_U(rd16(res.elf + 60), 4);  // shnum
+        CHECK_EQ_U(rd16(res.elf + 60), 5);  // shnum (text/data/bss/shstrtab + null)
         CHECK_EQ_U(rd64(res.elf + 24), res.entry);
         CHECK(res.entry >= res.text_addr && res.entry < res.text_addr + res.text_len);
         uint64_t addr = 0, size = 0;
@@ -150,6 +165,25 @@ void test_tinycc(void)
         uint64_t addr = 0;
         CHECK_EQ_U(tinycc_find_symbol(&res, "tinycc_compile_ex", &addr, NULL, NULL), 0);
         CHECK_EQ_U(tinycc_find_symbol(&res, "main", &addr, NULL, NULL), 0);
+    }
+    tinycc_result_free(&res);
+
+    // The real kernel/common C amalgamation compiles with the kernel dialect;
+    // large zero-initialized arrays (bootstrap_alloc_area) live in .bss.
+    CHECK_EQ_U(tinycc_compile_ex(tinycc_kernel_src, 0x400000ULL,
+                                 kernel_host_include, NULL, &res), 0);
+    if (res.elf != NULL) {
+        uint64_t addr = 0, size = 0;
+        int kind = 0;
+        CHECK(res.bss_len >= 128UL * 1024 * 1024);
+        CHECK(res.elf_len < 4UL * 1024 * 1024);
+        CHECK_EQ_U(tinycc_find_symbol(&res, "main", &addr, &size, &kind), 0);
+        CHECK_EQ_U(tinycc_find_symbol(&res, "elf_load", &addr, NULL, NULL), 0);
+        CHECK_EQ_U(tinycc_find_symbol(&res, "bootstrap_alloc_area",
+                                      &addr, &size, &kind), 0);
+        CHECK_EQ_U(kind, 2);
+        CHECK_EQ_U(size, 128UL * 1024 * 1024);
+        CHECK(addr >= res.bss_addr && addr + size <= res.bss_addr + res.bss_len);
     }
     tinycc_result_free(&res);
 }

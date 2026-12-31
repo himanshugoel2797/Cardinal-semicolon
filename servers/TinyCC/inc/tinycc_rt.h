@@ -45,6 +45,7 @@ int strncmp(const char *a, const char *b, size_t n);
 #define EV_CURRENT 1
 #define SHT_PROGBITS 1
 #define SHT_STRTAB 3
+#define SHT_NOBITS 8
 #define SHF_WRITE 0x1
 #define SHF_ALLOC 0x2
 #define SHF_EXECINSTR 0x4

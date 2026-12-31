@@ -143,6 +143,7 @@ typedef enum {
     ND_CALL,
     ND_ICALL,
     ND_SYSCALL,
+    ND_INTRIN,
     ND_COND,
     ND_PREINC,
     ND_PREDEC,
@@ -166,6 +167,26 @@ typedef enum {
     ND_VARDECL,
     ND_NULL_STMT,
 } node_kind_t;
+
+typedef enum {
+    INTRIN_OUTB,
+    INTRIN_INB,
+    INTRIN_OUTW,
+    INTRIN_INW,
+    INTRIN_OUTL,
+    INTRIN_INL,
+    INTRIN_WRMSR,
+    INTRIN_RDMSR,
+    INTRIN_HALT,
+    INTRIN_CLI,
+    INTRIN_STI,
+    INTRIN_PAUSE,
+    INTRIN_POPCNT64,
+    INTRIN_POPCNT32,
+    INTRIN_SYNC_LOCK_TEST_AND_SET,
+    INTRIN_SYNC_LOCK_RELEASE,
+    INTRIN_SYNC_SYNCHRONIZE,
+} intrinsic_t;
 
 struct node {
     node_kind_t kind;
@@ -214,7 +235,8 @@ struct symbol {
     int offset;      // local: positive distance below rbp
     int gid;         // index into globals[] (for globals)
     int fid;         // index into funcs[] (for functions)
-    int data_off;    // global data offset
+    int data_off;    // global data/bss offset
+    int in_bss;      // 1 when placed in .bss
     int init_kind;   // 0 none, 1 const, 2 string addr, 3 string bytes
     int64_t init_val;
     int init_str;
@@ -832,7 +854,19 @@ static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
                             if (strcmp(m->params[pi], pname) == 0) { found = pi; break; }
                         }
                         if (found >= 0) {
-                            if (sb_putn(&sub, astart[found], (size_t)(aend[found] - astart[found])) != 0) {
+                            sbuf_t arg_exp;
+                            memset(&arg_exp, 0, sizeof(arg_exp));
+                            if (expand_text(cc, &arg_exp, astart[found],
+                                            (size_t)(aend[found] - astart[found]),
+                                            depth + 1, block_comment, line, filename) != 0) {
+                                free(arg_exp.buf);
+                                free(sub.buf);
+                                return -1;
+                            }
+                            int ar = sb_putn(&sub, arg_exp.buf ? arg_exp.buf : "",
+                                             arg_exp.len);
+                            free(arg_exp.buf);
+                            if (ar != 0) {
                                 free(sub.buf); return -1;
                             }
                         } else if (m->is_variadic && strcmp(pname, "__VA_ARGS__") == 0) {
@@ -1176,6 +1210,30 @@ static void mark_once_file(cc_t *cc, const char *name)
     cc->once_files = f;
 }
 
+static char *splice_text(const char *src, size_t len, size_t *out_len)
+{
+    char *spliced = (char *)malloc(len + 1);
+    if (spliced == NULL)
+        return NULL;
+    size_t slen = 0;
+    for (size_t si = 0; si < len; si++) {
+        if (src[si] == '\\') {
+            if (si + 1 < len && src[si + 1] == '\n') {
+                si++;
+                continue;
+            }
+            if (si + 2 < len && src[si + 1] == '\r' && src[si + 2] == '\n') {
+                si += 2;
+                continue;
+            }
+        }
+        spliced[slen++] = src[si];
+    }
+    spliced[slen] = 0;
+    *out_len = slen;
+    return spliced;
+}
+
 static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                            pp_cond_t *cond_stack, int *cond_sp,
                            int *block_comment, int *line_no, int depth,
@@ -1335,9 +1393,26 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                 int inl = 0;
                 int is_angle = 0;
                 char close_ch = 0;
+                sbuf_t inc_exp;
+                memset(&inc_exp, 0, sizeof(inc_exp));
+                const char *inc_q = q;
+                const char *inc_end = line_end;
+                if (q < line_end && *q != '"' && *q != '<') {
+                    if (expand_text(cc, &inc_exp, q, (size_t)(line_end - q), 0,
+                                    block_comment, (*line_no), filename) != 0) {
+                        free(inc_exp.buf);
+                        return -1;
+                    }
+                    inc_q = inc_exp.buf;
+                    inc_end = inc_exp.buf + inc_exp.len;
+                    while (inc_q < inc_end && (*inc_q == ' ' || *inc_q == '\t')) inc_q++;
+                }
+                q = inc_q;
+                line_end = inc_end;
                 if (q < line_end && *q == '"') { close_ch = '"'; q++; }
                 else if (q < line_end && *q == '<') { close_ch = '>'; is_angle = 1; q++; }
                 else {
+                    free(inc_exp.buf);
                     cc_error(cc, (*line_no), "bad #include syntax");
                     return -1;
                 }
@@ -1346,10 +1421,12 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                     q++;
                 }
                 if (q >= line_end || *q != close_ch) {
+                    free(inc_exp.buf);
                     cc_error(cc, (*line_no), "unterminated #include name");
                     return -1;
                 }
                 iname[inl] = 0;
+                free(inc_exp.buf);
                 if (depth >= 16) {
                     cc_error(cc, (*line_no), "include nesting too deep");
                     return -1;
@@ -1368,8 +1445,17 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                     return -1;
                 }
                 int start_sp = *cond_sp;
-                if (preprocess_into(cc, out, inc, ilen, cond_stack, cond_sp,
-                                    block_comment, line_no, depth + 1, iname) != 0)
+                size_t inc_slen = 0;
+                char *inc_spliced = splice_text(inc, ilen, &inc_slen);
+                if (inc_spliced == NULL) {
+                    cc_error(cc, (*line_no), "out of memory");
+                    return -1;
+                }
+                int inc_rc = preprocess_into(cc, out, inc_spliced, inc_slen,
+                                             cond_stack, cond_sp, block_comment,
+                                             line_no, depth + 1, iname);
+                free(inc_spliced);
+                if (inc_rc != 0)
                     return -1;
                 if (*cond_sp != start_sp) {
                     cc_error(cc, (*line_no), "unterminated conditional in include");
@@ -1543,8 +1629,19 @@ static int preprocess_source(cc_t *cc)
     int cond_sp = 0;
     int block_comment = 0;
     int line_no = 0;
-    if (preprocess_into(cc, &out, cc->src, cc->src_len, cond_stack, &cond_sp,
-                        &block_comment, &line_no, 0, NULL) != 0) {
+    // Translation phase 2: splice backslash-newline continuations before
+    // directive parsing so multi-line macros/declarations work.
+    size_t slen = 0;
+    char *spliced = splice_text(cc->src, cc->src_len, &slen);
+    if (spliced == NULL) {
+        free(out.buf);
+        cc_error(cc, 0, "out of memory");
+        return -1;
+    }
+    int pp_rc = preprocess_into(cc, &out, spliced, slen, cond_stack, &cond_sp,
+                                &block_comment, &line_no, 0, NULL);
+    free(spliced);
+    if (pp_rc != 0) {
         free(out.buf);
         return -1;
     }
@@ -2004,7 +2101,8 @@ static void skip_type_qualifiers(cc_t *cc)
         if (is_kw(cc, "const") || is_kw(cc, "volatile") || is_kw(cc, "static") ||
             is_kw(cc, "extern") || is_kw(cc, "register") || is_kw(cc, "inline") ||
             is_kw(cc, "restrict") || is_kw(cc, "__restrict") || is_kw(cc, "__restrict__") ||
-            is_kw(cc, "__inline") || is_kw(cc, "__inline__") || is_kw(cc, "_Noreturn")) {
+            is_kw(cc, "__inline") || is_kw(cc, "__inline__") || is_kw(cc, "_Noreturn") ||
+            is_kw(cc, "_Atomic")) {
             advance(cc);
             continue;
         }
@@ -2032,6 +2130,42 @@ static type_t *parse_type(cc_t *cc)
         return NULL;
     for (;;) {
         skip_type_qualifiers(cc);
+        if (is_punct(cc, "(") && peek_n(cc, 1)->kind == TK_PUNCT &&
+            tok_text_is(peek_n(cc, 1), "*")) {
+            int look = 1;
+            while (peek_n(cc, look)->kind == TK_PUNCT &&
+                   tok_text_is(peek_n(cc, look), "*"))
+                look++;
+            if (!(peek_n(cc, look)->kind == TK_PUNCT &&
+                  tok_text_is(peek_n(cc, look), ")")))
+                break;
+            advance(cc); // (
+            int stars = 0;
+            while (consume_punct(cc, "*"))
+                stars++;
+            if (!expect_punct(cc, ")"))
+                return NULL;
+            if (!expect_punct(cc, "("))
+                return NULL;
+            int depth = 1;
+            while (depth > 0 && peek(cc)->kind != TK_EOF) {
+                if (is_punct(cc, "(")) { depth++; advance(cc); }
+                else if (is_punct(cc, ")")) { depth--; advance(cc); }
+                else advance(cc);
+            }
+            if (depth != 0) {
+                cc_error(cc, peek(cc)->line, "unterminated function pointer type");
+                return NULL;
+            }
+            type_t *ft = new_type(cc, TY_FUNC, 1, 1, t, 0);
+            if (ft == NULL)
+                return NULL;
+            type_t *ty = ptr_to(cc, ft);
+            for (int i = 1; i < stars; i++)
+                ty = ptr_to(cc, ty);
+            t = ty;
+            continue;
+        }
         if (!consume_punct(cc, "*"))
             break;
         t = ptr_to(cc, t);
@@ -2299,6 +2433,28 @@ static node_t *parse_expr(cc_t *cc);
 static node_t *parse_assign(cc_t *cc);
 static node_t *parse_unary(cc_t *cc);
 
+static int intrinsic_id(const char *name)
+{
+    if (strcmp(name, "__builtin_outb") == 0) return INTRIN_OUTB;
+    if (strcmp(name, "__builtin_inb") == 0) return INTRIN_INB;
+    if (strcmp(name, "__builtin_outw") == 0) return INTRIN_OUTW;
+    if (strcmp(name, "__builtin_inw") == 0) return INTRIN_INW;
+    if (strcmp(name, "__builtin_outl") == 0) return INTRIN_OUTL;
+    if (strcmp(name, "__builtin_inl") == 0) return INTRIN_INL;
+    if (strcmp(name, "__builtin_wrmsr") == 0) return INTRIN_WRMSR;
+    if (strcmp(name, "__builtin_rdmsr") == 0) return INTRIN_RDMSR;
+    if (strcmp(name, "__builtin_halt") == 0) return INTRIN_HALT;
+    if (strcmp(name, "__builtin_cli") == 0) return INTRIN_CLI;
+    if (strcmp(name, "__builtin_sti") == 0) return INTRIN_STI;
+    if (strcmp(name, "__builtin_pause") == 0) return INTRIN_PAUSE;
+    if (strcmp(name, "__builtin_popcnt64") == 0) return INTRIN_POPCNT64;
+    if (strcmp(name, "__builtin_popcnt32") == 0) return INTRIN_POPCNT32;
+    if (strcmp(name, "__sync_lock_test_and_set") == 0) return INTRIN_SYNC_LOCK_TEST_AND_SET;
+    if (strcmp(name, "__sync_lock_release") == 0) return INTRIN_SYNC_LOCK_RELEASE;
+    if (strcmp(name, "__sync_synchronize") == 0) return INTRIN_SYNC_SYNCHRONIZE;
+    return -1;
+}
+
 static node_t *parse_primary(cc_t *cc)
 {
     token_t *t = peek(cc);
@@ -2429,6 +2585,47 @@ static node_t *parse_primary(cc_t *cc)
             name[i] = t->start[i];
         name[nlen] = 0;
         advance(cc);
+
+        int iid = intrinsic_id(name);
+        if (iid >= 0 && consume_punct(cc, "(")) {
+            node_t *n = new_node(cc, ND_INTRIN, line);
+            if (n == NULL) return NULL;
+            n->op = iid;
+            node_t *args[4];
+            int nargs = 0;
+            if (!consume_punct(cc, ")")) {
+                for (;;) {
+                    node_t *a = parse_assign(cc);
+                    if (a == NULL) return NULL;
+                    if (nargs >= 4) {
+                        cc_error(cc, line, "too many intrinsic arguments");
+                        return NULL;
+                    }
+                    args[nargs++] = a;
+                    if (consume_punct(cc, ")"))
+                        break;
+                    if (!expect_punct(cc, ","))
+                        return NULL;
+                }
+            }
+            if (nargs > 0) {
+                n->args = (node_t **)arena_alloc(cc, (size_t)nargs * sizeof(node_t *));
+                if (n->args == NULL) return NULL;
+                for (int i = 0; i < nargs; i++)
+                    n->args[i] = args[i];
+            }
+            n->nargs = nargs;
+            if (iid == INTRIN_OUTB || iid == INTRIN_OUTW || iid == INTRIN_OUTL ||
+                iid == INTRIN_WRMSR || iid == INTRIN_HALT || iid == INTRIN_STI ||
+                iid == INTRIN_PAUSE || iid == INTRIN_SYNC_LOCK_RELEASE ||
+                iid == INTRIN_SYNC_SYNCHRONIZE)
+                n->ty = &ty_void_s;
+            else if (iid == INTRIN_RDMSR || iid == INTRIN_POPCNT64)
+                n->ty = &ty_long_s;
+            else
+                n->ty = &ty_int_s;
+            return n;
+        }
 
         if (strcmp(name, "__builtin_offsetof") == 0 && consume_punct(cc, "(")) {
             type_t *ty = parse_type(cc);
@@ -3020,6 +3217,7 @@ static type_t *parse_base_type(cc_t *cc)
     }
     if (consume_kw(cc, "long")) {
         (void)consume_kw(cc, "long");
+        (void)consume_kw(cc, "int");
         return is_unsigned ? &ty_ulong_s : &ty_long_s;
     }
     if (consume_kw(cc, "char")) return is_unsigned ? &ty_uchar_s : &ty_char_s;
@@ -3133,7 +3331,7 @@ static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name
                 cc_error(cc, line, "array size must be a constant expression");
                 return NULL;
             }
-            if (szval < 0 || szval > (64 * 1024 * 1024)) {
+            if (szval < 0 || szval > (1024 * 1024 * 1024)) {
                 cc_error(cc, line, "array size out of range");
                 return NULL;
             }
@@ -4387,18 +4585,35 @@ static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
 {
     symbol_t *fsym = find_or_create_func(cc, name, line);
     if (fsym == NULL) return;
-    if (fsym->defined) {
-        cc_error(cc, line, "duplicate function definition");
-        return;
-    }
+    bool was_defined = fsym->defined;
     fsym->ty = ret_ty;
     fsym->is_func = true;
     int fid = fsym->fid;
     func_t *fn = &cc->funcs[fid];
+    if (was_defined) {
+        // A later prototype is legal C; consume its parameter list without
+        // disturbing the existing definition's metadata.
+        if (!expect_punct(cc, "(")) return;
+        int depth = 1;
+        while (depth > 0 && peek(cc)->kind != TK_EOF) {
+            if (is_punct(cc, "(")) { depth++; advance(cc); }
+            else if (is_punct(cc, ")")) { depth--; advance(cc); }
+            else advance(cc);
+        }
+        if (depth != 0) {
+            cc_error(cc, line, "unterminated function prototype");
+            return;
+        }
+        skip_attributes(cc);
+        if (consume_punct(cc, ";"))
+            return;
+        cc_error(cc, line, "duplicate function definition");
+        return;
+    }
     fn->sym = fsym;
     fn->nparams = 0;
-    fn->defined = true;
-    fsym->defined = true;
+    fn->defined = false;
+    fsym->defined = false;
 
     cc->cur_func = fid;
     cc->local_offset = 0;
@@ -4442,6 +4657,7 @@ static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
         }
     }
 
+    skip_attributes(cc);
     if (consume_punct(cc, ";")) {
         // prototype only; mark undefined so calls still resolve by symbol
         fn->defined = false;
@@ -4451,6 +4667,8 @@ static void parse_function(cc_t *cc, type_t *ret_ty, char *name, int line)
         return;
     }
 
+    fn->defined = true;
+    fsym->defined = true;
     node_t *body = parse_block(cc);
     pop_scope(cc);
     cc->scope = NULL;
@@ -5341,6 +5559,97 @@ static void gen_expr(cc_t *cc, node_t *n)
         emit8(cc, 0x0F); emit8(cc, 0x05);                  // syscall
         return;
     }
+    case ND_INTRIN: {
+        for (int i = n->nargs - 1; i >= 0; i--) {
+            gen_expr(cc, n->args[i]);
+            emit_push_rax(cc);
+        }
+        if (n->nargs >= 1)
+            emit8(cc, 0x5F); // pop rdi
+        if (n->nargs >= 2)
+            emit8(cc, 0x5E); // pop rsi
+        switch (n->op) {
+        case INTRIN_OUTB:
+        case INTRIN_OUTW:
+        case INTRIN_OUTL:
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xFA); // mov rdx, rdi
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF0); // mov rax, rsi
+            if (n->op == INTRIN_OUTB) emit8(cc, 0xEE);
+            else if (n->op == INTRIN_OUTW) { emit8(cc, 0x66); emit8(cc, 0xEF); }
+            else emit8(cc, 0xEF);
+            break;
+        case INTRIN_INB:
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xFA); // mov rdx, rdi
+            emit8(cc, 0xEC); // in al, dx
+            emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, 0xB6); emit8(cc, 0xC0);
+            break;
+        case INTRIN_INW:
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xFA);
+            emit8(cc, 0x66); emit8(cc, 0xED); // in ax, dx
+            emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, 0xB7); emit8(cc, 0xC0);
+            break;
+        case INTRIN_INL:
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xFA);
+            emit8(cc, 0xED); // in eax, dx
+            emit8(cc, 0x89); emit8(cc, 0xC0); // mov eax, eax (zero extend)
+            break;
+        case INTRIN_WRMSR:
+            emit8(cc, 0x89); emit8(cc, 0xF9); // mov ecx, edi
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF0); // mov rax, rsi
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF2); // mov rdx, rsi
+            emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xEA); emit8(cc, 0x20); // shr rdx,32
+            emit8(cc, 0x0F); emit8(cc, 0x30); // wrmsr
+            emit8(cc, 0x31); emit8(cc, 0xC0);
+            break;
+        case INTRIN_RDMSR:
+            emit8(cc, 0x89); emit8(cc, 0xF9); // mov ecx, edi
+            emit8(cc, 0x0F); emit8(cc, 0x32); // rdmsr
+            emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xE2); emit8(cc, 0x20); // shl rdx,32
+            emit8(cc, 0x48); emit8(cc, 0x09); emit8(cc, 0xD0); // or rax,rdx
+            break;
+        case INTRIN_HALT:
+            emit8(cc, 0xF4);
+            break;
+        case INTRIN_CLI:
+            emit8(cc, 0x9C); // pushfq
+            emit8(cc, 0x58); // pop rax
+            emit8(cc, 0xFA); // cli
+            emit8(cc, 0x48); emit8(cc, 0x25);
+            emit32(cc, 0x200); // and rax, 0x200
+            break;
+        case INTRIN_STI: {
+            int skip = new_label(cc);
+            emit8(cc, 0x48); emit8(cc, 0x85); emit8(cc, 0xFF); // test rdi,rdi
+            emit_jcc_label(cc, 0x84, skip);
+            emit8(cc, 0xFB); // sti
+            bind_label(cc, skip);
+            break;
+        }
+        case INTRIN_PAUSE:
+            emit8(cc, 0xF3); emit8(cc, 0x90);
+            break;
+        case INTRIN_POPCNT64:
+            emit8(cc, 0xF3); emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, 0xB8); emit8(cc, 0xC7);
+            break;
+        case INTRIN_POPCNT32:
+            emit8(cc, 0xF3); emit8(cc, 0x0F); emit8(cc, 0xB8); emit8(cc, 0xC7);
+            break;
+        case INTRIN_SYNC_LOCK_TEST_AND_SET:
+            emit8(cc, 0x89); emit8(cc, 0xF0); // mov eax, esi
+            emit8(cc, 0x87); emit8(cc, 0x07); // xchg [rdi], eax
+            break;
+        case INTRIN_SYNC_LOCK_RELEASE:
+            emit8(cc, 0xC7); emit8(cc, 0x07); emit32(cc, 0); // mov dword [rdi], 0
+            emit8(cc, 0x31); emit8(cc, 0xC0);
+            break;
+        case INTRIN_SYNC_SYNCHRONIZE:
+            emit8(cc, 0x0F); emit8(cc, 0xAE); emit8(cc, 0xF0); // mfence
+            break;
+        default:
+            break;
+        }
+        return;
+    }
     default:
         cc_error(cc, n->line, "unsupported expression");
         return;
@@ -5723,8 +6032,10 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     size_t text_len = cc->code_len;
     uint64_t data_base = align_up(text_base + text_len, 4096);
 
-    // Layout globals.
+    // Layout globals: zero-initialized objects go to .bss (NOBITS) so large
+    // kernel arrays do not bloat the image.
     size_t data_cursor = 0;
+    size_t bss_cursor = 0;
     for (int i = 0; i < cc->nglobals; i++) {
         symbol_t *g = cc->globals[i];
         if (!g->defined) {
@@ -5737,9 +6048,17 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
         }
         size_t al = g->ty->align;
         if (al < 1) al = 1;
-        data_cursor = align_up(data_cursor, al);
-        g->data_off = (int)data_cursor;
-        data_cursor += g->ty->size;
+        if (g->init_kind == 0 && g->ginit == NULL) {
+            bss_cursor = align_up(bss_cursor, al);
+            g->data_off = (int)bss_cursor;
+            g->in_bss = 1;
+            bss_cursor += g->ty->size;
+        } else {
+            data_cursor = align_up(data_cursor, al);
+            g->data_off = (int)data_cursor;
+            g->in_bss = 0;
+            data_cursor += g->ty->size;
+        }
     }
     // Layout string literals.
     for (int i = 0; i < cc->nstrings; i++) {
@@ -5747,6 +6066,8 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
         data_cursor += (size_t)cc->strings[i].len + 1;
     }
     size_t data_len = data_cursor;
+    size_t bss_len = bss_cursor;
+    uint64_t bss_base = align_up(data_base + data_len, 4096);
     size_t data_alloc = data_len ? data_len : 1;
     uint8_t *data = (uint8_t *)malloc(data_alloc);
     if (data == NULL) {
@@ -5758,6 +6079,8 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     // Fill globals.
     for (int i = 0; i < cc->nglobals; i++) {
         symbol_t *g = cc->globals[i];
+        if (g->in_bss)
+            continue;
         uint8_t *dst = data + g->data_off;
         if (g->init_kind == 1) {
             if (g->ty->kind == TY_ARRAY) {
@@ -5846,7 +6169,8 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
                 free(data);
                 return -1;
             }
-            uint64_t addr = data_base + (uint64_t)cc->globals[f->id]->data_off;
+            symbol_t *fg = cc->globals[f->id];
+            uint64_t addr = (fg->in_bss ? bss_base : data_base) + (uint64_t)fg->data_off;
             write_le(p, addr, 8);
         } else if (f->kind == 3) {
             if (f->id < 0 || f->id >= cc->nstrings) {
@@ -5883,13 +6207,14 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     }
 
     // Build ELF file.
-    const char shstr[] = "\0.text\0.data\0.shstrtab\0";
+    const char shstr[] = "\0.text\0.data\0.bss\0.shstrtab\0";
     const size_t shstr_len = sizeof(shstr) - 1;
     size_t text_off = 64;
     size_t data_off = align_up(text_off + text_len, 16);
-    size_t shstr_off = align_up(data_off + data_len, 16);
+    size_t bss_off = align_up(data_off + data_len, 16);
+    size_t shstr_off = bss_off;
     size_t shoff = align_up(shstr_off + shstr_len, 8);
-    size_t total = shoff + 4 * 64;
+    size_t total = shoff + 5 * 64;
 
     uint8_t *elf = (uint8_t *)malloc(total);
     if (elf == NULL) {
@@ -5915,8 +6240,8 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     write_le(elf + 54, 0, 2); // e_phentsize
     write_le(elf + 56, 0, 2); // e_phnum
     write_le(elf + 58, 64, 2); // e_shentsize
-    write_le(elf + 60, 4, 2); // e_shnum
-    write_le(elf + 62, 3, 2); // e_shstrndx
+    write_le(elf + 60, 5, 2); // e_shnum
+    write_le(elf + 62, 4, 2); // e_shstrndx
 
     if (text_len) memcpy(elf + text_off, cc->code, text_len);
     if (data_len) memcpy(elf + data_off, data, data_len);
@@ -5940,14 +6265,22 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     write_le(sh + 128 + 24, data_off, 8);
     write_le(sh + 128 + 32, data_len, 8);
     write_le(sh + 128 + 48, 16, 8);
-    // [3] .shstrtab
-    write_le(sh + 192 + 0, 13, 4);
-    write_le(sh + 192 + 4, SHT_STRTAB, 4);
-    write_le(sh + 192 + 8, 0, 8);
-    write_le(sh + 192 + 16, 0, 8);
-    write_le(sh + 192 + 24, shstr_off, 8);
-    write_le(sh + 192 + 32, shstr_len, 8);
-    write_le(sh + 192 + 48, 1, 8);
+    // [3] .bss (NOBITS; occupies no file bytes)
+    write_le(sh + 192 + 0, 13, 4); // ".bss"
+    write_le(sh + 192 + 4, SHT_NOBITS, 4);
+    write_le(sh + 192 + 8, SHF_ALLOC | SHF_WRITE, 8);
+    write_le(sh + 192 + 16, bss_base, 8);
+    write_le(sh + 192 + 24, bss_off, 8);
+    write_le(sh + 192 + 32, bss_len, 8);
+    write_le(sh + 192 + 48, 16, 8);
+    // [4] .shstrtab
+    write_le(sh + 256 + 0, 18, 4);
+    write_le(sh + 256 + 4, SHT_STRTAB, 4);
+    write_le(sh + 256 + 8, 0, 8);
+    write_le(sh + 256 + 16, 0, 8);
+    write_le(sh + 256 + 24, shstr_off, 8);
+    write_le(sh + 256 + 32, shstr_len, 8);
+    write_le(sh + 256 + 48, 1, 8);
 
     // Populate result.
     out->elf = elf;
@@ -5957,6 +6290,8 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
     out->data_addr = data_base;
     out->text_len = text_len;
     out->data_len = data_len;
+    out->bss_addr = bss_base;
+    out->bss_len = bss_len;
 
     out->text = (uint8_t *)malloc(text_len ? text_len : 1);
     out->data = (uint8_t *)malloc(data_alloc);
@@ -6003,7 +6338,7 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
         if (nm == NULL) { cc_error(cc, 0, "out of memory"); return -1; }
         for (int j = 0; j <= nl; j++) nm[j] = g->name[j];
         out->sym_names[si] = nm;
-        out->syms[si].addr = data_base + (uint64_t)g->data_off;
+        out->syms[si].addr = (g->in_bss ? bss_base : data_base) + (uint64_t)g->data_off;
         out->syms[si].size = g->ty->size;
         out->syms[si].kind = 2;
         si++;
@@ -6090,6 +6425,7 @@ int tinycc_compile_ex(const char *src, uint64_t text_base,
     cc.epilogue_label = -1;
     cc.include_fn = include_fn;
     cc.include_ctx = include_ctx;
+    (void)define_macro(&cc, "__TINYC__", "1", 0);
 
     int rc = 0;
     if (preprocess_source(&cc) != 0) {

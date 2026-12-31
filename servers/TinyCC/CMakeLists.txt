@@ -21,12 +21,38 @@ ADD_CUSTOM_COMMAND(
 )
 ADD_CUSTOM_TARGET(TinyCC_selfhost_generated DEPENDS "${TINYCC_SELFHOST_HEADER}")
 
+FILE(GLOB_RECURSE TINYCC_KERNEL_DEPS
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../common/inc/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/inc/*.h")
+SET(TINYCC_KERNEL_SRCS
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/bootstrap_alloc.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/elf.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/initrd.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/load_script.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/symbol_db.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/main.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/src/platform/x86_64/pc/multiboot2.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/list.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/memory.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/queue.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/stdlib.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../common/src/time.c")
+SET(TINYCC_KERNEL_HEADER "${TINYCC_SELFHOST_GEN_DIR}/tinycc_kernel_generated.h")
+ADD_CUSTOM_COMMAND(
+    OUTPUT "${TINYCC_KERNEL_HEADER}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/gen-tinycc-kernel.py" "${TINYCC_KERNEL_HEADER}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/gen-tinycc-kernel.py"
+            ${TINYCC_KERNEL_SRCS} ${TINYCC_KERNEL_DEPS}
+    COMMENT "Generating TinyCC kernel amalgamation"
+)
+ADD_CUSTOM_TARGET(TinyCC_kernel_generated DEPENDS "${TINYCC_KERNEL_HEADER}")
+
 FILE(GLOB SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c)
 FILE(GLOB ISA_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/${CUR_ISA}/*.c)
 FILE(GLOB PLATFORM_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/${CUR_ISA}/${CUR_PLATFORM}/*.c)
 
 ADD_EXECUTABLE(${CELF_NAME}.elf "${SRCS}" "${ISA_SRCS}" "${PLATFORM_SRCS}")
-ADD_DEPENDENCIES(${CELF_NAME}.elf TinyCC_selfhost_generated)
+ADD_DEPENDENCIES(${CELF_NAME}.elf TinyCC_selfhost_generated TinyCC_kernel_generated)
 
 ADD_CUSTOM_TARGET(${CELF_NAME}.celf ALL
     DEPENDS ${CELF_NAME}.elf

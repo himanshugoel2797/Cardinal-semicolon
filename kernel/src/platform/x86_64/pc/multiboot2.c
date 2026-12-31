@@ -157,17 +157,17 @@ void ParseAndSaveBootInformation(void *boot_info, uint32_t magic) {
             if (tag_size >=
                 sizeof(struct multiboot_tag_framebuffer_common) + 6) {
                 bootInfo.FramebufferRedFieldPosition =
-                    framebuffer->framebuffer_red_field_position;
+                    framebuffer->color.rgb.framebuffer_red_field_position;
                 bootInfo.FramebufferRedMaskSize =
-                    framebuffer->framebuffer_red_mask_size;
+                    framebuffer->color.rgb.framebuffer_red_mask_size;
                 bootInfo.FramebufferGreenFieldPosition =
-                    framebuffer->framebuffer_green_field_position;
+                    framebuffer->color.rgb.framebuffer_green_field_position;
                 bootInfo.FramebufferGreenMaskSize =
-                    framebuffer->framebuffer_green_mask_size;
+                    framebuffer->color.rgb.framebuffer_green_mask_size;
                 bootInfo.FramebufferBlueFieldPosition =
-                    framebuffer->framebuffer_blue_field_position;
+                    framebuffer->color.rgb.framebuffer_blue_field_position;
                 bootInfo.FramebufferBlueMaskSize =
-                    framebuffer->framebuffer_blue_mask_size;
+                    framebuffer->color.rgb.framebuffer_blue_mask_size;
             }
         }
         break;

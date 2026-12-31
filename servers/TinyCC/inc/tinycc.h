@@ -26,6 +26,8 @@ typedef struct {
     uint64_t data_addr;  // virtual address of .data
     size_t text_len;
     size_t data_len;
+    uint64_t bss_addr;   // virtual address of .bss
+    size_t bss_len;
     uint8_t *text;       // raw .text bytes (malloc'd; alias into elf okay? copied)
     uint8_t *data;       // raw .data bytes (malloc'd)
     char **sym_names;    // symbol names (malloc'd copies)
