@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import re
+import struct
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -36,12 +37,15 @@ from interpreter import (  # noqa: E402
     BOOL,
     VOID,
     FLOAT_TYPES,
+    F32,
+    F64,
     StructType,
     EnumType,
     VecType,
     PrimType,
     int_bits,
     SIGNED_INT_TYPES,
+    UNSIGNED_INT_TYPES,
     type_name,
     CardinalError,
 )
@@ -52,6 +56,7 @@ class CompileError(CardinalError):
 
 
 ARG_REGS = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"]
+FLOAT_ARG_REGS = ["%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7"]
 
 
 def align_up(v: int, a: int) -> int:
@@ -98,11 +103,60 @@ class Compiler:
         return ty
 
     def is_supported_scalar(self, ty: Type) -> bool:
-        return ty in INT_TYPES or ty in (BOOL, VOID)
+        return ty in INT_TYPES or ty in FLOAT_TYPES or ty in (BOOL, VOID)
 
     def require_scalar(self, ty: Type, node: Any, what: str = "expression") -> None:
         if not self.is_supported_scalar(ty):
             raise self.err(f"compiler spike does not yet support {what} of type {type_name(ty)}", node)
+
+    def is_float(self, ty: Type) -> bool:
+        return ty in FLOAT_TYPES
+
+    def float_suffix(self, ty: Type) -> str:
+        return "ss" if ty == F32 else "sd"
+
+    def emit_load_slot(self, slot: int, ty: Type) -> None:
+        if ty == F32:
+            self.emit(f"  movss -{slot}(%rbp), %xmm0")
+        elif ty == F64:
+            self.emit(f"  movsd -{slot}(%rbp), %xmm0")
+        else:
+            self.emit(f"  movq -{slot}(%rbp), %rax")
+
+    def emit_store_slot(self, slot: int, ty: Type) -> None:
+        if ty == F32:
+            self.emit(f"  movss %xmm0, -{slot}(%rbp)")
+        elif ty == F64:
+            self.emit(f"  movsd %xmm0, -{slot}(%rbp)")
+        else:
+            self.emit(f"  movq %rax, -{slot}(%rbp)")
+
+    def emit_push_value(self, ty: Type) -> None:
+        if self.is_float(ty):
+            self.emit("  movq %xmm0, %rax")
+        self.emit("  pushq %rax")
+
+    def emit_pop_bits_to_rax(self) -> None:
+        self.emit("  popq %rax")
+
+    def emit_float_literal(self, value: float, ty: Type) -> None:
+        if ty == F32:
+            try:
+                bits = struct.unpack("<I", struct.pack("<f", value))[0]
+            except OverflowError:
+                bits = 0xFF800000 if value < 0 else 0x7F800000
+            self.emit(f"  movl ${bits}, %eax")
+            self.emit("  movd %eax, %xmm0")
+        else:
+            try:
+                bits = struct.unpack("<Q", struct.pack("<d", value))[0]
+            except OverflowError:
+                bits = 0xFFF0000000000000 if value < 0 else 0x7FF0000000000000
+            if bits <= 0x7FFFFFFF:
+                self.emit(f"  movl ${bits}, %eax")
+            else:
+                self.emit(f"  movabsq ${bits}, %rax")
+            self.emit("  movq %rax, %xmm0")
 
     def compile(self) -> str:
         self.emit(".text")
@@ -121,21 +175,57 @@ class Compiler:
         self.loop_stack = []
         asm_name = self.asm_name(fn.name)
         self.return_label = self.label(f"ret_{asm_name}")
-        if len(fn.params) > len(ARG_REGS):
-            raise self.err("compiler spike supports at most 6 parameters", fn.body[0] if fn.body else None)
         self.require_scalar(fn.ret, fn.body[0] if fn.body else None, "return type")
         for _, pty in fn.params:
             self.require_scalar(pty, fn.body[0] if fn.body else None, "parameter type")
 
         body_lines_start = len(self.lines)
-        # Reserve parameter slots and store incoming registers.
+        # Reserve parameter slots and store incoming registers (SysV-style
+        # independent integer/SSE register classes for this spike).
         param_stores: List[str] = []
-        for i, (pname, pty) in enumerate(fn.params):
+        int_idx = 0
+        float_idx = 0
+        for pname, pty in fn.params:
+            if pty in FLOAT_TYPES:
+                if float_idx >= len(FLOAT_ARG_REGS):
+                    raise self.err("compiler spike supports at most 8 float parameters", fn.body[0] if fn.body else None)
+                reg = FLOAT_ARG_REGS[float_idx]
+                float_idx += 1
+            else:
+                if int_idx >= len(ARG_REGS):
+                    raise self.err("compiler spike supports at most 6 integer parameters", fn.body[0] if fn.body else None)
+                reg = ARG_REGS[int_idx]
+                int_idx += 1
             slot = self.alloc_slot()
             self.scopes[0][pname] = (slot, pty)
-            param_stores.append(f"  movq {ARG_REGS[i]}, -{slot}(%rbp)")
+            if pty == F32:
+                param_stores.append(f"  movss {reg}, -{slot}(%rbp)")
+            elif pty == F64:
+                param_stores.append(f"  movsd {reg}, -{slot}(%rbp)")
+            elif pty == BOOL:
+                param_stores.append(f"  movq {reg}, %rax")
+                param_stores.append("  testq %rax, %rax")
+                param_stores.append("  setne %al")
+                param_stores.append("  movzbq %al, %rax")
+                param_stores.append(f"  movq %rax, -{slot}(%rbp)")
+            elif int_bits(pty) == 64:
+                param_stores.append(f"  movq {reg}, -{slot}(%rbp)")
+            else:
+                # Normalize incoming register values to the declared width so
+                # externally supplied out-of-width values are truncated.
+                param_stores.append(f"  movq {reg}, %rax")
+                # Temporarily emit normalization into a local list so the
+                # frame/prologue ordering stays intact.
+                saved_lines = self.lines
+                self.lines = []
+                self.normalize(pty)
+                param_stores.extend(self.lines)
+                self.lines = saved_lines
+                param_stores.append(f"  movq %rax, -{slot}(%rbp)")
         body_ty = self.compile_body(fn.body, expected=fn.ret)
-        if fn.ret != VOID:
+        if fn.ret in FLOAT_TYPES:
+            pass  # value already in xmm0
+        elif fn.ret != VOID:
             self.normalize(fn.ret)
         else:
             self.emit("  xorl %eax, %eax")
@@ -190,10 +280,11 @@ class Compiler:
             self.normalize(ty)
             return ty
         if isinstance(node, float):
-            raise self.err("compiler spike does not yet support float codegen", node)
+            self.emit_float_literal(node, ty)
+            return ty
         if isinstance(node, Symbol):
             slot, vty = self.lookup_var(str(node), node)
-            self.emit(f"  movq -{slot}(%rbp), %rax")
+            self.emit_load_slot(slot, vty)
             return vty
         if not isinstance(node, SList) or not node:
             raise self.err("unsupported expression in compiler", node)
@@ -217,9 +308,7 @@ class Compiler:
         if h in ("&", "|", "^", "<<", ">>"):
             return self.compile_bitwise(h, node, ty)
         if h == "as":
-            self.compile_expr(node[1])
-            self.normalize(ty)
-            return ty
+            return self.compile_cast(node, ty)
         if h == "let":
             self.compile_let(node, ty)
             return ty
@@ -229,8 +318,9 @@ class Compiler:
         if h == "set!":
             self.compile_expr(node[2])
             slot, vty = self.lookup_var(str(node[1]), node[1])
-            self.normalize(vty)
-            self.emit(f"  movq %rax, -{slot}(%rbp)")
+            if not self.is_float(vty):
+                self.normalize(vty)
+            self.emit_store_slot(slot, vty)
             self.emit("  xorl %eax, %eax")
             return VOID
         if h == "if":
@@ -260,7 +350,7 @@ class Compiler:
             return VOID
         if h == "return":
             self.compile_expr(node[1])
-            if self.fn is not None:
+            if self.fn is not None and not self.is_float(self.fn.ret):
                 self.normalize(self.fn.ret)
             self.emit(f"  jmp {self.return_label}")
             return VOID
@@ -289,26 +379,55 @@ class Compiler:
                 self.emit("  movl %eax, %eax")
 
     def compile_arith(self, op: str, node: Any, ty: Type) -> Type:
+        isf = self.is_float(ty)
+        if isf and op == "%":
+            raise self.err("compiler spike does not yet support float modulo", node)
         if len(node) == 2:
             self.compile_expr(node[1])
             if op == "-":
-                self.emit("  negq %rax")
-            self.normalize(ty)
+                if isf:
+                    if ty == F32:
+                        self.emit("  movl $2147483648, %eax")
+                        self.emit("  movd %eax, %xmm1")
+                        self.emit("  xorps %xmm1, %xmm0")
+                    else:
+                        self.emit("  movabsq $-9223372036854775808, %rax")
+                        self.emit("  movq %rax, %xmm1")
+                        self.emit("  xorpd %xmm1, %xmm0")
+                else:
+                    self.emit("  negq %rax")
+            if not isf:
+                self.normalize(ty)
             return ty
         if op in ("+", "*") and len(node) > 3:
             # Fold left-associatively.
             self.compile_expr(node[1])
             for arg in node[2:]:
-                self.emit("  pushq %rax")
+                self.emit_push_value(ty)
                 self.compile_expr(arg)
-                self.emit("  movq %rax, %rcx")
-                self.emit("  popq %rax")
-                self.emit(f"  {'addq' if op == '+' else 'imulq'} %rcx, %rax")
-                self.normalize(ty)
+                if isf:
+                    self.emit("  movaps %xmm0, %xmm1")
+                    self.emit_pop_bits_to_rax()
+                    self.emit("  movq %rax, %xmm0")
+                    sfx = self.float_suffix(ty)
+                    self.emit(f"  {'add' if op == '+' else 'mul'}{sfx} %xmm1, %xmm0")
+                else:
+                    self.emit("  movq %rax, %rcx")
+                    self.emit("  popq %rax")
+                    self.emit(f"  {'addq' if op == '+' else 'imulq'} %rcx, %rax")
+                    self.normalize(ty)
             return ty
         self.compile_expr(node[1])
-        self.emit("  pushq %rax")
+        self.emit_push_value(ty)
         self.compile_expr(node[2])
+        if isf:
+            self.emit("  movaps %xmm0, %xmm1")
+            self.emit_pop_bits_to_rax()
+            self.emit("  movq %rax, %xmm0")
+            sfx = self.float_suffix(ty)
+            mn = {"+": "add", "-": "sub", "*": "mul", "/": "div"}[op]
+            self.emit(f"  {mn}{sfx} %xmm1, %xmm0")
+            return ty
         self.emit("  movq %rax, %rcx")
         self.emit("  popq %rax")
         unsigned = ty in INT_TYPES and ty not in SIGNED_INT_TYPES
@@ -338,6 +457,36 @@ class Compiler:
 
     def compile_compare(self, op: str, node: Any) -> Type:
         lt = self.node_type(node[1])
+        if self.is_float(lt):
+            self.compile_expr(node[1])
+            self.emit_push_value(lt)
+            self.compile_expr(node[2])
+            self.emit("  movaps %xmm0, %xmm1")
+            self.emit_pop_bits_to_rax()
+            self.emit("  movq %rax, %xmm0")
+            self.emit(f"  ucomi{self.float_suffix(lt)} %xmm1, %xmm0")
+            if op == "==":
+                self.emit("  sete %al")
+                self.emit("  setnp %cl")
+                self.emit("  andb %cl, %al")
+            elif op == "!=":
+                self.emit("  setne %al")
+                self.emit("  setp %cl")
+                self.emit("  orb %cl, %al")
+            elif op == "<":
+                self.emit("  setb %al")
+                self.emit("  setnp %cl")
+                self.emit("  andb %cl, %al")
+            elif op == "<=":
+                self.emit("  setbe %al")
+                self.emit("  setnp %cl")
+                self.emit("  andb %cl, %al")
+            elif op == ">":
+                self.emit("  seta %al")
+            else:
+                self.emit("  setae %al")
+            self.emit("  movzbq %al, %rax")
+            return BOOL
         self.compile_expr(node[1])
         self.emit("  pushq %rax")
         self.compile_expr(node[2])
@@ -398,6 +547,97 @@ class Compiler:
         self.normalize(ty)
         return ty
 
+    def compile_cast(self, node: Any, ty: Type) -> Type:
+        src = self.node_type(node[1])
+        self.compile_expr(node[1])
+        if src == ty:
+            return ty
+        if src in INT_TYPES and ty in INT_TYPES:
+            self.normalize(ty)
+            return ty
+        if src in INT_TYPES and ty in FLOAT_TYPES:
+            # Signed/unsigned integer -> float. For unsigned 64 values, use
+            # the standard split conversion; smaller unsigned values fit in
+            # signed 64-bit after zero extension.
+            if src in INT_TYPES and src not in SIGNED_INT_TYPES and int_bits(src) == 64:
+                l_neg = self.label("cvtu64_neg")
+                l_done = self.label("cvtu64_done")
+                if ty == F32:
+                    self.emit("  testq %rax, %rax")
+                    self.emit(f"  js {l_neg}")
+                    self.emit("  cvtsi2ssq %rax, %xmm0")
+                    self.emit(f"  jmp {l_done}")
+                    self.emit_label(l_neg)
+                    self.emit("  movq %rax, %rcx")
+                    self.emit("  andq $1, %rax")
+                    self.emit("  shrq $1, %rcx")
+                    self.emit("  orq %rcx, %rax")
+                    self.emit("  cvtsi2ssq %rax, %xmm0")
+                    self.emit("  addss %xmm0, %xmm0")
+                    self.emit_label(l_done)
+                else:
+                    self.emit("  testq %rax, %rax")
+                    self.emit(f"  js {l_neg}")
+                    self.emit("  cvtsi2sdq %rax, %xmm0")
+                    self.emit(f"  jmp {l_done}")
+                    self.emit_label(l_neg)
+                    self.emit("  movq %rax, %rcx")
+                    self.emit("  andq $1, %rax")
+                    self.emit("  shrq $1, %rcx")
+                    self.emit("  orq %rcx, %rax")
+                    self.emit("  cvtsi2sdq %rax, %xmm0")
+                    self.emit("  addsd %xmm0, %xmm0")
+                    self.emit_label(l_done)
+            else:
+                if ty == F32:
+                    self.emit("  cvtsi2ssq %rax, %xmm0")
+                else:
+                    self.emit("  cvtsi2sdq %rax, %xmm0")
+            return ty
+        if src in FLOAT_TYPES and ty in INT_TYPES:
+            if ty in UNSIGNED_INT_TYPES and int_bits(ty) == 64:
+                l_big = self.label("f2u64_big")
+                l_done = self.label("f2u64_done")
+                if src == F32:
+                    self.emit("  movl $1593835520, %eax")  # 2^63 as f32 bits
+                    self.emit("  movd %eax, %xmm1")
+                    self.emit("  ucomiss %xmm1, %xmm0")
+                    self.emit(f"  jae {l_big}")
+                    self.emit("  cvttss2siq %xmm0, %rax")
+                    self.emit(f"  jmp {l_done}")
+                    self.emit_label(l_big)
+                    self.emit("  subss %xmm1, %xmm0")
+                    self.emit("  cvttss2siq %xmm0, %rax")
+                    self.emit("  movabsq $-9223372036854775808, %rcx")
+                    self.emit("  xorq %rcx, %rax")
+                else:
+                    self.emit("  movabsq $0x43e0000000000000, %rax")  # 2^63
+                    self.emit("  movq %rax, %xmm1")
+                    self.emit("  ucomisd %xmm1, %xmm0")
+                    self.emit(f"  jae {l_big}")
+                    self.emit("  cvttsd2siq %xmm0, %rax")
+                    self.emit(f"  jmp {l_done}")
+                    self.emit_label(l_big)
+                    self.emit("  subsd %xmm1, %xmm0")
+                    self.emit("  cvttsd2siq %xmm0, %rax")
+                    self.emit("  movabsq $-9223372036854775808, %rcx")
+                    self.emit("  xorq %rcx, %rax")
+                self.emit_label(l_done)
+                return ty
+            if src == F32:
+                self.emit("  cvttss2siq %xmm0, %rax")
+            else:
+                self.emit("  cvttsd2siq %xmm0, %rax")
+            self.normalize(ty)
+            return ty
+        if src in FLOAT_TYPES and ty in FLOAT_TYPES:
+            if src == F32 and ty == F64:
+                self.emit("  cvtss2sd %xmm0, %xmm0")
+            elif src == F64 and ty == F32:
+                self.emit("  cvtsd2ss %xmm0, %xmm0")
+            return ty
+        raise self.err(f"compiler spike cannot cast {type_name(src)} to {type_name(ty)}", node)
+
     def compile_let(self, node: Any, ty: Type) -> None:
         bindings = node[1]
         self.scopes.append({})
@@ -407,7 +647,7 @@ class Compiler:
                 self.compile_expr(bindings[i + 1])
                 bty = self.node_type(bindings[i + 1])
                 slot = self.alloc_slot()
-                self.emit(f"  movq %rax, -{slot}(%rbp)")
+                self.emit_store_slot(slot, bty)
                 self.scopes[-1][name] = (slot, bty)
             self.compile_body(node[2:], ty)
         finally:
@@ -420,7 +660,7 @@ class Compiler:
         self.compile_expr(node[3])
         vty = self.node_type(node[3])
         slot = self.alloc_slot()
-        self.emit(f"  movq %rax, -{slot}(%rbp)")
+        self.emit_store_slot(slot, vty)
         self.scopes[-1][name] = (slot, vty)
         self.emit("  xorl %eax, %eax")
 
@@ -494,20 +734,38 @@ class Compiler:
             fn = self.checked.externs[name]
             params = fn.params
             ret = fn.ret
-        if len(args) > len(ARG_REGS):
-            raise self.err("compiler spike supports at most 6 call arguments", node)
-        for a, (_, pty) in zip(args, params):
-            aty = self.node_type(a)
+        arg_types = [self.node_type(a) for a in args]
+        int_count = sum(1 for t in arg_types if t not in FLOAT_TYPES)
+        float_count = sum(1 for t in arg_types if t in FLOAT_TYPES)
+        if int_count > len(ARG_REGS):
+            raise self.err("compiler spike supports at most 6 integer call arguments", node)
+        if float_count > len(FLOAT_ARG_REGS):
+            raise self.err("compiler spike supports at most 8 float call arguments", node)
+        for a, aty in zip(args, arg_types):
             self.require_scalar(aty, a, "argument type")
-        # Evaluate right-to-left and push, then pop into argument registers so
-        # arg0 lands in rdi.
+        # Evaluate right-to-left and push values, then pop into the proper
+        # integer/SSE register classes in argument order.
         for a in reversed(args):
             self.compile_expr(a)
-            self.emit("  pushq %rax")
-        for i in range(len(args)):
-            self.emit(f"  popq {ARG_REGS[i]}")
+            aty = self.node_type(a)
+            self.emit_push_value(aty)
+        ii = 0
+        fi = 0
+        for aty in arg_types:
+            if aty in FLOAT_TYPES:
+                self.emit(f"  popq %rax")
+                if aty == F32:
+                    self.emit(f"  movd %eax, {FLOAT_ARG_REGS[fi]}")
+                else:
+                    self.emit(f"  movq %rax, {FLOAT_ARG_REGS[fi]}")
+                fi += 1
+            else:
+                self.emit(f"  popq {ARG_REGS[ii]}")
+                ii += 1
         self.emit(f"  call {self.asm_name(name)}")
-        if ret != VOID:
+        if ret in FLOAT_TYPES:
+            pass
+        elif ret != VOID:
             self.normalize(ret)
         return ret
 

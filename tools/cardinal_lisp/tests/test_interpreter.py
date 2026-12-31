@@ -299,7 +299,7 @@ class CardinalLispTests(unittest.TestCase):
                 self.assertTrue(os.path.exists(op))
 
         with self.assertRaises(CompileError):
-            compile_source("(fn f [] -> f64 1.0)")
+            compile_source("(fn f [] -> f64 (% 1.0 2.0))")
         with self.assertRaises(CompileError):
             compile_source("(type P (struct [x i64])) (fn f [] -> i64 (field (P 1) x))")
 

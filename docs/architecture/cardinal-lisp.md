@@ -130,23 +130,27 @@ development/reference tool; it is not part of the OS or trusted runtime.
 `tools/cardinal_lisp/compiler.py` compiles the typed AST to AT&T-syntax
 x86-64 assembly for the integer/bool core:
 
-- functions, calls, recursion, parameters (up to 6), return values
+- functions, calls, recursion, parameters (up to 6 integer / 8 float), return
+  values
 - `let`, `var`/`set!`, `if`, `cond`, `do`, `while`, `break`, `continue`,
   `return`
 - fixed-width integer arithmetic/comparisons/bitwise/casts, bool logic
+- `f32`/`f64` literals, arithmetic, comparisons (including ordered/NaN-aware
+  equality/inequality), int<->float and f32<->f64 casts, mixed integer/SSE
+  parameters and calls
 - extern calls (emitted as external assembly symbols)
 
-It intentionally rejects floats, structs/enums/match, strings, collections,
-and builtins for now; those are the next backend milestones. The emitted
-assembly uses a simple SysV-compatible register convention (rdi/rsi/rdx/rcx/
-r8/r9 args, rax result) so it can be assembled with a cross assembler for
-structural tests. The final Cardinal ABI and direct ELF/CELF writer will
-replace this assembly-output spike; it does not introduce a C/Linux runtime
-dependency.
+It intentionally rejects structs/enums/match, strings, collections, float
+modulo, and builtins for now; those are the next backend milestones. The
+emitted assembly uses a simple SysV-compatible register convention
+(rdi/rsi/rdx/rcx/r8/r9 and xmm0..xmm7 args, rax/xmm0 results) so it can be
+assembled with a cross assembler for structural tests. The final Cardinal ABI
+and direct ELF/CELF writer will replace this assembly-output spike; it does
+not introduce a C/Linux runtime dependency.
 
-The spike was also validated end-to-end by linking a generated integer-core
-module with a tiny `_start` harness and executing it on an x86-64 host (exit
-status 0), in addition to the assembly-only test in the Python suite.
+The spike was also validated end-to-end by linking generated integer-core and
+float modules with tiny `_start` harnesses and executing them on an x86-64 host
+(exit status 0), in addition to the assembly-only tests in the Python suite.
 
 ## Is a self-hosting compiler feasible?
 
@@ -165,9 +169,9 @@ A practical bootstrap path:
    semantics with tests; mutable `bytes`/`(vec T)` collections and host externs
    are already available for compiler/tool experiments.
 2. **Stage 1 — Python compiler -> native x86-64 ELF/CELF (in progress):** the
-   integer/bool core now emits x86-64 assembly and assembles cleanly; next add
-   floats, structs/enums/match, collections, and direct ELF/CELF emission for a
-   Cardinal ABI.
+   integer/bool and float core now emits x86-64 assembly and assembles cleanly;
+   next add structs/enums/match, collections, and direct ELF/CELF emission for
+   a Cardinal ABI.
 3. **Grow the language for compiler-writing:** arrays/slices, pointers/regions/
    capability types, explicit allocator/region APIs, maybe maps/hash tables in
    a small standard module.

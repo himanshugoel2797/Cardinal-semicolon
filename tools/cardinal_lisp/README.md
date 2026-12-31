@@ -16,6 +16,7 @@ structs/enums, pattern matching, explicit casts, modules/imports as metadata,
 mutable `bytes`/`(vec T)` collections, host externs, and rejects user macros.
 
 `compiler.py` is an early stage-1 backend spike: it emits AT&T x86-64 assembly
-for the integer/bool core (functions, calls, recursion, control flow,
-arithmetic, comparisons, bitwise, casts, break/continue, extern calls). Floats,
-structs/enums/match, collections, and direct ELF/CELF output are next.
+for the integer/bool and `f32`/`f64` core (functions, calls, recursion, control
+flow, arithmetic, comparisons, bitwise, casts, break/continue, extern calls,
+SSE float args/returns). Structs/enums/match, collections, float modulo, and
+direct ELF/CELF output are next.
