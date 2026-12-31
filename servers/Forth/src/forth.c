@@ -546,6 +546,21 @@ int forth_eval(forth_t *f, const char *src)
             f->data[f->here++] = 0;
             continue;
         }
+        if (strcmp(tok, "create") == 0) {
+            char name[64];
+            if (next_token(&t, name, sizeof(name)) <= 0) {
+                fail(f, "missing create name");
+                goto err_out;
+            }
+            if (f->here >= DATA_CELLS) {
+                fail(f, "data space full");
+                goto err_out;
+            }
+            int wi = add_word(f, name, WK_VARIABLE);
+            if (wi < 0) goto err_out;
+            f->words[wi].addr = f->here; // data field starts at HERE; ,/allot populate it
+            continue;
+        }
         if (strcmp(tok, "constant") == 0) {
             char name[64];
             if (next_token(&t, name, sizeof(name)) <= 0) {

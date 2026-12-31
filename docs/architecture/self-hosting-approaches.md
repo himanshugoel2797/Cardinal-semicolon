@@ -29,9 +29,9 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 |---|---|---|---|---|---|
 | A. Tiny native C compiler | `TinyCC.celf` | 5,660 lines C (`servers/TinyCC/src/tinycc.c`) | 125.8 KiB | Parses a practical C subset (structs/bitfields, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 22 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
-| C. Extensible Forth runtime | `Forth.celf` | 775 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.1 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, `."` string output, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
+| C. Extensible Forth runtime | `Forth.celf` | 790 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.4 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, memory, `."` string output, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~7,880 lines of C and
+For scale: these three implementations together are ~7,900 lines of C and
 ~183 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
@@ -264,8 +264,8 @@ a threaded-code colon compiler:
 - Builtins for stack manipulation, arithmetic, comparisons, bitwise ops,
   memory (`@ ! +! c@ c!`), output (`emit . .s cr space`), return stack, and data
   space (`here , allot`).
-- Interpreter and colon compiler: `: ... ;`, `variable`, `constant`, numbers
-  (decimal/hex/negative), `\` and `( ... )` comments.
+- Interpreter and colon compiler: `: ... ;`, `variable`, `create`, `constant`,
+  numbers (decimal/hex/negative), `\` and `( ... )` comments.
 - Compile-time control words: `if`/`else`/`then`, `begin`/`until`/`again`,
   `begin`/`while`/`repeat`, with unmatched-structure detection.
 - Recursion, runtime bounds checks, and clean error reporting.
@@ -284,7 +284,8 @@ a threaded-code colon compiler:
 - arithmetic/hex/shift/bitwise and return stack (`5 >r r@ r> + .` -> 10)
 - colon definitions and recursion (`square`, recursive `fact(6)` -> 720)
 - `begin/until`, `begin/while/repeat` loops
-- variables, constants, memory, `emit`/`cr`, `.s`, `." ..."` string output
+- variables, `create`/`,` data fields, constants, memory, `emit`/`cr`, `.s`,
+  `." ..."` string output
 - errors: divide-by-zero, undefined words, unmatched control structures
 - interactive REPL over QEMU's Unix-socket serial link (`cardinal.forth` ISO,
   `scripts/run-forth-qemu.py`): arithmetic (`20`), colon words (`49`),
