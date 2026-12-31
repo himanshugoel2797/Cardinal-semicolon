@@ -277,7 +277,7 @@ Location: `servers/Forth/` (`inc/forth.h`, `src/forth.c`, `src/tests.c`).
 
 ### Design
 
-A ~600-line Forth with a cell stack, return stack, dictionary, data space, and
+A ~800-line Forth with a cell stack, return stack, dictionary, data space, and
 a threaded-code colon compiler:
 
 - Builtins for stack manipulation, arithmetic, comparisons, bitwise ops,
