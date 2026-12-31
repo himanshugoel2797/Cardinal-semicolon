@@ -36,7 +36,7 @@ For scale: these three implementations together are ~8,005 lines of C and
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **183 tests, 0 failed** under KVM and TCG.
+the suite is **184 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -103,7 +103,7 @@ globals.
 
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases (24) compile on-device and execute the emitted native
+`TinyCC.*` SysTest cases (25) compile on-device and execute the emitted native
 code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
@@ -155,6 +155,8 @@ code:
   pointers -> 10.
 - `unions`: union member overlap, byte-array aliasing, global designated union
   initializer and `sizeof(union)` -> 18.
+- `language_edge_cases`: short-circuit side effects, comma operator, pointer
+  difference, array decay, nested loop/switch break/continue -> 23.
 - `user_task_executes_compiled_elf`: compiles a prime-summation program
   (structs, loops, recursion-free helpers, switch, global pointer, `__syscall`)
   on-device, maps a result page into a fresh `task_permissions_none` address
@@ -399,5 +401,5 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 183 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 184 tests, 0 failed ============`.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.

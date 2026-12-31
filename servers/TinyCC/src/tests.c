@@ -709,6 +709,35 @@ static void test_unions(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 18);
 }
 
+static void test_language_edge_cases(test_ctx_t *ctx)
+{
+    const char *src =
+        "int g;\n"
+        "int bump(void) { g++; return g; }\n"
+        "int sum_array(int *a, int n) { int s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }\n"
+        "int main() {\n"
+        "  int x = 0;\n"
+        "  int r = (0 && (x = 1)) + (1 || (x = 2));\n"
+        "  r += (x = 3, x + 1);\n"
+        "  int a[5]; for (int i = 0; i < 5; i++) a[i] = i;\n"
+        "  int *p = &a[1]; int *q = &a[4];\n"
+        "  r += (int)(q - p);\n"
+        "  r += sum_array(a + 1, 3);\n"
+        "  r += (0 && bump()) + (1 || bump());\n"
+        "  r += (g == 0 ? 0 : 100);\n"
+        "  int sw = 0;\n"
+        "  for (int i = 0; i < 5; i++) {\n"
+        "    switch (i) { case 0: continue; case 2: break; default: sw += i; }\n"
+        "  }\n"
+        "  r += sw;\n"
+        "  return r;\n"
+        "}\n";
+    // 1 + 4 + 3 + 6 + 1 + 0 + 8 = 23
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 23);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -819,6 +848,7 @@ void tinycc_register_tests(void)
         {"qualifiers_attributes", test_qualifiers_attributes, TEST_RUN_INLINE},
         {"forward_structs", test_forward_structs, TEST_RUN_INLINE},
         {"unions", test_unions, TEST_RUN_INLINE},
+        {"language_edge_cases", test_language_edge_cases, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };
