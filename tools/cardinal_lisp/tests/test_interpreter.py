@@ -1,5 +1,8 @@
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -10,6 +13,7 @@ from interpreter import (  # noqa: E402
     RuntimeError_,
     format_value,
 )
+from compiler import Compiler, CompileError, compile_source  # noqa: E402
 
 
 class CardinalLispTests(unittest.TestCase):
@@ -151,6 +155,84 @@ class CardinalLispTests(unittest.TestCase):
         self.assertFalse(p.call("logic", [True, True]))
         self.assertTrue(p.call("eqtest", [4, 4]))
 
+    def test_break_continue(self):
+        src = """
+        (module loops)
+        (fn sum-odd [n i64] -> i64
+          (do
+            (var i i64 0)
+            (var s i64 0)
+            (while (< i n)
+              (set! i (+ i 1))
+              (if (== (% i 2) 0) (continue) (do))
+              (if (> i 9) (break) (do))
+              (set! s (+ s i)))
+            s))
+        """
+        p = Program(src)
+        self.assertEqual(p.call("sum-odd", [20]), 25)  # 1+3+5+7+9
+        with self.assertRaises(TypeError_):
+            Program("(fn f [] -> i64 (do (break) 0))")
+
+    def test_vec_bytes_and_extern(self):
+        src = """
+        (module collections)
+        (extern "cardinal" host-add [a i64 b i64] -> i64)
+        (fn use-host [x i64] -> i64 (host-add x 5))
+        (fn vec-sum [n u64] -> u64
+          (do
+            (var v (vec u64) (vec-new u64))
+            (var i u64 0)
+            (while (< i n)
+              (vec-push! v i)
+              (set! i (+ i 1)))
+            (var s u64 0)
+            (set! i 0)
+            (while (< i (vec-len v))
+              (set! s (+ s (vec-get v i)))
+              (set! i (+ i 1)))
+            s))
+        (fn bytes-test [] -> str
+          (do
+            (var b bytes (bytes-from-str "Hi"))
+            (bytes-push! b 33)
+            (bytes-set! b 0 104)
+            (bytes-to-str b)))
+        (fn bytes-len-get [] -> u64
+          (do
+            (var b bytes (bytes-new 8))
+            (bytes-push! b 65)
+            (bytes-push! b 66)
+            (+ (bytes-len b) (as (bytes-get b 1) u64))))
+        (fn str-get-test [] -> u64 (as (str-get "AZ" 1) u64))
+        """
+        p = Program(src, host_functions={"host-add": lambda a, b: a + b})
+        self.assertEqual(p.call("use-host", [4]), 9)
+        self.assertEqual(p.call("vec-sum", [10]), 45)
+        self.assertEqual(p.call("bytes-test"), "hi!")
+        self.assertEqual(p.call("bytes-len-get"), 68)
+        self.assertEqual(p.call("str-get-test"), 90)
+
+        # Missing host binding and runtime bounds traps.
+        p2 = Program(src)
+        with self.assertRaises(RuntimeError_):
+            p2.call("use-host", [1])
+        with self.assertRaises(RuntimeError_):
+            Program("(fn f [] -> u64 (do (var v (vec u64) (vec-new u64)) (vec-get v 0)))").call("f")
+        with self.assertRaises(RuntimeError_):
+            Program("(fn f [] -> u8 (do (var b bytes (bytes-new 0)) (bytes-get b 0)))").call("f")
+
+        for bad, needle in [
+            ("(fn f [] -> void (do (var v (vec u64) (vec-new u64)) (vec-push! v true)))", "expected u64"),
+            ("(fn f [] -> u64 (vec-get (bytes-new 1) 0))", "requires a vector"),
+            ("(fn f [] -> void (bytes-set! (bytes-new 1) 0 300))", "out of range"),
+            ("(fn f [] -> i64 (host-add 1 2))", "unknown"),
+        ]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(TypeError_) as cm:
+                    Program(bad)
+                self.assertIn(needle, str(cm.exception).lower())
+
     def test_type_errors(self):
         cases = [
             ("(fn f [] -> i64 (+ 1 2.0))", "expected i64"),
@@ -172,6 +254,54 @@ class CardinalLispTests(unittest.TestCase):
                 with self.assertRaises(TypeError_) as cm:
                     Program(src)
                 self.assertIn(needle, str(cm.exception).lower())
+
+    def test_compiler_integer_core(self):
+        src = """
+        (module compiled)
+        (fn fact [n i64] -> i64
+          (if (== n 0) 1 (* n (fact (- n 1)))))
+        (fn add [a i64 b i64] -> i64 (+ a b))
+        (fn sum-odd [n i64] -> i64
+          (do
+            (var i i64 0)
+            (var s i64 0)
+            (while (< i n)
+              (set! i (+ i 1))
+              (if (== (% i 2) 0) (continue) (do))
+              (if (> i 9) (break) (do))
+              (set! s (+ s i)))
+            s))
+        (fn main [] -> i64 (add (fact 5) (sum-odd 20)))
+        """
+        asm = compile_source(src, "compiled.cardl")
+        self.assertIn(".globl fact", asm)
+        self.assertIn("call fact", asm)
+        self.assertIn("call add", asm)
+        self.assertIn("idivq", asm)
+        self.assertIn("imulq", asm)
+        self.assertIn("sete", asm)
+        self.assertIn("movsbq", asm) if "i8" in src else None
+        self.assertIn("ret", asm)
+        clang = shutil.which("clang")
+        if clang is not None:
+            with tempfile.TemporaryDirectory() as td:
+                sp = os.path.join(td, "out.s")
+                op = os.path.join(td, "out.o")
+                with open(sp, "w", encoding="utf-8") as f:
+                    f.write(asm)
+                r = subprocess.run(
+                    [clang, "--target=x86_64-elf", "-c", sp, "-o", op],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue(os.path.exists(op))
+
+        with self.assertRaises(CompileError):
+            compile_source("(fn f [] -> f64 1.0)")
+        with self.assertRaises(CompileError):
+            compile_source("(type P (struct [x i64])) (fn f [] -> i64 (field (P 1) x))")
 
     def test_parse_and_runtime_errors(self):
         with self.assertRaises(ParseError):

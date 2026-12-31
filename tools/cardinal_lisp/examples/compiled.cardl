@@ -1,0 +1,21 @@
+; Integer/bool core example accepted by the stage-1 compiler spike.
+(module demo.compiled)
+
+(fn fact [n i64] -> i64
+  (if (== n 0) 1 (* n (fact (- n 1)))))
+
+(fn add [a i64 b i64] -> i64 (+ a b))
+
+(fn sum-odd [n i64] -> i64
+  (do
+    (var i i64 0)
+    (var s i64 0)
+    (while (< i n)
+      (set! i (+ i 1))
+      (if (== (% i 2) 0) (continue) (do))
+      (if (> i 9) (break) (do))
+      (set! s (+ s i)))
+    s))
+
+(fn main [] -> i64
+  (add (fact 5) (sum-odd 20)))

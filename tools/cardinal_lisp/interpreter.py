@@ -314,6 +314,16 @@ USIZE = PrimType("usize")
 F32 = PrimType("f32")
 F64 = PrimType("f64")
 STR = PrimType("str")
+BYTES = PrimType("bytes")
+
+
+@dataclass(frozen=True)
+class VecType:
+    elem: Type
+
+    def __str__(self) -> str:
+        return f"(vec {self.elem})"
+
 
 PRIM_TYPES: Dict[str, PrimType] = {
     "void": VOID,
@@ -330,6 +340,7 @@ PRIM_TYPES: Dict[str, PrimType] = {
     "f32": F32,
     "f64": F64,
     "str": STR,
+    "bytes": BYTES,
 }
 
 INT_TYPES = {I8, I16, I32, I64, U8, U16, U32, U64, USIZE}
@@ -416,6 +427,15 @@ class FnDef:
     line: int
 
 
+@dataclass
+class ExternDef:
+    name: str
+    module: str
+    params: List[Tuple[str, Type]]
+    ret: Type
+    line: int
+
+
 class TypeEnv:
     def __init__(self, parent: Optional["TypeEnv"] = None):
         self.parent = parent
@@ -456,6 +476,7 @@ class CheckedProgram:
         self.structs: Dict[str, StructDef] = {}
         self.enums: Dict[str, EnumDef] = {}
         self.functions: Dict[str, FnDef] = {}
+        self.externs: Dict[str, ExternDef] = {}
         self.type_names: Dict[str, Type] = {}
         self.node_types: Dict[int, Type] = {}
 
@@ -464,6 +485,7 @@ class TypeChecker:
     def __init__(self, forms: List[Any]):
         self.forms = forms
         self.prog = CheckedProgram()
+        self.loop_depth = 0
 
     def err(self, msg: str, node: Any) -> TypeError_:
         return TypeError_(msg, form_line(node), form_col(node))
@@ -475,12 +497,17 @@ class TypeChecker:
             if node in self.prog.type_names:
                 return self.prog.type_names[node]
             raise self.err(f"unknown type '{node}'", node)
+        if isinstance(node, SList) and node and isinstance(node[0], Symbol):
+            if node[0] == "vec" and len(node) == 2:
+                return VecType(self.parse_type(node[1]))
+            raise self.err(f"unsupported type constructor '{node[0]}' in v0", node)
         raise self.err("invalid type expression", node)
 
     def check(self) -> CheckedProgram:
         # First pass: collect module/import/export/type declarations.
         type_forms: List[Any] = []
         fn_forms: List[Any] = []
+        extern_forms: List[Any] = []
         for form in self.forms:
             if not isinstance(form, SList) or not form:
                 raise self.err("top-level form must be a non-empty list", form)
@@ -505,6 +532,8 @@ class TypeChecker:
                 type_forms.append(form)
             elif head == "fn":
                 fn_forms.append(form)
+            elif head == "extern":
+                extern_forms.append(form)
             elif head == "macro":
                 raise self.err("user macros are not available in Cardinal Lisp v0", form)
             else:
@@ -564,7 +593,9 @@ class TypeChecker:
                         raise self.err("enum variant must be [Name] or [Name type]", v)
                 self.prog.enums[name] = EnumDef(name, variants)
 
-        # Register function signatures before checking bodies (recursion).
+        # Register function/extern signatures before checking bodies (recursion).
+        for form in extern_forms:
+            self.collect_extern(form)
         for form in fn_forms:
             self.collect_fn(form)
         for form in fn_forms:
@@ -575,8 +606,8 @@ class TypeChecker:
         if len(form) < 4 or not isinstance(form[1], Symbol):
             raise self.err("(fn name [params...] -> return-type body...)", form)
         name = str(form[1])
-        if name in self.prog.functions:
-            raise self.err(f"duplicate function '{name}'", form)
+        if name in self.prog.functions or name in self.prog.externs:
+            raise self.err(f"duplicate function/extern '{name}'", form)
         params_node = form[2]
         if not isinstance(params_node, SVector):
             raise self.err("function parameters must be [name type ...]", params_node)
@@ -603,6 +634,33 @@ class TypeChecker:
             raise self.err("function body cannot be empty", form)
         self.prog.functions[name] = FnDef(name, params, ret, body, form_line(form))
 
+    def collect_extern(self, form: Any) -> None:
+        # (extern "module" name [params...] -> return-type)
+        if len(form) != 6 or not isinstance(form[1], str) or isinstance(form[1], Symbol):
+            raise self.err('(extern "module" name [params...] -> return-type)', form)
+        if not isinstance(form[2], Symbol):
+            raise self.err("extern name must be a symbol", form[2])
+        name = str(form[2])
+        if name in self.prog.functions or name in self.prog.externs:
+            raise self.err(f"duplicate function/extern '{name}'", form)
+        params_node = form[3]
+        if not isinstance(params_node, SVector) or len(params_node) % 2 != 0:
+            raise self.err("extern parameters must be [name type ...] pairs", params_node)
+        params: List[Tuple[str, Type]] = []
+        seen = set()
+        for i in range(0, len(params_node), 2):
+            if not isinstance(params_node[i], Symbol):
+                raise self.err("extern parameter name must be a symbol", params_node[i])
+            pname = str(params_node[i])
+            if pname in seen:
+                raise self.err(f"duplicate extern parameter '{pname}'", params_node[i])
+            seen.add(pname)
+            params.append((pname, self.parse_type(params_node[i + 1])))
+        if not isinstance(form[4], Symbol) or form[4] != "->":
+            raise self.err("expected '-> return-type' in extern", form[4])
+        ret = self.parse_type(form[5])
+        self.prog.externs[name] = ExternDef(name, str(form[1]), params, ret, form_line(form))
+
     def check_fn_body(self, form: Any) -> None:
         name = str(form[1])
         fn = self.prog.functions[name]
@@ -610,6 +668,7 @@ class TypeChecker:
         for pname, pty in fn.params:
             env.define(pname, pty, False)
         self._current_fn = fn
+        self.loop_depth = 0
         body_ty = self.check_body(fn.body, env, fn.ret)
         if body_ty != fn.ret:
             raise self.err(
@@ -766,8 +825,18 @@ class TypeChecker:
                 raise self.err("(while cond body...)", node)
             self.check_expr(node[1], env, BOOL)
             child = env.child()
-            for e in node[2:]:
-                self.check_expr(e, child, None)
+            self.loop_depth += 1
+            try:
+                for e in node[2:]:
+                    self.check_expr(e, child, None)
+            finally:
+                self.loop_depth -= 1
+            return VOID
+        if h in ("break", "continue"):
+            if len(node) != 1:
+                raise self.err(f"({h}) takes no arguments", node)
+            if self.loop_depth <= 0:
+                raise self.err(f"'{h}' outside loop", node)
             return VOID
         if h == "return":
             if len(node) != 2:
@@ -819,10 +888,98 @@ class TypeChecker:
             if ty not in FLOAT_TYPES:
                 raise self.err("float->str requires a float", node)
             return STR
+        if h == "str-get":
+            if len(node) != 3:
+                raise self.err("(str-get str index)", node)
+            self.check_expr(node[1], env, STR)
+            self.check_expr(node[2], env, U64)
+            return U8
+        if h == "vec-new":
+            if len(node) != 2:
+                raise self.err("(vec-new T)", node)
+            vt = VecType(self.parse_type(node[1]))
+            if expected is not None and expected != vt:
+                raise self.err(f"expected {type_name(expected)}, got {type_name(vt)}", node)
+            return vt
+        if h == "vec-push!":
+            if len(node) != 3:
+                raise self.err("(vec-push! vec value)", node)
+            vt = self.check_expr(node[1], env, None)
+            if not isinstance(vt, VecType):
+                raise self.err(f"vec-push! requires a vector, got {type_name(vt)}", node)
+            self.check_expr(node[2], env, vt.elem)
+            return VOID
+        if h == "vec-len":
+            if len(node) != 2:
+                raise self.err("(vec-len vec)", node)
+            vt = self.check_expr(node[1], env, None)
+            if not isinstance(vt, VecType):
+                raise self.err(f"vec-len requires a vector, got {type_name(vt)}", node)
+            return U64
+        if h == "vec-get":
+            if len(node) != 3:
+                raise self.err("(vec-get vec index)", node)
+            vt = self.check_expr(node[1], env, None)
+            if not isinstance(vt, VecType):
+                raise self.err(f"vec-get requires a vector, got {type_name(vt)}", node)
+            self.check_expr(node[2], env, U64)
+            if expected is not None and vt.elem != expected:
+                raise self.err(f"expected {type_name(expected)}, got {type_name(vt.elem)}", node)
+            return vt.elem
+        if h == "vec-set!":
+            if len(node) != 4:
+                raise self.err("(vec-set! vec index value)", node)
+            vt = self.check_expr(node[1], env, None)
+            if not isinstance(vt, VecType):
+                raise self.err(f"vec-set! requires a vector, got {type_name(vt)}", node)
+            self.check_expr(node[2], env, U64)
+            self.check_expr(node[3], env, vt.elem)
+            return VOID
+        if h == "bytes-new":
+            if len(node) != 2:
+                raise self.err("(bytes-new capacity)", node)
+            self.check_expr(node[1], env, U64)
+            if expected is not None and expected != BYTES:
+                raise self.err(f"expected {type_name(expected)}, got bytes", node)
+            return BYTES
+        if h == "bytes-from-str":
+            if len(node) != 2:
+                raise self.err("(bytes-from-str str)", node)
+            self.check_expr(node[1], env, STR)
+            return BYTES
+        if h == "bytes-to-str":
+            if len(node) != 2:
+                raise self.err("(bytes-to-str bytes)", node)
+            self.check_expr(node[1], env, BYTES)
+            return STR
+        if h == "bytes-len":
+            if len(node) != 2:
+                raise self.err("(bytes-len bytes)", node)
+            self.check_expr(node[1], env, BYTES)
+            return U64
+        if h == "bytes-get":
+            if len(node) != 3:
+                raise self.err("(bytes-get bytes index)", node)
+            self.check_expr(node[1], env, BYTES)
+            self.check_expr(node[2], env, U64)
+            return U8
+        if h == "bytes-set!":
+            if len(node) != 4:
+                raise self.err("(bytes-set! bytes index value)", node)
+            self.check_expr(node[1], env, BYTES)
+            self.check_expr(node[2], env, U64)
+            self.check_expr(node[3], env, U8)
+            return VOID
+        if h == "bytes-push!":
+            if len(node) != 3:
+                raise self.err("(bytes-push! bytes value)", node)
+            self.check_expr(node[1], env, BYTES)
+            self.check_expr(node[2], env, U8)
+            return VOID
 
-        # User-defined function call?
-        if h in self.prog.functions:
-            fn = self.prog.functions[h]
+        # User-defined function or extern call?
+        if h in self.prog.functions or h in self.prog.externs:
+            fn = self.prog.functions.get(h) or self.prog.externs.get(h)
             if len(node) - 1 != len(fn.params):
                 raise self.err(
                     f"function '{h}' expects {len(fn.params)} arguments, got {len(node) - 1}",
@@ -1089,9 +1246,23 @@ class EnumValue:
     payload: Any = None
 
 
+@dataclass
+class VecValue:
+    ty: VecType
+    items: List[Any]
+
+
 class _ReturnSignal(Exception):
     def __init__(self, value: Any):
         self.value = value
+
+
+class _BreakSignal(Exception):
+    pass
+
+
+class _ContinueSignal(Exception):
+    pass
 
 
 class RuntimeEnv:
@@ -1141,19 +1312,40 @@ def format_value(v: Any) -> str:
         if v.payload is None:
             return f"{v.ty.name}.{v.variant}"
         return f"{v.ty.name}.{v.variant}({format_value(v.payload)})"
+    if isinstance(v, VecValue):
+        return "[" + ", ".join(format_value(x) for x in v.items) + "]"
+    if isinstance(v, (bytes, bytearray)):
+        return "bytes(" + " ".join(f"{b:02x}" for b in v) + ")"
     if v is None:
         return "void"
     return str(v)
 
 
 class Interpreter:
-    def __init__(self, prog: CheckedProgram):
+    def __init__(self, prog: CheckedProgram,
+                 host_functions: Optional[Dict[str, Any]] = None):
         self.prog = prog
+        self.host_functions = host_functions or {}
 
     def call(self, name: str, args: Sequence[Any] = ()) -> Any:
-        if name not in self.prog.functions:
-            raise RuntimeError_(f"unknown function '{name}'")
-        return self.call_fn(self.prog.functions[name], list(args))
+        if name in self.prog.functions:
+            return self.call_fn(self.prog.functions[name], list(args))
+        if name in self.prog.externs:
+            return self.call_extern(self.prog.externs[name], list(args))
+        raise RuntimeError_(f"unknown function '{name}'")
+
+    def call_extern(self, fn: ExternDef, args: List[Any]) -> Any:
+        if len(args) != len(fn.params):
+            raise RuntimeError_(f"extern '{fn.name}' expects {len(fn.params)} args, got {len(args)}")
+        cb = self.host_functions.get(fn.name)
+        if cb is None:
+            raise RuntimeError_(f"no host function bound for extern '{fn.name}'")
+        try:
+            return cb(*args)
+        except RuntimeError_:
+            raise
+        except Exception as e:
+            raise RuntimeError_(f"host function '{fn.name}' failed: {e}")
 
     def call_fn(self, fn: FnDef, args: List[Any]) -> Any:
         if len(args) != len(fn.params):
@@ -1293,9 +1485,18 @@ class Interpreter:
         if h == "while":
             while self.eval(node[1], env):
                 child = env.child()
-                for e in node[2:]:
-                    self.eval(e, child)
+                try:
+                    for e in node[2:]:
+                        self.eval(e, child)
+                except _ContinueSignal:
+                    continue
+                except _BreakSignal:
+                    break
             return None
+        if h == "break":
+            raise _BreakSignal()
+        if h == "continue":
+            raise _ContinueSignal()
         if h == "return":
             raise _ReturnSignal(self.eval(node[1], env))
         if h == "field":
@@ -1315,10 +1516,99 @@ class Interpreter:
             return str(self.eval(node[1], env))
         if h == "float->str":
             return str(self.eval(node[1], env))
+        if h == "str-get":
+            s = self.eval(node[1], env)
+            idx = self.eval(node[2], env)
+            if idx < 0 or idx >= len(s):
+                raise RuntimeError_("str-get index out of range")
+            return ord(s[idx]) & 0xFF
+        if h == "vec-new":
+            return VecValue(self._resolve_runtime_type(node[1]), [])
+        if h == "vec-push!":
+            v = self.eval(node[1], env)
+            if not isinstance(v, VecValue):
+                raise RuntimeError_("vec-push! requires a vector")
+            v.items.append(self.eval(node[2], env))
+            return None
+        if h == "vec-len":
+            v = self.eval(node[1], env)
+            if not isinstance(v, VecValue):
+                raise RuntimeError_("vec-len requires a vector")
+            return len(v.items)
+        if h == "vec-get":
+            v = self.eval(node[1], env)
+            if not isinstance(v, VecValue):
+                raise RuntimeError_("vec-get requires a vector")
+            idx = self.eval(node[2], env)
+            if idx < 0 or idx >= len(v.items):
+                raise RuntimeError_("vec-get index out of range")
+            return v.items[idx]
+        if h == "vec-set!":
+            v = self.eval(node[1], env)
+            if not isinstance(v, VecValue):
+                raise RuntimeError_("vec-set! requires a vector")
+            idx = self.eval(node[2], env)
+            if idx < 0 or idx >= len(v.items):
+                raise RuntimeError_("vec-set! index out of range")
+            v.items[idx] = self.eval(node[3], env)
+            return None
+        if h == "bytes-new":
+            cap = self.eval(node[1], env)
+            if cap < 0:
+                raise RuntimeError_("bytes-new negative capacity")
+            return bytearray()
+        if h == "bytes-from-str":
+            return bytearray(str(self.eval(node[1], env)).encode("utf-8"))
+        if h == "bytes-to-str":
+            b = self.eval(node[1], env)
+            if not isinstance(b, (bytes, bytearray)):
+                raise RuntimeError_("bytes-to-str requires bytes")
+            try:
+                return bytes(b).decode("utf-8")
+            except UnicodeDecodeError:
+                raise RuntimeError_("bytes-to-str: invalid UTF-8")
+        if h == "bytes-len":
+            b = self.eval(node[1], env)
+            if not isinstance(b, (bytes, bytearray)):
+                raise RuntimeError_("bytes-len requires bytes")
+            return len(b)
+        if h == "bytes-get":
+            b = self.eval(node[1], env)
+            if not isinstance(b, (bytes, bytearray)):
+                raise RuntimeError_("bytes-get requires bytes")
+            idx = self.eval(node[2], env)
+            if idx < 0 or idx >= len(b):
+                raise RuntimeError_("bytes-get index out of range")
+            return b[idx]
+        if h == "bytes-set!":
+            b = self.eval(node[1], env)
+            if not isinstance(b, (bytes, bytearray)):
+                raise RuntimeError_("bytes-set! requires bytes")
+            idx = self.eval(node[2], env)
+            if idx < 0 or idx >= len(b):
+                raise RuntimeError_("bytes-set! index out of range")
+            val = self.eval(node[3], env)
+            if val < 0 or val > 255:
+                raise RuntimeError_("bytes-set! value out of range")
+            b[idx] = val
+            return None
+        if h == "bytes-push!":
+            b = self.eval(node[1], env)
+            if not isinstance(b, (bytes, bytearray)):
+                raise RuntimeError_("bytes-push! requires bytes")
+            val = self.eval(node[2], env)
+            if val < 0 or val > 255:
+                raise RuntimeError_("bytes-push! value out of range")
+            b.append(val)
+            return None
         if h in self.prog.functions:
             fn = self.prog.functions[h]
             args = [self.eval(a, env) for a in node[1:]]
             return self.call_fn(fn, args)
+        if h in self.prog.externs:
+            fn = self.prog.externs[h]
+            args = [self.eval(a, env) for a in node[1:]]
+            return self.call_extern(fn, args)
         if h in self.prog.structs:
             sdef = self.prog.structs[h]
             vals = [self.eval(a, env) for a in node[1:]]
@@ -1336,6 +1626,9 @@ class Interpreter:
                 return PRIM_TYPES[node]
             if node in self.prog.type_names:
                 return self.prog.type_names[node]
+        if isinstance(node, SList) and node and isinstance(node[0], Symbol):
+            if node[0] == "vec" and len(node) == 2:
+                return VecType(self._resolve_runtime_type(node[1]))
         raise RuntimeError_("invalid type expression")
 
     def eval_arith(self, op: str, node: Any, env: RuntimeEnv) -> Any:
@@ -1433,11 +1726,12 @@ class Interpreter:
 
 
 class Program:
-    def __init__(self, source: str, filename: str = "<input>"):
+    def __init__(self, source: str, filename: str = "<input>",
+                 host_functions: Optional[Dict[str, Any]] = None):
         self.filename = filename
         self.forms = Parser(source, filename).parse_all()
         self.checked = TypeChecker(self.forms).check()
-        self.interp = Interpreter(self.checked)
+        self.interp = Interpreter(self.checked, host_functions)
 
     def call(self, name: str, args: Sequence[Any] = ()) -> Any:
         return self.interp.call(name, args)

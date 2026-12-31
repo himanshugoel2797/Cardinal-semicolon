@@ -55,7 +55,9 @@ and nested `#| ... |#` block comments.
 ```
 
 The v0 interpreter implements the core without pointers/slices/capabilities
-(those are the next language milestone); it does implement:
+(those are the next language milestone); it does implement mutable
+`bytes`/`(vec T)` collections and explicit host externs for compiler/tool
+experiments:
 
 - top-level `module`, `import`, `export` declarations (recorded as metadata),
 - `type` with `(struct [field type] ...)` and
@@ -63,12 +65,19 @@ The v0 interpreter implements the core without pointers/slices/capabilities
 - `fn name [param type ...] -> return-type body...`,
 - `let [name expr ...] body...` (immutable sequential bindings),
 - `var name type expr` and `(set! name expr)` (mutable local),
-- `if`, `cond`, `match`, `do`, `while`, `return`,
+- `if`, `cond`, `match`, `do`, `while`, `break`, `continue`, `return`,
 - function calls (including recursion), struct constructors, enum constructors
   `(Enum.Variant args...)`, field access `(field expr name)`,
 - prefix operators: `+ - * / %`, comparisons `< <= > >= == !=`, logical
   `&& || !`, bitwise `& | ^ << >>`,
 - explicit casts `(as expr type)`,
+- mutable `bytes` buffers and generic `(vec T)` vectors:
+  - `bytes-new`, `bytes-from-str`, `bytes-to-str`, `bytes-len`,
+    `bytes-get`, `bytes-set!`, `bytes-push!`
+  - `vec-new`, `vec-push!`, `vec-len`, `vec-get`, `vec-set!`
+  - `str-get`
+- host imports: `(extern "cardinal" name [params] -> ret)` declarations bound to
+  host callbacks by the embedding interpreter;
 - builtins: `println`, `len`, `str-concat`, `int->str`, `float->str`.
 
 ### Types
@@ -79,7 +88,9 @@ Primitive types:
 - signed integers: `i8`, `i16`, `i32`, `i64`
 - unsigned integers: `u8`, `u16`, `u32`, `u64`, `usize`
 - floats: `f32`, `f64`
+- `bytes` (mutable byte buffer)
 - `str` (v0; immutable string value)
+- `(vec T)` (mutable generic vector)
 
 User types: named structs and enums. Type checking is static and explicit:
 
@@ -114,6 +125,29 @@ python3 tools/cardinal_lisp/interpreter.py tools/cardinal_lisp/examples/hello.ca
 The interpreter parses, statically type-checks, then evaluates. It is only a
 development/reference tool; it is not part of the OS or trusted runtime.
 
+## Stage-1 compiler spike
+
+`tools/cardinal_lisp/compiler.py` compiles the typed AST to AT&T-syntax
+x86-64 assembly for the integer/bool core:
+
+- functions, calls, recursion, parameters (up to 6), return values
+- `let`, `var`/`set!`, `if`, `cond`, `do`, `while`, `break`, `continue`,
+  `return`
+- fixed-width integer arithmetic/comparisons/bitwise/casts, bool logic
+- extern calls (emitted as external assembly symbols)
+
+It intentionally rejects floats, structs/enums/match, strings, collections,
+and builtins for now; those are the next backend milestones. The emitted
+assembly uses a simple SysV-compatible register convention (rdi/rsi/rdx/rcx/
+r8/r9 args, rax result) so it can be assembled with a cross assembler for
+structural tests. The final Cardinal ABI and direct ELF/CELF writer will
+replace this assembly-output spike; it does not introduce a C/Linux runtime
+dependency.
+
+The spike was also validated end-to-end by linking a generated integer-core
+module with a tiny `_start` harness and executing it on an x86-64 host (exit
+status 0), in addition to the assembly-only test in the Python suite.
+
 ## Is a self-hosting compiler feasible?
 
 Yes. The language is intentionally much smaller than C:
@@ -128,14 +162,15 @@ Yes. The language is intentionally much smaller than C:
 A practical bootstrap path:
 
 1. **Stage 0 — Python reference (current):** lock down syntax, type rules, and
-   semantics with tests.
-2. **Stage 1 — Python compiler -> native x86-64 ELF/CELF:** compile a useful
-   subset (integers, floats, functions, structs/enums, match, simple control
-   flow) directly to native code; run under a small test harness/Cardinal
-   user task.
-3. **Grow the language for compiler-writing:** mutable byte buffers/strings,
-   arrays/slices, pointers/regions/capability types, explicit allocator/host
-   imports, maybe maps/hash tables in a small standard module.
+   semantics with tests; mutable `bytes`/`(vec T)` collections and host externs
+   are already available for compiler/tool experiments.
+2. **Stage 1 — Python compiler -> native x86-64 ELF/CELF (in progress):** the
+   integer/bool core now emits x86-64 assembly and assembles cleanly; next add
+   floats, structs/enums/match, collections, and direct ELF/CELF emission for a
+   Cardinal ABI.
+3. **Grow the language for compiler-writing:** arrays/slices, pointers/regions/
+   capability types, explicit allocator/region APIs, maybe maps/hash tables in
+   a small standard module.
 4. **Stage 2 — compiler written in Cardinal Lisp:** run it on the Python
    interpreter to compile itself to native x86-64. This proves self-hosting
    before needing an on-device compiler.
