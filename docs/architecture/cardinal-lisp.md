@@ -78,7 +78,8 @@ experiments:
   - `str-get`
 - host imports: `(extern "cardinal" name [params] -> ret)` declarations bound to
   host callbacks by the embedding interpreter;
-- builtins: `println`, `len`, `str-concat`, `int->str`, `float->str`.
+- builtins: `println`, `len`, `str-concat`, `int->str`, `float->str`,
+  `panic`, `f32-bits`/`bits-f32`, `f64-bits`/`bits-f64`.
 
 ### Types
 
@@ -89,6 +90,7 @@ Primitive types:
 - unsigned integers: `u8`, `u16`, `u32`, `u64`, `usize`
 - floats: `f32`, `f64`
 - `bytes` (mutable byte buffer)
+- `cap` (opaque capability handle; wire/native size 8; explicit u64<->cap casts)
 - `str` (v0; immutable string value)
 - `(vec T)` (mutable generic vector)
 
@@ -185,6 +187,43 @@ introspection, generic IPC validation, and compatibility hashes. It is
 optional, read-only, and contains no code pointers or arbitrary addresses.
 Recursive by-value types are rejected by descriptor layout calculation (the
 loader/compiler can diagnose this cleanly).
+
+### Typed IPC stub generation and wire validation
+
+`tools/cardinal_lisp/ipcgen.py` consumes checked interface metadata and
+generates Cardinal Lisp source to append to the module:
+
+```sh
+python3 tools/cardinal_lisp/ipcgen.py file.cardl -o stubs.cardl
+```
+
+Generated pieces per interface `Iface` and operation `op`:
+
+- client stub `(Iface-op endpoint-cap params...) -> ret`:
+  - validates the endpoint capability and every capability field recursively
+  - encodes request fields into a bounded `bytes` buffer
+  - calls host transport `ipc-call` (or `ipc-call-oneway`)
+  - validates exact reply length, decodes the reply, and validates any
+    returned capabilities
+- server handler `(Iface-op-server req-bytes) -> reply-bytes`:
+  - checks exact request length
+  - decodes/validates request params (including recursive caps)
+  - calls user implementation `(Iface-op-impl params...)`
+  - validates/encodes the reply
+- dispatcher `(Iface-dispatch op req-bytes) -> reply-bytes` with unknown-op trap
+- wire codecs for fixed-size types: little-endian integers, `f32`/`f64` IEEE
+  bits, bool as 0/1 byte, `cap` as u64, structs sequential with no padding,
+  enums as u32 tag + zero-padded fixed payload area
+- host transport imports expected:
+  - `ipc-call [endpoint cap op u32 req bytes] -> bytes`
+  - `ipc-call-oneway [endpoint cap op u32 req bytes] -> void`
+  - `ipc-cap-valid [c cap] -> bool`
+
+Fixed-size types only for now (`str`/`bytes`/`(vec T)` interfaces are rejected
+by the generator with a clear error until dynamic length-prefixed wire codecs
+are added). Generated stubs currently target the interpreter/type-checker; the
+native compiler will need struct/enum/match/bytes codegen before it can compile
+them directly.
 
 ## Stage-1 compiler spike
 

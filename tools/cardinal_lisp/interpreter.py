@@ -322,6 +322,7 @@ F32 = PrimType("f32")
 F64 = PrimType("f64")
 STR = PrimType("str")
 BYTES = PrimType("bytes")
+CAP = PrimType("cap")
 NEVER = PrimType("never")
 
 
@@ -349,6 +350,7 @@ PRIM_TYPES: Dict[str, PrimType] = {
     "f64": F64,
     "str": STR,
     "bytes": BYTES,
+    "cap": CAP,
 }
 
 INT_TYPES = {I8, I16, I32, I64, U8, U16, U32, U64, USIZE}
@@ -865,7 +867,9 @@ class TypeChecker:
                 raise self.err("(as expr type)", node)
             target = self.parse_type(node[2])
             src = self.check_expr(node[1], env, None)
-            if not (src in NUMERIC_TYPES and target in NUMERIC_TYPES):
+            numeric_ok = src in NUMERIC_TYPES and target in NUMERIC_TYPES
+            cap_ok = (src == CAP and target == U64) or (src == U64 and target == CAP)
+            if not (numeric_ok or cap_ok):
                 raise self.err(f"cannot cast {type_name(src)} to {type_name(target)}", node)
             if expected is not None and target != expected:
                 raise self.err(f"expected {type_name(expected)}, got {type_name(target)}", node)
@@ -1071,6 +1075,31 @@ class TypeChecker:
             self.check_expr(node[1], env, BYTES)
             self.check_expr(node[2], env, U8)
             return VOID
+        if h == "panic":
+            if len(node) != 2:
+                raise self.err("(panic message)", node)
+            self.check_expr(node[1], env, STR)
+            return NEVER
+        if h == "f32-bits":
+            if len(node) != 2:
+                raise self.err("(f32-bits value)", node)
+            self.check_expr(node[1], env, F32)
+            return U32
+        if h == "bits-f32":
+            if len(node) != 2:
+                raise self.err("(bits-f32 bits)", node)
+            self.check_expr(node[1], env, U32)
+            return F32
+        if h == "f64-bits":
+            if len(node) != 2:
+                raise self.err("(f64-bits value)", node)
+            self.check_expr(node[1], env, F64)
+            return U64
+        if h == "bits-f64":
+            if len(node) != 2:
+                raise self.err("(bits-f64 bits)", node)
+            self.check_expr(node[1], env, U64)
+            return F64
 
         # User-defined function or extern call?
         if h in self.prog.functions or h in self.prog.externs:
@@ -1208,7 +1237,7 @@ class TypeChecker:
         lt, rt = self._binary_operand_types(node[1], node[2], env)
         if lt != rt:
             raise self.err(f"'{op}' requires matching operand types, got {type_name(lt)} and {type_name(rt)}", node)
-        if lt in NUMERIC_TYPES or lt in (BOOL, STR) or isinstance(lt, (StructType, EnumType)):
+        if lt in NUMERIC_TYPES or lt in (BOOL, STR, CAP) or isinstance(lt, (StructType, EnumType)):
             return BOOL
         raise self.err(f"'{op}' is not supported for {type_name(lt)}", node)
 
@@ -1720,6 +1749,20 @@ class Interpreter:
                 raise RuntimeError_("bytes-push! value out of range")
             b.append(val)
             return None
+        if h == "panic":
+            raise RuntimeError_(str(self.eval(node[1], env)))
+        if h == "f32-bits":
+            v = wrap_float(float(self.eval(node[1], env)), F32)
+            return struct.unpack("<I", struct.pack("<f", v))[0]
+        if h == "bits-f32":
+            bits = int(self.eval(node[1], env)) & 0xFFFFFFFF
+            return wrap_float(struct.unpack("<f", struct.pack("<I", bits))[0], F32)
+        if h == "f64-bits":
+            v = float(self.eval(node[1], env))
+            return struct.unpack("<Q", struct.pack("<d", v))[0]
+        if h == "bits-f64":
+            bits = int(self.eval(node[1], env)) & 0xFFFFFFFFFFFFFFFF
+            return struct.unpack("<d", struct.pack("<Q", bits))[0]
         if h in self.prog.functions:
             fn = self.prog.functions[h]
             args = [self.eval(a, env) for a in node[1:]]
@@ -1803,6 +1846,8 @@ class Interpreter:
         return v
 
     def cast(self, val: Any, target: Type) -> Any:
+        if target == CAP:
+            return wrap_int(int(val), U64)
         if target in INT_TYPES:
             if isinstance(val, float):
                 if math.isnan(val) or math.isinf(val):

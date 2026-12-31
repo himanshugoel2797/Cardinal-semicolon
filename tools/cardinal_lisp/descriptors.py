@@ -53,6 +53,7 @@ from interpreter import (
     F64,
     STR,
     BYTES,
+    CAP,
     NEVER,
     int_bits,
     SIGNED_INT_TYPES,
@@ -112,7 +113,7 @@ PRIM_LAYOUT: Dict[str, Tuple[int, int]] = {
     "i64": (8, 8), "u64": (8, 8), "usize": (8, 8),
     "f32": (4, 4), "f64": (8, 8),
     # Dynamic/opaque runtime types are represented as 8-byte handles.
-    "str": (8, 8), "bytes": (8, 8), "never": (0, 1),
+    "str": (8, 8), "bytes": (8, 8), "cap": (8, 8), "never": (0, 1),
 }
 
 
@@ -354,7 +355,7 @@ def encode_descriptors(checked: CheckedProgram) -> bytes:
             _put_u8(out, {"void": 0, "bool": 1, "i8": 2, "i16": 3, "i32": 4,
                           "i64": 5, "u8": 6, "u16": 7, "u32": 8, "u64": 9,
                           "usize": 10, "f32": 11, "f64": 12, "str": 13,
-                          "bytes": 14, "never": 15}[t["prim"]])
+                          "bytes": 14, "never": 15, "cap": 16}[t["prim"]])
         elif kind == "struct":
             _put_u32(out, len(t["fields"]))
             for f in t["fields"]:
@@ -471,12 +472,12 @@ def decode_descriptors(data: bytes) -> Dict[str, Any]:
         align = r.u32()
         if kind_code == 0:
             prim_code = r.u8()
-            if prim_code > 15:
+            if prim_code > 16:
                 raise DescriptorError("invalid primitive type code")
             types.append({"id": tid, "name": name, "kind": "prim",
                           "prim": ["void", "bool", "i8", "i16", "i32", "i64",
                                    "u8", "u16", "u32", "u64", "usize", "f32",
-                                   "f64", "str", "bytes", "never"][prim_code],
+                                   "f64", "str", "bytes", "never", "cap"][prim_code],
                           "size": size, "align": align})
         elif kind_code == 1:
             nfields = r.u32()

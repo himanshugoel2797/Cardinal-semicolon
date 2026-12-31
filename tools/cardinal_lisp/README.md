@@ -9,6 +9,7 @@ python3 -m unittest discover -s tools/cardinal_lisp/tests -v
 python3 tools/cardinal_lisp/interpreter.py tools/cardinal_lisp/examples/hello.cardl
 python3 tools/cardinal_lisp/compiler.py tools/cardinal_lisp/examples/compiled.cardl -o /tmp/compiled.s
 python3 tools/cardinal_lisp/interpreter.py tools/cardinal_lisp/examples/hello.cardl --describe
+python3 tools/cardinal_lisp/ipcgen.py tools/cardinal_lisp/examples/service.cardl -o /tmp/stubs.cardl
 ```
 
 The interpreter is a development/reference tool only; it is not part of the
@@ -21,6 +22,11 @@ the optional `CRDT` v1 runtime type/interface descriptor format
 (`encode_descriptors`/`decode_descriptors`). Modules opt in with `(reflect)`;
 interfaces are declared with `(interface Name (op ...) (oneway ...))` and the
 compiler emits `.cardinal_types` metadata when requested.
+
+`ipcgen.py` generates typed IPC client/server stubs, dispatchers, fixed-size
+wire codecs, exact-size validation, and recursive capability validation from
+`interface` metadata. Dynamic `str`/`bytes`/`vec` interface payloads are not
+supported by the fixed-size stub generator yet.
 
 `compiler.py` is an early stage-1 backend spike: it emits AT&T x86-64 assembly
 for the integer/bool and `f32`/`f64` core (functions, calls, recursion, control
