@@ -27,12 +27,12 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 5,865 lines C (`servers/TinyCC/src/tinycc.c`) | 136.4 KiB | Parses a practical C subset (structs/unions/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 24 |
+| A. Tiny native C compiler | `TinyCC.celf` | 5,909 lines C (`servers/TinyCC/src/tinycc.c`) | 137.7 KiB | Parses a practical C subset (structs/unions/bitfields/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like macros/expression conditionals/includes, unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 24 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 800 lines C (`servers/Forth/src/forth.c` + `main.c`) | 21.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~8,110 lines of C and
-~194 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~8,150 lines of C and
+~195 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
@@ -77,8 +77,9 @@ assembler, no linker, no external headers, and no libc dependency**:
   `#pragma once`), and `#include` handled during preprocessing via a
   host/module-supplied resolver callback (`tinycc_compile_ex`), sharing
   macros/conditionals and skipping includes in inactive branches.
-- `_Static_assert`/`static_assert` and forward struct declarations
-  (`struct B;` before pointers to it / later completion).
+- `_Static_assert`/`static_assert`, forward struct declarations (`struct B;`
+  before pointers to it / later completion), and `__builtin_offsetof`/
+  `__builtin_expect`/`__builtin_unreachable` intrinsics.
 - `goto`/labels with per-function resolution and undefined-label errors.
 - `__syscall(num, a1..a5)` intrinsic emits the Cardinal user syscall ABI, so
   compiled programs can call kernel services (e.g. the debug-write syscall).
@@ -123,7 +124,7 @@ code:
 - `structs_typedefs_enums_switch`: `typedef struct`, self-referential linked
   struct, `->`, enum constants, `switch`/fallthrough/default, non-power-of-two
   struct array scaling, struct copy assignment, `do`/`while`, `long long`,
-  `unsigned` -> 160.
+  `unsigned`, `__builtin_offsetof` and `__builtin_expect` -> 169.
 - `function_pointers`: function-pointer typedef, direct/indirect calls through
   locals, parameters and a global function-pointer initializer -> 72.
 - `initializer_lists`: local/global array and struct brace initializers, nested

@@ -2331,6 +2331,50 @@ static node_t *parse_primary(cc_t *cc)
         name[nlen] = 0;
         advance(cc);
 
+        if (strcmp(name, "__builtin_offsetof") == 0 && consume_punct(cc, "(")) {
+            type_t *ty = parse_type(cc);
+            if (ty == NULL || ty->kind != TY_STRUCT) {
+                cc_error(cc, line, "__builtin_offsetof needs a struct/union type");
+                return NULL;
+            }
+            if (!expect_punct(cc, ",")) return NULL;
+            token_t *mt = peek(cc);
+            if (mt->kind != TK_IDENT) {
+                cc_error(cc, line, "expected member name");
+                return NULL;
+            }
+            char mname[128];
+            int mn = mt->len < 127 ? mt->len : 127;
+            for (int k = 0; k < mn; k++) mname[k] = mt->start[k];
+            mname[mn] = 0;
+            advance(cc);
+            member_t *m = find_member(ty, mname);
+            if (m == NULL) {
+                cc_error(cc, line, "unknown member in __builtin_offsetof");
+                return NULL;
+            }
+            if (!expect_punct(cc, ")")) return NULL;
+            return new_num(cc, m->offset, line);
+        }
+        if ((strcmp(name, "__builtin_expect") == 0 || strcmp(name, "__builtin_expect_with_probability") == 0) &&
+            consume_punct(cc, "(")) {
+            node_t *e = parse_assign(cc);
+            if (e == NULL) return NULL;
+            if (!expect_punct(cc, ",")) return NULL;
+            node_t *ignored = parse_assign(cc);
+            (void)ignored;
+            if (strcmp(name, "__builtin_expect_with_probability") == 0) {
+                if (!expect_punct(cc, ",")) return NULL;
+                node_t *ignored2 = parse_assign(cc);
+                (void)ignored2;
+            }
+            if (!expect_punct(cc, ")")) return NULL;
+            return e;
+        }
+        if (strcmp(name, "__builtin_unreachable") == 0 && consume_punct(cc, "(")) {
+            if (!expect_punct(cc, ")")) return NULL;
+            return new_num(cc, 0, line);
+        }
         if (strcmp(name, "__syscall") == 0 && consume_punct(cc, "(")) {
             node_t *n = new_node(cc, ND_SYSCALL, line);
             if (n == NULL) return NULL;

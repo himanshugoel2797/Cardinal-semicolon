@@ -258,13 +258,16 @@ static void test_structs_typedefs_enums_switch(test_ctx_t *ctx)
         "  int k = 0; do { k++; } while (k < 3); s += k;\n"
         "  long long ll = 10; s += (int)ll;\n"
         "  unsigned int u = 4; s += u;\n"
+        "  s += __builtin_offsetof(struct Node, next);\n"
+        "  s += __builtin_expect(1, 1);\n"
         "  return s;\n"
         "}\n";
     // 7 + 35 + 10 + 20 + 30 + 5 + 6 + 8 + 0 + 12 + 2 + 1 = 136
     // + 7 (struct copy) + 3 (do/while) + 10 (long long) + 4 (unsigned) = 160
+    // + 8 (offsetof next) + 1 (expect) = 169
     long r = -1;
     TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
-    TEST_CHECK_EQ_U(ctx, r, 160);
+    TEST_CHECK_EQ_U(ctx, r, 169);
 }
 
 static void test_function_pointers(test_ctx_t *ctx)
