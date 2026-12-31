@@ -167,6 +167,23 @@ class Compiler:
         # Declare externs for the assembler (no code emitted here).
         for name in self.checked.externs:
             self.emit(f".extern {self.asm_name(name)}")
+        # Optional runtime type/interface descriptor blob (opt-in via (reflect)).
+        if self.checked.reflect_enabled:
+            from descriptors import encode_descriptors, DescriptorError
+            try:
+                data = encode_descriptors(self.checked)
+            except DescriptorError as e:
+                raise self.err(str(e))
+            self.emit("")
+            self.emit('.section .cardinal_types,"a",@progbits')
+            self.emit(".globl cardinal_types")
+            self.emit("cardinal_types:")
+            for i in range(0, len(data), 16):
+                chunk = data[i:i + 16]
+                self.emit("  .byte " + ", ".join(str(b) for b in chunk))
+            self.emit("cardinal_types_end:")
+            self.emit(".set cardinal_types_len, cardinal_types_end - cardinal_types")
+            self.emit(".globl cardinal_types_len")
         return "\n".join(self.lines) + "\n"
 
     def compile_function(self, fn: FnDef) -> None:

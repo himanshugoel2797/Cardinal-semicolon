@@ -125,6 +125,67 @@ python3 tools/cardinal_lisp/interpreter.py tools/cardinal_lisp/examples/hello.ca
 The interpreter parses, statically type-checks, then evaluates. It is only a
 development/reference tool; it is not part of the OS or trusted runtime.
 
+## Reflection and IPC interfaces
+
+Cardinal Lisp has two deliberate reflection layers; neither requires runtime
+`eval` or dynamic code generation.
+
+### Compile-time reflection
+
+The type checker records full type metadata in `CheckedProgram`:
+
+- `type_names`, `structs` (fields + computed layouts), `enums` (variants +
+  payloads), `functions`, `externs`, `interfaces`, `imports`, `exports`.
+- `Program.describe()` returns JSON-serializable metadata: type IDs/names,
+  sizes/alignments, struct field offsets, enum variants, interface operations,
+  function signatures, and module imports/exports.
+- CLI: `python3 tools/cardinal_lisp/interpreter.py file.cardl --describe`.
+
+This metadata is intended for tooling, IDL/stub generation, schema validation,
+and the eventual compiler; it is available at compile time without any runtime
+reflection cost.
+
+### Interface declarations
+
+Interfaces are first-class declarations for IPC-style service contracts:
+
+```lisp
+(interface Storage
+  (op read [offset u64 length u32] -> u32)
+  (op reset [] -> void)
+  (oneway notify [event u32 status Status]))
+```
+
+- `op` has typed parameters and a return type.
+- `oneway` has typed parameters and an implicit `void` return.
+- The type checker validates parameter/return types, duplicate interface/op
+  names, and duplicate parameter names.
+- Interfaces are recorded in compile-time metadata; generated stub/codegen
+  integration is the next layer on top of this metadata.
+
+### Optional runtime type descriptors
+
+A module opts in with a top-level `(reflect)` declaration. Only then does the
+compiler emit a bounded, pointer-free descriptor blob:
+
+- Compiler: emits `.section .cardinal_types,"a",@progbits` with symbols
+  `cardinal_types` and `cardinal_types_len`.
+- Interpreter: `Program.descriptor_bytes()` returns the same canonical bytes
+  (or `None` when `(reflect)` is absent); CLI:
+  `--descriptor-out file.bin`.
+- Format (`tools/cardinal_lisp/descriptors.py`): magic `CRDT`, version 1,
+  counts, length-prefixed strings, type descriptors (primitive/struct/enum/vec,
+  size/align/fields/offsets/variants), interface descriptors (ops, params,
+  return types, oneway flag), and function signatures (extern flag + module).
+- `decode_descriptors(data)` validates magic/version/counts/string bounds/type
+  references/trailing bytes and returns structured metadata.
+
+The descriptor table is intended for service registration, interface
+introspection, generic IPC validation, and compatibility hashes. It is
+optional, read-only, and contains no code pointers or arbitrary addresses.
+Recursive by-value types are rejected by descriptor layout calculation (the
+loader/compiler can diagnose this cleanly).
+
 ## Stage-1 compiler spike
 
 `tools/cardinal_lisp/compiler.py` compiles the typed AST to AT&T-syntax

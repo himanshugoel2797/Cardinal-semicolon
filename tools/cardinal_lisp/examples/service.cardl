@@ -1,0 +1,15 @@
+; Reflection/IPC interface example.
+(module demo.service)
+(reflect)
+
+(type Status
+  (enum
+    [Ok]
+    [Failed u32]))
+
+(interface Storage
+  (op read [offset u64 length u32] -> u32)
+  (op reset [] -> void)
+  (oneway notify [event u32 status Status]))
+
+(fn main [] -> i64 0)

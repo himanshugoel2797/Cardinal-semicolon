@@ -20,6 +20,12 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+# When this file is executed as a script, make lazy imports of `interpreter`
+# (e.g. descriptors.py) resolve to the already-running module so type classes
+# are not duplicated under __main__ and interpreter.
+if __name__ == "__main__":
+    sys.modules.setdefault("interpreter", sys.modules[__name__])
+
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -438,6 +444,22 @@ class ExternDef:
     line: int
 
 
+@dataclass
+class InterfaceOpDef:
+    name: str
+    params: List[Tuple[str, Type]]
+    ret: Type
+    oneway: bool
+    line: int
+
+
+@dataclass
+class InterfaceDef:
+    name: str
+    ops: List[InterfaceOpDef]
+    line: int
+
+
 class TypeEnv:
     def __init__(self, parent: Optional["TypeEnv"] = None):
         self.parent = parent
@@ -479,6 +501,8 @@ class CheckedProgram:
         self.enums: Dict[str, EnumDef] = {}
         self.functions: Dict[str, FnDef] = {}
         self.externs: Dict[str, ExternDef] = {}
+        self.interfaces: Dict[str, InterfaceDef] = {}
+        self.reflect_enabled: bool = False
         self.type_names: Dict[str, Type] = {}
         self.node_types: Dict[int, Type] = {}
 
@@ -510,6 +534,7 @@ class TypeChecker:
         type_forms: List[Any] = []
         fn_forms: List[Any] = []
         extern_forms: List[Any] = []
+        interface_forms: List[Any] = []
         for form in self.forms:
             if not isinstance(form, SList) or not form:
                 raise self.err("top-level form must be a non-empty list", form)
@@ -536,6 +561,12 @@ class TypeChecker:
                 fn_forms.append(form)
             elif head == "extern":
                 extern_forms.append(form)
+            elif head == "interface":
+                interface_forms.append(form)
+            elif head == "reflect":
+                if len(form) != 1:
+                    raise self.err("(reflect) takes no arguments", form)
+                self.prog.reflect_enabled = True
             elif head == "macro":
                 raise self.err("user macros are not available in Cardinal Lisp v0", form)
             else:
@@ -595,6 +626,10 @@ class TypeChecker:
                         raise self.err("enum variant must be [Name] or [Name type]", v)
                 self.prog.enums[name] = EnumDef(name, variants)
 
+        # Register interfaces (compile-time reflection metadata; no codegen).
+        for form in interface_forms:
+            self.collect_interface(form)
+
         # Register function/extern signatures before checking bodies (recursion).
         for form in extern_forms:
             self.collect_extern(form)
@@ -635,6 +670,58 @@ class TypeChecker:
         if not body:
             raise self.err("function body cannot be empty", form)
         self.prog.functions[name] = FnDef(name, params, ret, body, form_line(form))
+
+    def parse_params(self, params_node: Any, what: str) -> List[Tuple[str, Type]]:
+        if not isinstance(params_node, SVector) or len(params_node) % 2 != 0:
+            raise self.err(f"{what} parameters must be [name type ...] pairs", params_node)
+        params: List[Tuple[str, Type]] = []
+        seen = set()
+        for i in range(0, len(params_node), 2):
+            if not isinstance(params_node[i], Symbol):
+                raise self.err(f"{what} parameter name must be a symbol", params_node[i])
+            pname = str(params_node[i])
+            if pname in seen:
+                raise self.err(f"duplicate {what} parameter '{pname}'", params_node[i])
+            seen.add(pname)
+            params.append((pname, self.parse_type(params_node[i + 1])))
+        return params
+
+    def collect_interface(self, form: Any) -> None:
+        if len(form) < 2 or not isinstance(form[1], Symbol):
+            raise self.err("(interface Name (op ...) ...)", form)
+        name = str(form[1])
+        if name in self.prog.interfaces:
+            raise self.err(f"duplicate interface '{name}'", form)
+        if name in self.prog.type_names or name in PRIM_TYPES:
+            raise self.err(f"interface name '{name}' conflicts with a type", form)
+        ops: List[InterfaceOpDef] = []
+        seen_ops = set()
+        for clause in form[2:]:
+            if not isinstance(clause, SList) or len(clause) < 3:
+                raise self.err("interface member must be (op ...) or (oneway ...)", clause)
+            kind = clause[0]
+            if not isinstance(kind, Symbol) or kind not in ("op", "oneway"):
+                raise self.err("interface member must be (op ...) or (oneway ...)", clause)
+            if not isinstance(clause[1], Symbol):
+                raise self.err("interface operation name must be a symbol", clause[1])
+            op_name = str(clause[1])
+            if op_name in seen_ops:
+                raise self.err(f"duplicate operation '{op_name}' in interface '{name}'", clause)
+            seen_ops.add(op_name)
+            if kind == "oneway":
+                if len(clause) != 3:
+                    raise self.err("(oneway name [params...])", clause)
+                params = self.parse_params(clause[2], f"interface {name}.{op_name}")
+                ops.append(InterfaceOpDef(op_name, params, VOID, True, form_line(clause)))
+            else:
+                if len(clause) != 5:
+                    raise self.err("(op name [params...] -> return-type)", clause)
+                params = self.parse_params(clause[2], f"interface {name}.{op_name}")
+                if not isinstance(clause[3], Symbol) or clause[3] != "->":
+                    raise self.err("expected '-> return-type' in interface op", clause[3])
+                ret = self.parse_type(clause[4])
+                ops.append(InterfaceOpDef(op_name, params, ret, False, form_line(clause)))
+        self.prog.interfaces[name] = InterfaceDef(name, ops, form_line(form))
 
     def collect_extern(self, form: Any) -> None:
         # (extern "module" name [params...] -> return-type)
@@ -1779,18 +1866,56 @@ class Program:
     def functions(self):
         return self.checked.functions
 
+    @property
+    def interfaces(self):
+        return self.checked.interfaces
+
+    @property
+    def reflect_enabled(self) -> bool:
+        return self.checked.reflect_enabled
+
+    def describe(self) -> Dict[str, Any]:
+        from descriptors import describe_program
+        return describe_program(self.checked)
+
+    def descriptor_bytes(self) -> Optional[bytes]:
+        if not self.checked.reflect_enabled:
+            return None
+        from descriptors import encode_descriptors
+        return encode_descriptors(self.checked)
+
 
 def main(argv: List[str]) -> int:
     if len(argv) < 2:
-        print("usage: interpreter.py <file.cardl> [--check]", file=sys.stderr)
+        print("usage: interpreter.py <file.cardl> [--check] [--describe] [--descriptor-out PATH]",
+              file=sys.stderr)
         return 2
     path = argv[1]
-    check_only = "--check" in argv[2:]
+    args = argv[2:]
+    check_only = "--check" in args
+    describe = "--describe" in args
+    desc_out = None
+    if "--descriptor-out" in args:
+        i = args.index("--descriptor-out") + 1
+        if i >= len(args):
+            print("missing path after --descriptor-out", file=sys.stderr)
+            return 2
+        desc_out = args[i]
     try:
         with open(path, "r", encoding="utf-8") as f:
             src = f.read()
         prog = Program(src, path)
-        if not check_only and "main" in prog.functions:
+        if describe:
+            import json
+            print(json.dumps(prog.describe(), indent=2, sort_keys=True))
+        if desc_out is not None:
+            data = prog.descriptor_bytes()
+            if data is None:
+                print("error: module does not enable (reflect)", file=sys.stderr)
+                return 1
+            with open(desc_out, "wb") as f:
+                f.write(data)
+        if not check_only and not describe and desc_out is None and "main" in prog.functions:
             fn = prog.functions["main"]
             if fn.params:
                 print("main takes arguments; use --check or import as a module", file=sys.stderr)
