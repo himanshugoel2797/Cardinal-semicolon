@@ -1352,6 +1352,24 @@ static int preprocess_into(cc_t *cc, sbuf_t *out, const char *src, size_t len,
                 }
                 continue;
             }
+            if (q + 4 <= line_end && strncmp(q, "line", 4) == 0 &&
+                (q + 4 == line_end || q[4] == ' ' || q[4] == '\t')) {
+                const char *lq = q + 4;
+                while (lq < line_end && (*lq == ' ' || *lq == '\t')) lq++;
+                int64_t lv = 0;
+                int ln = 0;
+                while (lq + ln < line_end && lq[ln] >= '0' && lq[ln] <= '9' && ln < 9) {
+                    lv = lv * 10 + (lq[ln] - '0');
+                    ln++;
+                }
+                if (ln > 0)
+                    *line_no = (int)lv - 1;
+                if (has_nl && sb_putc(out, '\n') != 0) {
+                    cc_error(cc, (*line_no), "out of memory");
+                    return -1;
+                }
+                continue;
+            }
             if (q + 5 <= line_end && strncmp(q, "error", 5) == 0 &&
                 (q + 5 == line_end || q[5] == ' ' || q[5] == '\t')) {
                 cc_error(cc, (*line_no), "preprocessor #error");

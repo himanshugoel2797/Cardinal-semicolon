@@ -431,6 +431,12 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(linefile, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 5);
 
+    const char *linedir =
+        "#line 100\n"
+        "int main() { return __LINE__ == 100 ? 1 : 0; }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(linedir, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 1);
+
     const char *strmacro =
         "#define STR(x) #x\n"
         "int main() {\n"
