@@ -157,6 +157,16 @@ jobs:
           ACCEL=tcg BOOT_WAIT=180 LOG=build/drivers-serial.log \
             CONSOLE_OUT=build/virtio-console.out ./scripts/run-drivers-qemu.sh
 
+      - name: Build Forth REPL ISO
+        run: |
+          cmake --build build --target forth-image
+          test -f build/ISO/os-forth.iso
+
+      - name: Run QEMU interactive Forth REPL test
+        run: |
+          ACCEL=tcg TIMEOUT=240 ISO=build/ISO/os-forth.iso \
+            python3 scripts/run-forth-qemu.py
+
       - name: Upload serial logs on failure
         if: failure()
         uses: actions/upload-artifact@v4

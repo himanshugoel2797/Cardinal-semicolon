@@ -578,6 +578,35 @@ static void test_prototypes_and_string_concat(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, r, 43);
 }
 
+static void test_bitfields(test_ctx_t *ctx)
+{
+    const char *src =
+        "struct Flags {\n"
+        "  unsigned int a : 3;\n"
+        "  unsigned int b : 5;\n"
+        "  unsigned int c : 1;\n"
+        "  int d : 4;\n"
+        "  int e;\n"
+        "};\n"
+        "struct Flags gf = {5, 17, 1, -3, 9};\n"
+        "int main() {\n"
+        "  struct Flags f;\n"
+        "  f.a = 5; f.b = 17; f.c = 1; f.d = -3; f.e = 9;\n"
+        "  int r = f.a + f.b * 10 + f.c * 100 + (f.d == -3 ? 1000 : 0);\n"
+        "  f.a = 7; f.a += 1; r += f.a + f.b;\n" // wraps to 0, b remains 17 -> +17
+        "  f.a = 7; r += f.a++ + f.a;\n"        // postfix old 7 + new 0 -> +7
+        "  f.a = 6; r += ++f.a;\n"              // +7
+        "  r += f.e * 10000;\n"
+        "  r += gf.a + gf.b * 10 + gf.c * 100 + (gf.d == -3 ? 1000 : 0);\n"
+        "  r += gf.e * 10000;\n"
+        "  return r;\n"
+        "}\n";
+    // 1275 + 17 + 7 + 7 = 1306; +90000=91306; +91275=182581
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 182581);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
@@ -683,6 +712,7 @@ void tinycc_register_tests(void)
         {"short_types", test_short_types, TEST_RUN_INLINE},
         {"many_args", test_many_args, TEST_RUN_INLINE},
         {"prototypes_string_concat", test_prototypes_and_string_concat, TEST_RUN_INLINE},
+        {"bitfields", test_bitfields, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };

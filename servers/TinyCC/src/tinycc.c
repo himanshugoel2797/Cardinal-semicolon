@@ -53,6 +53,8 @@ typedef struct member {
     char *name;
     struct type *ty;
     int offset;
+    int bit_width;
+    int bit_offset;
     struct member *next;
 } member_t;
 
@@ -172,6 +174,8 @@ struct node {
     int str_id;
     int op; // assignment/compound op token
     char *label_name;
+    int bit_width;
+    int bit_offset;
 
     symbol_t *sym;
     node_t *lhs;
@@ -190,10 +194,12 @@ struct node {
 
 typedef struct ginit {
     int off;
-    int kind; // 1 const, 2 string addr, 3 string bytes
+    int kind; // 1 const, 2 string addr, 3 string bytes, 4 func addr, 5 bitfield
     int size;
     int64_t val;
     int str_id;
+    int bit_width;
+    int bit_offset;
     struct ginit *next;
 } ginit_t;
 
@@ -2093,6 +2099,8 @@ static node_t *parse_postfix(cc_t *cc)
             mem->lhs = base;
             mem->ty = m->ty;
             mem->ival = m->offset;
+            mem->bit_width = m->bit_width;
+            mem->bit_offset = m->bit_offset;
             e = mem;
         } else if (is_punct(cc, "++") || is_punct(cc, "--")) {
             bool inc = is_punct(cc, "++");
@@ -2158,7 +2166,8 @@ static node_t *parse_unary(cc_t *cc)
     if (consume_punct(cc, "&")) {
         node_t *op = parse_unary(cc);
         if (op == NULL) return NULL;
-        if (!is_lvalue(op) && !(op->kind == ND_VAR && op->ty && op->ty->kind == TY_ARRAY)) {
+        if ((!is_lvalue(op) && !(op->kind == ND_VAR && op->ty && op->ty->kind == TY_ARRAY)) ||
+            (op->kind == ND_MEMBER && op->bit_width > 0)) {
             cc_error(cc, line, "address-of requires an lvalue");
             return NULL;
         }
@@ -2635,6 +2644,8 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
     ty->is_union = is_union ? 1 : 0;
     member_t *head = NULL, *tail = NULL;
     size_t cur_off = 0, max_align = 1, max_size = 0;
+    int bit_active = 0;
+    size_t bit_unit_off = 0, bit_unit_size = 0, bit_pos = 0;
 
     while (!is_punct(cc, "}") && peek(cc)->kind != TK_EOF) {
         type_t *base0 = parse_base_type(cc);
@@ -2648,14 +2659,68 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
                 cc_error(cc, line, "invalid struct member type");
                 return NULL;
             }
+            int bit_width = 0;
+            if (consume_punct(cc, ":")) {
+                token_t *wt = peek(cc);
+                if (wt->kind != TK_NUM || wt->val < 0 || wt->val > 64) {
+                    cc_error(cc, line, "bad bitfield width");
+                    return NULL;
+                }
+                bit_width = (int)wt->val;
+                advance(cc);
+                if (mt->kind != TY_CHAR && mt->kind != TY_INT && mt->kind != TY_LONG) {
+                    cc_error(cc, line, "bitfield requires integer type");
+                    return NULL;
+                }
+                if (bit_width > (int)(mt->size * 8)) {
+                    cc_error(cc, line, "bitfield wider than storage unit");
+                    return NULL;
+                }
+                if (bit_width == 0) {
+                    if (!is_union) {
+                        cur_off = align_up(cur_off, mt->align);
+                        bit_active = 0;
+                    }
+                    if (consume_punct(cc, ","))
+                        continue;
+                    if (!expect_punct(cc, ";"))
+                        return NULL;
+                    break;
+                }
+            }
             member_t *m = (member_t *)arena_alloc(cc, sizeof(member_t));
             if (m == NULL) return NULL;
             m->name = arena_strndup(cc, mname, (int)strlen(mname));
             m->ty = mt;
-            if (is_union) {
+            m->bit_width = bit_width;
+            if (bit_width > 0) {
+                if (is_union) {
+                    m->offset = 0;
+                    m->bit_offset = 0;
+                    if (mt->size > max_size) max_size = mt->size;
+                } else {
+                    if (bit_active && bit_unit_size == mt->size &&
+                        bit_pos + (size_t)bit_width <= mt->size * 8) {
+                        m->offset = (int)bit_unit_off;
+                        m->bit_offset = (int)bit_pos;
+                        bit_pos += (size_t)bit_width;
+                    } else {
+                        cur_off = align_up(cur_off, mt->align);
+                        bit_unit_off = cur_off;
+                        bit_unit_size = mt->size;
+                        bit_pos = (size_t)bit_width;
+                        bit_active = 1;
+                        m->offset = (int)bit_unit_off;
+                        m->bit_offset = 0;
+                        cur_off += mt->size;
+                    }
+                }
+            } else if (is_union) {
+                bit_active = 0;
                 m->offset = 0;
                 if (mt->size > max_size) max_size = mt->size;
             } else {
+                bit_active = 0;
                 cur_off = align_up(cur_off, mt->align);
                 m->offset = (int)cur_off;
                 cur_off += mt->size;
@@ -2822,6 +2887,8 @@ static int parse_local_init_rec(cc_t *cc, type_t *ty, node_t *base, int line,
                 mem->lhs = base;
                 mem->ty = m->ty;
                 mem->ival = m->offset;
+                mem->bit_width = m->bit_width;
+                mem->bit_offset = m->bit_offset;
                 if (parse_local_init_rec(cc, m->ty, mem, line, head, tail) != 0)
                     return -1;
                 m = m->next;
@@ -3426,8 +3493,22 @@ static int parse_global_init_rec(cc_t *cc, symbol_t *sym, type_t *ty, int base_o
         if (ty->kind == TY_STRUCT) {
             member_t *m = ty->members;
             while (m != NULL && !is_punct(cc, "}")) {
-                if (parse_global_init_rec(cc, sym, m->ty, base_off + m->offset, line) != 0)
+                if (m->bit_width > 0) {
+                    node_t *expr = parse_assign(cc);
+                    int64_t v = 0;
+                    if (expr == NULL || !eval_const(expr, &v)) {
+                        cc_error(cc, line, "bitfield initializer is not constant");
+                        return -1;
+                    }
+                    if (add_ginit(cc, sym, base_off + m->offset, 5,
+                                  (int)m->ty->size, v, 0) != 0)
+                        return -1;
+                    sym->ginit_tail->bit_width = m->bit_width;
+                    sym->ginit_tail->bit_offset = m->bit_offset;
+                } else if (parse_global_init_rec(cc, sym, m->ty,
+                                                 base_off + m->offset, line) != 0) {
                     return -1;
+                }
                 m = m->next;
                 if (consume_punct(cc, ","))
                     continue;
@@ -4013,6 +4094,52 @@ static node_kind_t compound_to_kind(int op)
     }
 }
 
+static void emit_bitfield_load(cc_t *cc, node_t *m)
+{
+    type_t uty = *m->ty;
+    uty.is_unsigned = 1;
+    emit_load_from_rax(cc, &uty);
+    if (m->bit_offset > 0) {
+        emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xE8); emit8(cc, (uint8_t)m->bit_offset);
+    }
+    uint64_t mask = m->bit_width >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << m->bit_width) - 1);
+    emit_movabs_rcx_imm(cc, mask);
+    emit8(cc, 0x48); emit8(cc, 0x21); emit8(cc, 0xC8); // and rcx, rax
+    if (!m->ty->is_unsigned && m->bit_width < 64) {
+        int sh = 64 - m->bit_width;
+        emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xE0); emit8(cc, (uint8_t)sh);
+        emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xF8); emit8(cc, (uint8_t)sh);
+    }
+}
+
+// Address in rcx, value in rax; stores field and leaves masked value in rax.
+static void emit_bitfield_store(cc_t *cc, node_t *m)
+{
+    uint64_t mask = m->bit_width >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << m->bit_width) - 1);
+    size_t ub = m->ty->size;
+    uint64_t unit_mask = ub >= 8 ? ~(uint64_t)0 : (((uint64_t)1 << (ub * 8)) - 1);
+    uint64_t clear_mask = (~(mask << m->bit_offset)) & unit_mask;
+    emit8(cc, 0x49); emit8(cc, 0x89); emit8(cc, 0xC9); // mov r9, rcx (addr)
+    emit_movabs_rcx_imm(cc, mask);
+    emit8(cc, 0x48); emit8(cc, 0x21); emit8(cc, 0xC8); // and rcx, rax
+    emit_push_rax(cc);
+    if (m->bit_offset > 0) {
+        emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xE0); emit8(cc, (uint8_t)m->bit_offset);
+    }
+    emit8(cc, 0x49); emit8(cc, 0x89); emit8(cc, 0xC0); // mov r8, rax
+    emit_pop_rdx(cc); // masked result
+    emit8(cc, 0x4C); emit8(cc, 0x89); emit8(cc, 0xC8); // mov rax, r9 (addr)
+    type_t uty = *m->ty;
+    uty.is_unsigned = 1;
+    emit_load_from_rax(cc, &uty);
+    emit_movabs_rcx_imm(cc, clear_mask);
+    emit8(cc, 0x48); emit8(cc, 0x21); emit8(cc, 0xC8); // and rcx, rax
+    emit8(cc, 0x4C); emit8(cc, 0x09); emit8(cc, 0xC0); // or rax, r8
+    emit8(cc, 0x4C); emit8(cc, 0x89); emit8(cc, 0xC9); // mov rcx, r9 (addr)
+    emit_store_rax_to_rcx(cc, &uty);
+    emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xD0); // mov rax, rdx
+}
+
 static void gen_expr(cc_t *cc, node_t *n);
 static void gen_stmt(cc_t *cc, node_t *n);
 static void gen_vardecl(cc_t *cc, node_t *n);
@@ -4099,7 +4226,11 @@ static void gen_expr(cc_t *cc, node_t *n)
             return;
         }
         gen_addr(cc, n);
-        if (n->ty->kind != TY_ARRAY)
+        if (n->ty->kind == TY_ARRAY)
+            return;
+        if (n->bit_width > 0)
+            emit_bitfield_load(cc, n);
+        else
             emit_load_from_rax(cc, n->ty);
         return;
     case ND_CAST:
@@ -4211,6 +4342,26 @@ static void gen_expr(cc_t *cc, node_t *n)
         emit_binop(cc, n->kind, n->lhs->ty, n->rhs->ty);
         return;
     case ND_ASSIGN: {
+        if (n->lhs->kind == ND_MEMBER && n->lhs->bit_width > 0) {
+            node_t *m = n->lhs;
+            gen_addr(cc, m);
+            emit_push_rax(cc);
+            if (n->op == OP_NONE) {
+                gen_expr(cc, n->rhs);
+                emit_pop_rcx(cc);
+                emit_bitfield_store(cc, m);
+            } else {
+                emit_bitfield_load(cc, m); // address still in rax
+                emit_push_rax(cc);         // old value
+                gen_expr(cc, n->rhs);
+                emit_mov_rcx_rax(cc);
+                emit_pop_rax(cc);          // old
+                emit_binop(cc, compound_to_kind(n->op), m->ty, n->rhs->ty);
+                emit_pop_rcx(cc);          // addr
+                emit_bitfield_store(cc, m);
+            }
+            return;
+        }
         if (n->lhs->ty->kind == TY_STRUCT) {
             gen_addr(cc, n->lhs);
             emit_push_rax(cc);
@@ -4240,6 +4391,30 @@ static void gen_expr(cc_t *cc, node_t *n)
     case ND_PREINC: case ND_PREDEC: case ND_POSTINC: case ND_POSTDEC: {
         bool inc = (n->kind == ND_PREINC || n->kind == ND_POSTINC);
         bool post = (n->kind == ND_POSTINC || n->kind == ND_POSTDEC);
+        if (n->lhs->kind == ND_MEMBER && n->lhs->bit_width > 0) {
+            node_t *m = n->lhs;
+            gen_addr(cc, m);
+            emit_push_rax(cc);
+            emit_bitfield_load(cc, m); // address in rax
+            // Keep old value in rdx across the store by saving on stack.
+            // Compute new value in rax, then save old.
+            emit_push_rax(cc); // old
+            if (inc) {
+                emit8(cc, 0x48); emit8(cc, 0x83); emit8(cc, 0xC0); emit8(cc, 0x01);
+            } else {
+                emit8(cc, 0x48); emit8(cc, 0x83); emit8(cc, 0xE8); emit8(cc, 0x01);
+            }
+            emit_pop_rdx(cc); // old
+            emit_pop_rcx(cc); // addr
+            if (post) {
+                emit8(cc, 0x52); // push old
+                emit_bitfield_store(cc, m);
+                emit_pop_rax(cc); // return old
+            } else {
+                emit_bitfield_store(cc, m);
+            }
+            return;
+        }
         gen_addr(cc, n->lhs);
         emit_push_rax(cc);
         emit_load_from_rax(cc, n->lhs->ty);
@@ -4791,6 +4966,17 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
                     d[j] = (uint8_t)sl->data[j];
             } else if (e->kind == 4) {
                 add_dfix(cc, g->data_off + e->off, 4, (int)e->val);
+            } else if (e->kind == 5) {
+                size_t ub = (size_t)e->size;
+                uint64_t unit_mask = ub >= 8 ? ~(uint64_t)0 : (((uint64_t)1 << (ub * 8)) - 1);
+                uint64_t mask = e->bit_width >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << e->bit_width) - 1);
+                uint64_t old = 0;
+                for (size_t i = 0; i < ub; i++)
+                    old |= (uint64_t)d[i] << (8 * i);
+                uint64_t field = ((uint64_t)e->val & mask) << e->bit_offset;
+                old = (old & (~(mask << e->bit_offset) & unit_mask)) | field;
+                for (size_t i = 0; i < ub; i++)
+                    d[i] = (uint8_t)(old >> (8 * i));
             }
         }
     }
