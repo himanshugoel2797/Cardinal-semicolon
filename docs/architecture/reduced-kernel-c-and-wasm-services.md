@@ -222,7 +222,16 @@ same `cardinal` import ABI. Use c2wasm/WCPL/xcc as offline feasibility
 comparisons (code size, subset coverage, import surface) before choosing an
 on-device compiler.
 
-## 5. Migration path
+## 5. Cardinal Lisp candidate for native services
+
+A separate language experiment (`docs/architecture/cardinal-lisp.md`,
+`tools/cardinal_lisp/`) explores a readable, statically typed s-expression
+systems language as a future native service/kernel language. It includes
+`f32`/`f64`, explicit modules/types, no infix syntax, and no user macros. The
+Python interpreter is the semantic reference before a native compiler and
+Cardinal ABI are built.
+
+## 6. Migration path
 
 1. **Now:** native core/drivers in reduced Cardinal Kernel C; services compiled
    by host Clang to signed wasm and run through WasmVM with explicit imports.

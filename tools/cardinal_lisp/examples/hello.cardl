@@ -1,0 +1,17 @@
+; Cardinal Lisp v0 example
+(module demo.hello)
+
+(import cardinal.ipc)
+
+(type Point
+  (struct
+    [x f64]
+    [y f64]))
+
+(fn distance-squared [a Point b Point] -> f64
+  (let [dx (- (field a x) (field b x))
+        dy (- (field a y) (field b y))]
+    (+ (* dx dx) (* dy dy))))
+
+(fn main [] -> f64
+  (distance-squared (Point 1.0 2.0) (Point 4.0 6.0)))
