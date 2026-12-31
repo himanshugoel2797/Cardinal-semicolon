@@ -913,9 +913,27 @@ static void pp_ws(pp_expr_t *e)
 
 static int64_t pp_expr_cond(pp_expr_t *e);
 
+static int lex_escape(const char **pp);
+
 static int64_t pp_expr_primary(pp_expr_t *e)
 {
     pp_ws(e);
+    if (*e->p == '\'') {
+        e->p++;
+        int v = 0;
+        if (*e->p == '\\') {
+            e->p++;
+            v = lex_escape(&e->p);
+        } else if (*e->p != 0) {
+            v = (unsigned char)*e->p++;
+        }
+        if (*e->p != '\'') {
+            e->err = 1;
+            return 0;
+        }
+        e->p++;
+        return v;
+    }
     if (*e->p == '(') {
         e->p++;
         int64_t v = pp_expr_cond(e);

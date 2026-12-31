@@ -399,6 +399,14 @@ static void test_preprocessor(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, compile_and_call(ifexpr, "main", 0, 0, &r), 0);
     TEST_CHECK_EQ_U(ctx, r, 8);
 
+    const char *ifchar =
+        "#if 'A' == 65 && '\\n' == 10\n"
+        "#define CH 1\n"
+        "#endif\n"
+        "int main() { return CH; }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(ifchar, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 1);
+
     const char *fmacro =
         "#define ADD(a, b) ((a) + (b))\n"
         "#define SQ(x) ((x) * (x))\n"
