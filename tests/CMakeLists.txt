@@ -40,9 +40,31 @@ SET_SOURCE_FILES_PROPERTIES("${FORTH_SRC}" PROPERTIES
     COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
     INCLUDE_DIRECTORIES "${COMMON_DIR}/inc;${CMAKE_CURRENT_SOURCE_DIR}/../servers/Forth/inc")
 
+
+SET(TINYCC_SELFHOST_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/tinycc_selfhost_generated")
+SET(TINYCC_SELFHOST_HEADER "${TINYCC_SELFHOST_GEN_DIR}/tinycc_selfhost_generated.h")
+ADD_CUSTOM_COMMAND(
+    OUTPUT "${TINYCC_SELFHOST_HEADER}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${TINYCC_SELFHOST_GEN_DIR}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/gen-tinycc-selfhost.py" "${TINYCC_SELFHOST_HEADER}"
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/gen-tinycc-selfhost.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc/tinycc_rt.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc/tinycc.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/inc/tinycc_selfhost.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/src/tinycc.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/selfhost/runtime.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/selfhost/probe.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../servers/TinyCC/selfhost/driver.c"
+    COMMENT "Generating TinyCC selfhost embedded source for host tests"
+)
+ADD_CUSTOM_TARGET(TinyCC_selfhost_generated_host DEPENDS "${TINYCC_SELFHOST_HEADER}")
+
 ADD_EXECUTABLE(cardinal_tests "${TEST_SRCS}" "${TIME_SRC}" "${PNG_SRC}"
     "${MINIZ_SRC}" "${MODULE_SRC}" "${TINYCC_SRC}" "${WASMVM_SRC}" "${FORTH_SRC}")
+ADD_DEPENDENCIES(cardinal_tests TinyCC_selfhost_generated_host)
 TARGET_INCLUDE_DIRECTORIES(cardinal_tests PRIVATE
+    "${TINYCC_SELFHOST_GEN_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${LIBS_DIR}/crypto"
     "${LIBS_DIR}/png"

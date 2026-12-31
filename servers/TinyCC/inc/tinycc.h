@@ -3,14 +3,14 @@
 #ifndef CARDINAL_TINYCC_H
 #define CARDINAL_TINYCC_H
 
-#include <stddef.h>
-#include <stdint.h>
+#include "tinycc_rt.h"
 
 // TinyCC -- an in-OS, freestanding compiler for a practical subset of C that
 // emits native x86-64 ELF ET_EXEC images directly (no assembler or linker).
 // It is deliberately tiny compared to porting GCC/Clang and demonstrates an
-// incremental self-hosting path: the compiler itself is written in C and can
-// be cross-built once on the host, then used on-device to build user programs.
+// incremental self-hosting path: the compiler is cross-built once on the host,
+// then runs on-device to build user programs and bootstrap later stages of
+// itself (see servers/TinyCC/selfhost and docs/architecture/self-hosting-approaches.md).
 
 typedef struct {
     uint64_t addr;

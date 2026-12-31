@@ -13,6 +13,7 @@
 
 #include "test_framework.h"
 #include "tinycc.h"
+#include "tinycc_selfhost_generated.h"
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
 static uint32_t rd32(const uint8_t *p) {
@@ -42,6 +43,26 @@ static const char *host_include(void *ctx, const char *name, int is_angle, size_
             "int helper(int x) { return x + BASE; }\n";
         *len = sizeof(more) - 1;
         return more;
+    }
+    return NULL;
+}
+
+static const char *selfhost_host_include(void *ctx, const char *name,
+                                          int is_angle, size_t *len)
+{
+    (void)ctx;
+    (void)is_angle;
+    if (strcmp(name, "tinycc_rt.h") == 0) {
+        *len = strlen(tinycc_selfhost_rt_h);
+        return tinycc_selfhost_rt_h;
+    }
+    if (strcmp(name, "tinycc.h") == 0) {
+        *len = strlen(tinycc_selfhost_tinycc_h);
+        return tinycc_selfhost_tinycc_h;
+    }
+    if (strcmp(name, "tinycc_selfhost.h") == 0) {
+        *len = strlen(tinycc_selfhost_selfhost_h);
+        return tinycc_selfhost_selfhost_h;
     }
     return NULL;
 }
@@ -119,5 +140,16 @@ void test_tinycc(void)
     tinycc_result_free(&res);
 
     CHECK(tinycc_compile("_Static_assert(0, \"bad\"); int main(){return 0;}", &res) != 0);
+    tinycc_result_free(&res);
+
+    // Stage-1 must be able to compile the embedded stage-2 compiler source
+    // (the same source the in-OS selfhost bootstrap test uses).
+    CHECK_EQ_U(tinycc_compile_ex(tinycc_selfhost_stage2_src, 0x400000ULL,
+                                 selfhost_host_include, NULL, &res), 0);
+    if (res.elf != NULL) {
+        uint64_t addr = 0;
+        CHECK_EQ_U(tinycc_find_symbol(&res, "tinycc_compile_ex", &addr, NULL, NULL), 0);
+        CHECK_EQ_U(tinycc_find_symbol(&res, "main", &addr, NULL, NULL), 0);
+    }
     tinycc_result_free(&res);
 }

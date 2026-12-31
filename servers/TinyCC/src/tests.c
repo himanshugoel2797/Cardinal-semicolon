@@ -13,6 +13,8 @@
 #include <types.h>
 
 #include "tinycc.h"
+#include "tinycc_selfhost.h"
+#include "tinycc_selfhost_generated.h"
 #include "SysTest/test.h"
 #include "SysTaskMgr/task.h"
 #include "SysVirtualMemory/vmem.h"
@@ -984,6 +986,223 @@ static void test_user_task_executes_compiled_elf(test_ctx_t *ctx)
     tinycc_result_free(&res);
 }
 
+
+static const char *selfhost_include_cb(void *ctx, const char *name, int is_angle,
+                                       size_t *len)
+{
+    (void)ctx;
+    (void)is_angle;
+    if (strcmp(name, "tinycc_rt.h") == 0) {
+        *len = strlen(tinycc_selfhost_rt_h);
+        return tinycc_selfhost_rt_h;
+    }
+    if (strcmp(name, "tinycc.h") == 0) {
+        *len = strlen(tinycc_selfhost_tinycc_h);
+        return tinycc_selfhost_tinycc_h;
+    }
+    if (strcmp(name, "tinycc_selfhost.h") == 0) {
+        *len = strlen(tinycc_selfhost_selfhost_h);
+        return tinycc_selfhost_selfhost_h;
+    }
+    return NULL;
+}
+
+static int map_user_region(cs_id tid, uint64_t addr, size_t len)
+{
+    const size_t chunk = 4UL * 1024 * 1024;
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        if (n > chunk)
+            n = chunk;
+        cs_id shmid = 0;
+        cs_error err = task_map(tid, NULL, (intptr_t)(addr + off), n,
+                                task_map_none, task_map_perm_writeonly,
+                                task_map_perm_writeonly, 0, &shmid);
+        if (err != CS_OK)
+            return -1;
+        off += n;
+    }
+    return 0;
+}
+
+static int user_page_alias(cs_id tid, uint64_t addr, void **alias)
+{
+    intptr_t phys = 0;
+    if (task_virttophys(tid, (intptr_t)(addr & ~(uint64_t)4095), &phys) != CS_OK)
+        return -1;
+    intptr_t kv = vmem_phystovirt(phys, KiB(4), vmem_flags_cachewriteback);
+    if (kv == 0)
+        return -1;
+    *alias = (void *)(uintptr_t)kv;
+    return 0;
+}
+
+static int copy_user_bytes(cs_id tid, uint64_t addr, uint8_t *dst, size_t len)
+{
+    size_t done = 0;
+    while (done < len) {
+        uint64_t va = addr + done;
+        void *alias = NULL;
+        if (user_page_alias(tid, va, &alias) != 0)
+            return -1;
+        size_t off = (size_t)(va & 4095);
+        size_t n = KiB(4) - off;
+        if (n > len - done)
+            n = len - done;
+        memcpy(dst + done, (uint8_t *)alias + off, n);
+        done += n;
+    }
+    return 0;
+}
+
+static bool wait_user_magic(volatile unsigned long *alias,
+                            unsigned long want, uint64_t timeout_ns)
+{
+    timer_timeout_t to;
+    timer_timeout_start(&to, timeout_ns);
+    while (*alias != want && !timer_timeout_expired(&to))
+        task_yield();
+    return *alias == want;
+}
+
+// Full two-stage on-device bootstrap: stage-1 (this module) compiles the
+// embedded stage-2 compiler and runs it as a ring-3 user task; stage-2 compiles
+// the embedded compiler core again into a stage-3 ELF; the test loads and runs
+// stage-3, which compiles a probe program and reports success.
+static void test_selfhost_bootstrap(test_ctx_t *ctx)
+{
+    tinycc_result_t stage2;
+    int rc = tinycc_compile_ex(tinycc_selfhost_stage2_src, 0x400000ULL,
+                               selfhost_include_cb, NULL, &stage2);
+    TEST_CHECK_EQ_U(ctx, rc, 0);
+    if (rc != 0) {
+        DEBUG_PRINT("[TinyCC] stage1 compile failed: ");
+        DEBUG_PRINT(stage2.err);
+        DEBUG_PRINT("\r\n");
+        tinycc_result_free(&stage2);
+        return;
+    }
+    TEST_CHECK(ctx, stage2.elf != NULL);
+    if (stage2.elf == NULL) {
+        tinycc_result_free(&stage2);
+        return;
+    }
+
+    cs_id tid2 = 0;
+    cs_error err = task_create_kernel("tinycc_stage2", task_permissions_none, &tid2);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err != CS_OK) {
+        tinycc_result_free(&stage2);
+        return;
+    }
+    TEST_CHECK_EQ_U(ctx, map_user_region(tid2, TINYCC_SH_HEAP_BASE,
+                                         TINYCC_SH_HEAP_SIZE), 0);
+    TEST_CHECK_EQ_U(ctx, map_user_region(tid2, TINYCC_SH_RESULT_ADDR, KiB(4)), 0);
+    TEST_CHECK_EQ_U(ctx, map_user_region(tid2, TINYCC_SH_ELF_ADDR,
+                                         TINYCC_SH_MAX_ELF), 0);
+
+    void *res_alias = NULL;
+    TEST_CHECK_EQ_U(ctx, user_page_alias(tid2, TINYCC_SH_RESULT_ADDR, &res_alias), 0);
+    if (res_alias != NULL)
+        memset(res_alias, 0, sizeof(tinycc_selfhost_result_t));
+
+    void (*entry2)(void *) = NULL;
+    TEST_CHECK_EQ_U(ctx, user_elf_load(tid2, stage2.elf, stage2.elf_len, &entry2), 0);
+    TEST_CHECK_EQ_U(ctx, task_start_kernel(tid2, (void *)entry2, NULL), CS_OK);
+
+    volatile unsigned long *magic2 = (volatile unsigned long *)res_alias;
+    bool stage2_done = res_alias != NULL &&
+        wait_user_magic(magic2, TINYCC_SH_MAGIC_STAGE2, SEC(30));
+    TEST_CHECK(ctx, stage2_done);
+    if (!stage2_done) {
+        task_end_kernel(tid2);
+        tinycc_result_free(&stage2);
+        return;
+    }
+    tinycc_selfhost_result_t r2;
+    memcpy(&r2, res_alias, sizeof(r2));
+    TEST_CHECK_EQ_U(ctx, r2.rc, 0);
+    TEST_CHECK(ctx, r2.elf_len > 0 && r2.elf_len <= TINYCC_SH_MAX_ELF);
+    TEST_CHECK(ctx, r2.main_addr >= 0x400000UL &&
+                    r2.main_addr < 0x400000UL + r2.text_len);
+    TEST_CHECK(ctx, r2.heap_peak > 0);
+    if (r2.rc != 0) {
+        DEBUG_PRINT("[TinyCC] stage2 compile failed: ");
+        DEBUG_PRINT(r2.err);
+        DEBUG_PRINT(" line=");
+        { char lb[24]; DEBUG_PRINT(ltoa((long long)r2.err_line, lb, 10)); }
+        DEBUG_PRINT("\r\n");
+    }
+    if (r2.rc != 0 || r2.elf_len == 0 || r2.elf_len > TINYCC_SH_MAX_ELF) {
+        task_end_kernel(tid2);
+        tinycc_result_free(&stage2);
+        return;
+    }
+
+    uint8_t *stage3_elf = (uint8_t *)malloc((size_t)r2.elf_len);
+    TEST_CHECK(ctx, stage3_elf != NULL);
+    if (stage3_elf == NULL) {
+        task_end_kernel(tid2);
+        tinycc_result_free(&stage2);
+        return;
+    }
+    TEST_CHECK_EQ_U(ctx, copy_user_bytes(tid2, TINYCC_SH_ELF_ADDR, stage3_elf,
+                                         (size_t)r2.elf_len), 0);
+    task_end_kernel(tid2);
+    tinycc_result_free(&stage2);
+
+    cs_id tid3 = 0;
+    err = task_create_kernel("tinycc_stage3", task_permissions_none, &tid3);
+    TEST_CHECK_EQ_U(ctx, err, CS_OK);
+    if (err == CS_OK) {
+        TEST_CHECK_EQ_U(ctx, map_user_region(tid3, TINYCC_SH_HEAP_BASE,
+                                             TINYCC_SH_HEAP_SIZE), 0);
+        TEST_CHECK_EQ_U(ctx, map_user_region(tid3, TINYCC_SH_RESULT_ADDR, KiB(4)), 0);
+        void *probe_alias = NULL;
+        TEST_CHECK_EQ_U(ctx, user_page_alias(tid3, TINYCC_SH_RESULT_ADDR, &probe_alias), 0);
+        if (probe_alias != NULL)
+            memset(probe_alias, 0, sizeof(tinycc_selfhost_result_t));
+
+        void (*entry3)(void *) = NULL;
+        TEST_CHECK_EQ_U(ctx, user_elf_load(tid3, stage3_elf, (size_t)r2.elf_len, &entry3), 0);
+        TEST_CHECK_EQ_U(ctx, task_start_kernel(tid3, (void *)entry3, NULL), CS_OK);
+
+        volatile unsigned long *magic3 = (volatile unsigned long *)probe_alias;
+        bool stage3_done = probe_alias != NULL &&
+            wait_user_magic(magic3, TINYCC_SH_MAGIC_PROBE, SEC(10));
+        TEST_CHECK(ctx, stage3_done);
+        if (stage3_done) {
+            tinycc_selfhost_result_t r3;
+            memcpy(&r3, probe_alias, sizeof(r3));
+            TEST_CHECK_EQ_U(ctx, r3.rc, 0);
+            TEST_CHECK_EQ_U(ctx, r3.entry, 1); // probe ELF magic validated
+            TEST_CHECK(ctx, r3.elf_len > 0);
+            TEST_CHECK(ctx, r3.text_len > 0);
+            TEST_CHECK(ctx, r3.main_addr >= 0x400000UL &&
+                            r3.main_addr < 0x400000UL + r3.text_len);
+            if (r3.rc == 0 && r3.entry == 1)
+                DEBUG_PRINT("TINYCC-SELFHOST-OK\r\n");
+        }
+        task_end_kernel(tid3);
+    }
+    free(stage3_elf);
+}
+
+static void test_char_escapes(test_ctx_t *ctx)
+{
+    const char *src =
+        "int main() {\n"
+        "  int a = '\\f'; int b = '\\v'; int c = '\\a'; int d = '\\b';\n"
+        "  int e = '\\?'; int f = '\\101'; int g = '\\x42';\n"
+        "  return a + b + c + d + e + f + g;\n"
+        "}\n";
+    // 12 + 11 + 7 + 8 + 63 + 65 + 66 = 232
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 232);
+}
+
 static void test_error_reporting(test_ctx_t *ctx)
 {
     tinycc_result_t res;
@@ -1027,6 +1246,8 @@ void tinycc_register_tests(void)
         {"generic_selection", test_generic_selection, TEST_RUN_INLINE},
         {"language_edge_cases", test_language_edge_cases, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
+        {"char_escapes", test_char_escapes, TEST_RUN_INLINE},
+        {"selfhost_bootstrap", test_selfhost_bootstrap, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };
     for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {

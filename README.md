@@ -117,8 +117,10 @@ tooling is `scripts/cardinal-net.py ping|upload` and the QEMU regressions
 Rather than porting GCC/Clang, this branch prototypes three small in-OS
 approaches, each a loadable CELF module with SysTest coverage:
 
-- **TinyCC** (`servers/TinyCC`): a ~6.0k-line C-subset compiler that emits native
-  x86-64 ELF directly (no assembler/linker) and runs compiled code on-device.
+- **TinyCC** (`servers/TinyCC`): a ~6.1k-line C-subset compiler that emits native
+  x86-64 ELF directly (no assembler/linker), runs compiled code on-device, and
+  completes an on-device two-stage self-compilation bootstrap (stage-1 builds
+  stage-2, stage-2 builds a working stage-3 compiler).
 - **WasmVM** (`servers/WasmVM`): a ~1.4k-line wasm32 interpreter; host Clang
   compiles C to wasm32 and the OS executes it with a small sandboxed VM.
 - **Forth** (`servers/Forth`): a ~800-line extensible stack-language runtime

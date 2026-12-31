@@ -27,22 +27,25 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 6,075 lines C (`servers/TinyCC/src/tinycc.c`) | 143.6 KiB | Parses a practical C subset (structs/unions/bitfields/packed structs/flexible array members/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like/variadic macros, `#`/`##`, `#if` expressions, `#include`/`#pragma once`, `_Bool`/unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, `_Generic`, `__builtin_offsetof`/`__builtin_expect`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 28 |
+| A. Tiny native C compiler | `TinyCC.celf` | 6,145 lines C (`servers/TinyCC/src/tinycc.c`) + 291 lines selfhost runtime/driver/probe | 115.9 KiB compiler-core `.text` (570 KiB module incl. embedded bootstrap source) | Parses a practical C subset (structs/unions/bitfields/packed structs/flexible array members/forward decls, typedefs, enums, switch, goto, function pointers, designated initializers, static locals, function-like/variadic macros, `#`/`##`, `#if` expressions, `#include`/`#pragma once`, `_Bool`/unsigned/short semantics, prototypes, qualifiers/attributes/`_Alignof`/`_Alignas`/`typeof`, `_Static_assert`, `_Generic`, `__builtin_offsetof`/`__builtin_expect`, up to 16 args/params), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task; **on-device two-stage bootstrap**: stage-1 compiles stage-2, stage-2 compiles stage-3, stage-3 compiles a probe program | 31 |
 | B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
 | C. Extensible Forth runtime | `Forth.celf` | 830 lines C (`servers/Forth/src/forth.c` + `main.c`) | 22.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants/create, stack words (`2dup`/`2drop`/`2swap`/`pick`), memory, `."` string output, `words`, and a cmdline-gated (`cardinal.forth`) COM1 serial REPL | 5 |
 
-For scale: these three implementations together are ~8,350 lines of C and
-~202 KiB of executable text. A Clang/LLVM port is measured in millions of
-lines and hundreds of megabytes, before libc/binutils.
+For scale: these implementations together are roughly 8,700 lines of C
+(TinyCC compiler core 115.9 KiB `.text`, WasmVM 36.0 KiB, Forth 22.6 KiB). A
+Clang/LLVM port is measured in millions of lines and hundreds of megabytes,
+before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **188 tests, 0 failed** under KVM and TCG.
+the suite is **190 tests, 0 failed** under KVM and TCG.
 
 ---
 
 ## Approach A: TinyCC -- a tiny on-device native C compiler
 
-Location: `servers/TinyCC/` (`inc/tinycc.h`, `src/tinycc.c`, `src/tests.c`).
+Location: `servers/TinyCC/` (`inc/tinycc.h`, `inc/tinycc_rt.h`,
+`inc/tinycc_selfhost.h`, `src/tinycc.c`, `src/tests.c`, `selfhost/runtime.c`,
+`selfhost/driver.c`, `selfhost/probe.c`).
 
 ### Design
 
@@ -107,9 +110,17 @@ The result carries the ELF image, section metadata, and a symbol table
 (function/global addresses) so a loader or shell can resolve entry points and
 globals.
 
+For self-compilation, `tinycc.c` includes the freestanding `tinycc_rt.h`
+instead of libc headers. `selfhost/runtime.c` implements the small libc subset
+TinyCC uses (malloc/realloc/free, mem*/str* helpers) over a fixed 32 MiB heap
+mapped by the bootstrap test; `selfhost/driver.c` is the stage-2 driver that
+compiles embedded compiler sources into a stage-3 ELF; `selfhost/probe.c` is
+the tiny driver linked into stage-3. `scripts/gen-tinycc-selfhost.py` generates
+the embedded source blob at build time (build products, not checked in).
+
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases (29) compile on-device and execute the emitted native
+`TinyCC.*` SysTest cases (31) compile on-device and execute the emitted native
 code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
@@ -181,35 +192,55 @@ code:
   space, starts the ELF in ring 3, verifies it wrote `1060` (sum of primes below
   100) to the mapped page, and its debug-write syscall prints
   `TINYCC-RING3-OK` to the serial log.
+- `char_escapes`: verifies `\a`/`\b`/`\f`/`\v`/`\?`, octal and hex character
+  escapes compile and evaluate correctly.
+- `selfhost_bootstrap`: compiles the embedded stage-2 compiler source on-device
+  with stage-1, maps its heap/output regions, loads and runs stage-2 as a
+  `task_permissions_none` ring-3 task. Stage-2 compiles the embedded compiler
+  core + probe into a stage-3 ELF in the shared output region. The test copies
+  that ELF, loads and runs stage-3 in another user task, and verifies stage-3
+  compiles a small program successfully (`TINYCC-SELFHOST-OK`).
 - `error_reporting`: undefined identifiers and syntax errors fail cleanly with
   an error message instead of crashing.
 
 ### Limitations / honest gaps
 
 This is intentionally a subset, not C11: no floating point, no variadic
-calls/macros, no token pasting/stringize, no compound literals, and at most 16
-arguments/parameters.
+function definitions/`va_list`, no compound literals, and at most 16
+arguments/parameters. Function-like variadic macros, stringize and token paste
+are supported.
 Unsigned arithmetic is evaluated in 64-bit cells (no strict 32-bit wrap on
 intermediate expressions), though loads/stores/casts truncate/zero-extend.
-There is no OS filesystem integration for `#include` yet (it uses a callback).
+There is no OS filesystem integration for `#include` yet (it uses a callback);
+the bootstrap embeds its source and headers.
 Globals need constant/string/list initializers; forward global types are assumed
 `long` until declared.
 
-### Path to actual self-compilation
+### Self-compilation bootstrap (verified)
 
-The compiler is written in C, so the incremental path is:
+The classic tiny-compiler bootstrap now works **on-device**, with host Clang
+needed only once to build the stage-1 `TinyCC.celf` module:
 
-1. Add the remaining C constructs needed by the compiler's own sources
-   (variadic calls/macros, stringize/token paste, full 32-bit wrapping unsigned
-   semantics, conditional-aware `#include` wired to CoreStorage/cardfs). Most
-   of the parser/type/initializer/preprocessor/include/ABI work is already in
-   place.
-2. Compile TinyCC with the host Clang once to get `TinyCC.celf`.
-3. Use on-device TinyCC to compile a second-stage compiler from source and run
-   it. This is a classic tiny-compiler bootstrap; the OS never needs GCC/Clang.
-4. Optional: a small on-device assembler/linker later if inline asm or
-   separate compilation is needed; TinyCC already avoids that for whole-program
-   builds.
+1. Stage-1 (`TinyCC.celf`, compiled by host Clang) contains the generated
+   stage-2 source blob and compiles it with the on-device TinyCC parser/codegen.
+2. The test loads stage-2 as a ring-3 user task with a mapped heap. Stage-2
+   compiles the embedded runtime + `tinycc.c` + `probe.c` into a stage-3 ELF
+   and leaves it in a mapped output region.
+3. The test loads and runs stage-3 as another ring-3 task. Stage-3 is a
+   TinyCC-generated TinyCC that compiles a probe program and reports success
+   through the shared result page.
+
+Changes that made the compiler self-compilable: a freestanding
+`tinycc_rt.h`/runtime (no libc headers in `tinycc.c`), pointer-based
+`tok_push` (the subset does not pass structs by value), constant-expression
+array sizes, incomplete-array list initializers, and complete C character
+escapes in the lexer (notably `\f`/`\v`, which the compiler's own lexer uses).
+
+Remaining work for a fully self-sustaining toolchain: filesystem-backed
+headers/sources (CoreStorage/cardfs) so each stage can read the previous
+stage's source without an embedded blob, and an optional relocatable
+object/linker path for separate compilation. Whole-program compilation and
+direct ELF emission already avoid needing an assembler/linker.
 
 ---
 
@@ -385,7 +416,8 @@ These are complementary, not mutually exclusive:
 - Keep host Clang/lld for kernel, core servers and drivers (build-time only).
 - Use **TinyCC** as the primary on-device native path for user programs and
   optional modules; it is the only approach here that produces native ELF with
-  no host compiler and has the clearest path to true self-compilation.
+  no host compiler and now completes an on-device two-stage self-compilation
+  bootstrap.
 - Use **WasmVM** for portable/sandboxed applications and as a safe execution
   target when a native compiler is not desired; it leverages the existing host
   Clang with only ~31 KiB of trusted interpreter code in the OS.
@@ -394,14 +426,15 @@ These are complementary, not mutually exclusive:
   extensible runtime at ~20 KiB.
 
 If the goal is specifically "OS builds its own C code on-device with no GCC/
-Clang port", pursue TinyCC and grow its subset toward self-compilation. If the
+Clang port", pursue TinyCC; its on-device bootstrap already works, with
+filesystem-backed sources and broader C coverage as the next steps. If the
 goal is "run C-authored apps on-device with minimal trusted code and maximum
 portability", pursue WasmVM.
 
 ## Verification commands
 
 ```sh
-# host tests (incl. TinyCC/WasmVM/Forth checks; 205 checks) + dispatchgen
+# host tests (incl. TinyCC/WasmVM/Forth checks; 208 checks) + dispatchgen
 ./scripts/run-tests.sh
 python3 tools/dispatchgen/tests/test_dispatchgen.py
 
@@ -418,5 +451,6 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 188 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 190 tests, 0 failed ============`
+and `TINYCC-SELFHOST-OK` in the serial log.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.

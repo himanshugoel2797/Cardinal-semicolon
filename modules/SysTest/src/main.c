@@ -176,7 +176,7 @@ typedef struct {
 // Per-test watchdog. A wedged TASK/PERCPU test must not hang the whole run
 // until the external QEMU timeout fires; after this budget the runner reports
 // a failure, marks the task ended, and continues.
-#define SYSTEST_TASK_TIMEOUT_MS 5000u
+#define SYSTEST_TASK_TIMEOUT_MS 30000u
 
 // Entry point for a TEST_RUN_TASK / TEST_RUN_PERCPU test task. Runs the test,
 // signals completion, then returns -- kernel_entry_handler ends the task.

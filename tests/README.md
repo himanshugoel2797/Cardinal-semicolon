@@ -33,8 +33,9 @@ link real library sources via the `tests/CMakeLists.txt` rather than copying cod
 
 - **`test_tinycc.c`** — host-side TinyCC compile pipeline checks: ELF64
   ET_EXEC headers/section counts, symbol lookup, includes/macros/structs/
-  bitfields/designated initializers, and error paths (no x86-64 execution; the
-  in-OS SysTest suite covers execution).
+  bitfields/designated initializers, error paths, and compiling the embedded
+  stage-2 selfhost source (no x86-64 execution; the in-OS SysTest suite covers
+  execution and the full stage-1 -> stage-2 -> stage-3 bootstrap).
 
 - **`test_wasmvm.c`** — host-side WasmVM tests against the compiled wasm32
   fixture: arithmetic/calls, recursion, strings/memory, globals, tables/

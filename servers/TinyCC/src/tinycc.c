@@ -6,15 +6,8 @@
 // experiment in a low-baggage self-hosting path: a few thousand lines of C
 // instead of porting GCC/Clang.
 
-#include <stdint.h>
-#include <stddef.h>
-#include <stdbool.h>
-#include <stdlib.h>
-#include <string.h>
-#include <types.h>
-
+#include "tinycc_rt.h"
 #include "tinycc.h"
-#include <elf_types.h>
 
 typedef struct arena_chunk {
     struct arena_chunk *next;
@@ -1570,19 +1563,19 @@ static int preprocess_source(cc_t *cc)
 // Lexer
 // ---------------------------------------------------------------------------
 
-static void tok_push(cc_t *cc, token_t t)
+static void tok_push(cc_t *cc, token_t *t)
 {
     if (cc->ntoks >= cc->tok_cap) {
         int ncap = cc->tok_cap ? cc->tok_cap * 2 : 256;
         token_t *nt = (token_t *)realloc(cc->toks, (size_t)ncap * sizeof(token_t));
         if (nt == NULL) {
-            cc_error(cc, t.line, "out of memory");
+            cc_error(cc, t->line, "out of memory");
             return;
         }
         cc->toks = nt;
         cc->tok_cap = ncap;
     }
-    cc->toks[cc->ntoks++] = t;
+    cc->toks[cc->ntoks++] = *t;
 }
 
 static int is_ident_start(int c)
@@ -1616,7 +1609,21 @@ static int lex_escape(const char **pp)
     if (c == 'n') out = '\n';
     else if (c == 't') out = '\t';
     else if (c == 'r') out = '\r';
-    else if (c == '0') out = 0;
+    else if (c == 'a') out = '\a';
+    else if (c == 'b') out = '\b';
+    else if (c == 'f') out = '\f';
+    else if (c == 'v') out = '\v';
+    else if (c == '?') out = '?';
+    else if (c >= '0' && c <= '7') {
+        int v = c - '0';
+        int n = 1;
+        while (n < 3 && *p >= '0' && *p <= '7') {
+            v = v * 8 + (*p - '0');
+            p++;
+            n++;
+        }
+        out = v;
+    }
     else if (c == '\\') out = '\\';
     else if (c == '\'') out = '\'';
     else if (c == '"') out = '"';
@@ -1680,7 +1687,7 @@ static int lex_source(cc_t *cc)
             t.kind = TK_IDENT;
             t.start = s;
             t.len = (int)(p - s);
-            tok_push(cc, t);
+            tok_push(cc, &t);
             continue;
         }
 
@@ -1711,7 +1718,7 @@ static int lex_source(cc_t *cc)
             t.start = s;
             t.len = (int)(p - s);
             t.val = (int64_t)v;
-            tok_push(cc, t);
+            tok_push(cc, &t);
             continue;
         }
 
@@ -1735,7 +1742,7 @@ static int lex_source(cc_t *cc)
             p++;
             t.kind = TK_CHAR;
             t.val = v;
-            tok_push(cc, t);
+            tok_push(cc, &t);
             continue;
         }
 
@@ -1773,7 +1780,7 @@ static int lex_source(cc_t *cc)
             t.kind = TK_STR;
             t.str = buf;
             t.str_len = len;
-            tok_push(cc, t);
+            tok_push(cc, &t);
             continue;
         }
 
@@ -1790,7 +1797,7 @@ static int lex_source(cc_t *cc)
                     t.kind = TK_PUNCT;
                     t.start = p;
                     t.len = plen;
-                    tok_push(cc, t);
+                    tok_push(cc, &t);
                     p += plen;
                     matched = true;
                     break;
@@ -1808,7 +1815,7 @@ static int lex_source(cc_t *cc)
     memset(&eof, 0, sizeof(eof));
     eof.kind = TK_EOF;
     eof.line = line;
-    tok_push(cc, eof);
+    tok_push(cc, &eof);
     return 0;
 }
 
@@ -3056,6 +3063,8 @@ static type_t *parse_base_type(cc_t *cc)
 }
 
 // Parse: IDENT ( '[' [NUM] ']' )?
+static bool eval_const(node_t *n, int64_t *out);
+
 static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name_cap, int line)
 {
     if (is_punct(cc, "(")) {
@@ -3118,17 +3127,17 @@ static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name
     while (consume_punct(cc, "[")) {
         int len = -1;
         if (!consume_punct(cc, "]")) {
-            token_t *nt = peek(cc);
-            if (nt->kind != TK_NUM) {
-                cc_error(cc, line, "array size must be a constant number");
+            node_t *szexpr = parse_cond(cc);
+            int64_t szval = 0;
+            if (szexpr == NULL || !eval_const(szexpr, &szval)) {
+                cc_error(cc, line, "array size must be a constant expression");
                 return NULL;
             }
-            if (nt->val < 0 || nt->val > (1 << 20)) {
+            if (szval < 0 || szval > (64 * 1024 * 1024)) {
                 cc_error(cc, line, "array size out of range");
                 return NULL;
             }
-            len = (int)nt->val;
-            advance(cc);
+            len = (int)szval;
             if (!expect_punct(cc, "]"))
                 return NULL;
         }
@@ -3449,6 +3458,50 @@ static void append_stmt(node_t **head, node_t **tail, node_t *st)
     *tail = st;
 }
 
+static int count_init_items(cc_t *cc)
+{
+    int pos = cc->pos;
+    if (pos >= cc->ntoks)
+        return -1;
+    token_t *t0 = &cc->toks[pos];
+    if (t0->kind != TK_PUNCT || !tok_text_is(t0, "{"))
+        return -1;
+    pos++;
+    int depth = 0;
+    int count = 0;
+    int any = 0;
+    while (pos < cc->ntoks) {
+        token_t *t = &cc->toks[pos];
+        if (t->kind == TK_EOF)
+            return -1;
+        if (t->kind == TK_PUNCT) {
+            if (tok_text_is(t, "{") || tok_text_is(t, "(") || tok_text_is(t, "[")) {
+                depth++;
+                any = 1;
+            } else if (tok_text_is(t, "}") || tok_text_is(t, ")") || tok_text_is(t, "]")) {
+                if (depth == 0 && tok_text_is(t, "}")) {
+                    if (any)
+                        count++;
+                    return count;
+                }
+                depth--;
+                if (depth < 0)
+                    return -1;
+                any = 1;
+            } else if (tok_text_is(t, ",") && depth == 0) {
+                count++;
+                any = 0;
+            } else {
+                any = 1;
+            }
+        } else {
+            any = 1;
+        }
+        pos++;
+    }
+    return -1;
+}
+
 static int parse_local_init_rec(cc_t *cc, type_t *ty, node_t *base, int line,
                                 node_t **head, node_t **tail);
 static int parse_global_init_rec(cc_t *cc, symbol_t *sym, type_t *ty, int base_off, int line);
@@ -3667,6 +3720,14 @@ static node_t *parse_decl_stmt(cc_t *cc)
                 int slen = cc->strings[init->str_id].len;
                 ty->array_len = slen + 1;
                 ty->size = (size_t)ty->array_len;
+            } else if (list_init) {
+                int nitems = count_init_items(cc);
+                if (nitems < 0) {
+                    cc_error(cc, line, "bad array initializer");
+                    return NULL;
+                }
+                ty->array_len = nitems;
+                ty->size = ty->base->size * (size_t)nitems;
             } else {
                 cc_error(cc, line, "incomplete array type needs string initializer");
                 return NULL;
@@ -4455,6 +4516,15 @@ static int parse_toplevel(cc_t *cc)
             }
             symbol_t *sym = find_or_create_global(cc, name, line);
             if (sym == NULL) return -1;
+            if (ty->kind == TY_ARRAY && ty->array_len < 0 && list_init) {
+                int nitems = count_init_items(cc);
+                if (nitems < 0) {
+                    cc_error(cc, line, "bad array initializer");
+                    return -1;
+                }
+                ty->array_len = nitems;
+                ty->size = ty->base->size * (size_t)nitems;
+            }
             sym->ty = ty;
             sym->is_func = false;
             sym->defined = true;
