@@ -196,10 +196,11 @@ class Parser:
             if text not in ("+", "-"):
                 for _ in text:
                     self.advance()
-                if any(c in text for c in ".eE") and not text.lower().startswith("0x"):
-                    return float(text)
-                if text.lower().startswith(("0x", "+0x", "-0x")):
+                low = text.lower()
+                if low.startswith(("0x", "+0x", "-0x")):
                     return int(text, 16)
+                if any(c in text for c in ".eE"):
+                    return float(text)
                 return int(text, 10)
         start = self.i
         while self.i < len(self.src) and not _is_delim(self.src[self.i]):
@@ -315,6 +316,7 @@ F32 = PrimType("f32")
 F64 = PrimType("f64")
 STR = PrimType("str")
 BYTES = PrimType("bytes")
+NEVER = PrimType("never")
 
 
 @dataclass(frozen=True)
@@ -670,7 +672,7 @@ class TypeChecker:
         self._current_fn = fn
         self.loop_depth = 0
         body_ty = self.check_body(fn.body, env, fn.ret)
-        if body_ty != fn.ret:
+        if body_ty != fn.ret and body_ty != NEVER:
             raise self.err(
                 f"function '{name}' returns {type_name(body_ty)}, expected {type_name(fn.ret)}",
                 fn.body[-1] if fn.body else form,
@@ -800,14 +802,20 @@ class TypeChecker:
             if len(node) not in (3, 4):
                 raise self.err("(if cond then [else])", node)
             self.check_expr(node[1], env, BOOL)
+            then_env = env.child()
             if len(node) == 3:
-                tty = self.check_expr(node[2], env, expected)
-                if tty != VOID:
+                tty = self.check_expr(node[2], then_env, expected)
+                if tty not in (VOID, NEVER):
                     raise self.err("if without else must have void branches", node)
                 return VOID
-            # Use expected type if supplied; otherwise infer then/else.
-            then_ty = self.check_expr(node[2], env, expected)
-            else_ty = self.check_expr(node[3], env, expected if expected is not None else then_ty)
+            then_ty = self.check_expr(node[2], then_env, expected)
+            else_env = env.child()
+            else_expected = expected if expected is not None else (then_ty if then_ty != NEVER else None)
+            else_ty = self.check_expr(node[3], else_env, else_expected)
+            if then_ty == NEVER:
+                return else_ty
+            if else_ty == NEVER:
+                return then_ty
             if then_ty != else_ty:
                 raise self.err(f"if branches have different types: {type_name(then_ty)} and {type_name(else_ty)}", node)
             return then_ty
@@ -845,7 +853,7 @@ class TypeChecker:
             if expected_ret is None:
                 raise self.err("return outside function", node)
             self.check_expr(node[1], env, expected_ret)
-            return VOID
+            return NEVER
         if h == "field":
             if len(node) != 3 or not isinstance(node[2], Symbol):
                 raise self.err("(field struct-expr field-name)", node)
@@ -1149,23 +1157,29 @@ class TypeChecker:
             if not isinstance(clause, SList) or len(clause) != 2:
                 raise self.err("cond clause must be (test expr)", clause)
             test = clause[0]
+            branch_env = env.child()
             if isinstance(test, Symbol) and test == "else":
                 has_else = True
-                ty = self.check_expr(clause[1], env, result_ty)
+                ty = self.check_expr(clause[1], branch_env, result_ty)
+                if ty == NEVER:
+                    continue
                 if result_ty is None:
                     result_ty = ty
                 elif ty != result_ty:
                     raise self.err(f"cond branches have different types: {type_name(result_ty)} and {type_name(ty)}", clause)
                 continue
             self.check_expr(test, env, BOOL)
-            ty = self.check_expr(clause[1], env, result_ty)
+            ty = self.check_expr(clause[1], branch_env, result_ty)
+            if ty == NEVER:
+                continue
             if result_ty is None:
                 result_ty = ty
             elif ty != result_ty:
                 raise self.err(f"cond branches have different types: {type_name(result_ty)} and {type_name(ty)}", clause)
         if not has_else:
             raise self.err("cond requires an (else expr) clause in v0", node)
-        assert result_ty is not None
+        if result_ty is None:
+            return NEVER
         return result_ty
 
     def check_match(self, node: Any, env: TypeEnv, expected: Optional[Type]) -> Type:
@@ -1180,18 +1194,23 @@ class TypeChecker:
             child = env.child()
             self.check_pattern(pat, scrut_ty, child)
             ty = self.check_body(clause[1:], child, result_ty)
+            if ty == NEVER:
+                continue
             if result_ty is None:
                 result_ty = ty
             elif ty != result_ty:
                 raise self.err(f"match branches have different types: {type_name(result_ty)} and {type_name(ty)}", clause)
-        assert result_ty is not None
+        if result_ty is None:
+            return NEVER
         return result_ty
 
     def check_pattern(self, pat: Any, scrut_ty: Type, env: TypeEnv) -> None:
         if isinstance(pat, Symbol):
             if pat == "_":
                 return
-            if env.lookup(str(pat)) is not None:
+            # Pattern bindings may shadow outer locals; duplicates within the
+            # same pattern are still rejected.
+            if str(pat) in env.vars:
                 raise self.err(f"duplicate pattern binding '{pat}'", pat)
             env.define(str(pat), scrut_ty, False)
             return
@@ -1199,11 +1218,22 @@ class TypeChecker:
             if scrut_ty != BOOL:
                 raise self.err(f"bool pattern for {type_name(scrut_ty)}", pat)
             return
-        if isinstance(pat, (int, float)):
-            if isinstance(pat, int) and scrut_ty not in INT_TYPES:
+        if isinstance(pat, int) and not isinstance(pat, bool):
+            if scrut_ty not in INT_TYPES:
                 raise self.err(f"integer pattern for {type_name(scrut_ty)}", pat)
-            if isinstance(pat, float) and scrut_ty not in FLOAT_TYPES:
+            bits = int_bits(scrut_ty)
+            if scrut_ty in SIGNED_INT_TYPES:
+                lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+            else:
+                lo, hi = 0, (1 << bits) - 1
+            if pat < lo or pat > hi:
+                raise self.err(f"integer pattern {pat} out of range for {type_name(scrut_ty)}", pat)
+            self.prog.node_types[id(pat)] = scrut_ty
+            return
+        if isinstance(pat, float):
+            if scrut_ty not in FLOAT_TYPES:
                 raise self.err(f"float pattern for {type_name(scrut_ty)}", pat)
+            self.prog.node_types[id(pat)] = scrut_ty
             return
         if isinstance(pat, str) and not isinstance(pat, Symbol):
             if scrut_ty != STR:
@@ -1416,14 +1446,16 @@ class Interpreter:
             a = self.eval(node[1], env)
             b = self.eval(node[2], env)
             if h == "&":
-                return a & b
-            if h == "|":
-                return a | b
-            if h == "^":
-                return a ^ b
-            if h == "<<":
-                return a << b
-            return a >> b
+                out = a & b
+            elif h == "|":
+                out = a | b
+            elif h == "^":
+                out = a ^ b
+            elif h == "<<":
+                out = a << b
+            else:
+                out = a >> b
+            return self._wrap_value(out, self._node_type(node))
         if h == "as":
             val = self.eval(node[1], env)
             target = self._resolve_runtime_type(node[2])
@@ -1450,17 +1482,17 @@ class Interpreter:
         if h == "if":
             cond = self.eval(node[1], env)
             if cond:
-                return self.eval(node[2], env)
+                return self.eval(node[2], env.child())
             if len(node) == 4:
-                return self.eval(node[3], env)
+                return self.eval(node[3], env.child())
             return None
         if h == "cond":
             for clause in node[1:]:
                 test = clause[0]
                 if isinstance(test, Symbol) and test == "else":
-                    return self.eval(clause[1], env)
+                    return self.eval(clause[1], env.child())
                 if self.eval(test, env):
-                    return self.eval(clause[1], env)
+                    return self.eval(clause[1], env.child())
             return None
         if h == "match":
             val = self.eval(node[1], env)
@@ -1641,11 +1673,11 @@ class Interpreter:
         if op == "+":
             out = vals[0]
             for v in vals[1:]:
-                out = out + v
+                out = self._wrap_value(out + v, ty)
         elif op == "*":
             out = vals[0]
             for v in vals[1:]:
-                out = out * v
+                out = self._wrap_value(out * v, ty)
         elif op == "-":
             out = vals[0] - vals[1]
         elif op == "/":
@@ -1702,9 +1734,12 @@ class Interpreter:
             return True
         if isinstance(pat, bool):
             return isinstance(val, bool) and val == pat
-        if isinstance(pat, (int, float)):
+        if isinstance(pat, (int, float)) and not isinstance(pat, bool):
             if isinstance(pat, int):
                 return isinstance(val, int) and not isinstance(val, bool) and val == pat
+            pty = self.prog.node_types.get(id(pat))
+            if pty in FLOAT_TYPES:
+                pat = wrap_float(pat, pty)
             return isinstance(val, float) and val == pat
         if isinstance(pat, str) and not isinstance(pat, Symbol):
             return isinstance(val, str) and not isinstance(val, Symbol) and val == pat

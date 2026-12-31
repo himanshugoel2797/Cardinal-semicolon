@@ -46,6 +46,7 @@ from interpreter import (  # noqa: E402
     int_bits,
     SIGNED_INT_TYPES,
     UNSIGNED_INT_TYPES,
+    NEVER,
     type_name,
     CardinalError,
 )
@@ -103,7 +104,7 @@ class Compiler:
         return ty
 
     def is_supported_scalar(self, ty: Type) -> bool:
-        return ty in INT_TYPES or ty in FLOAT_TYPES or ty in (BOOL, VOID)
+        return ty in INT_TYPES or ty in FLOAT_TYPES or ty in (BOOL, VOID, NEVER)
 
     def require_scalar(self, ty: Type, node: Any, what: str = "expression") -> None:
         if not self.is_supported_scalar(ty):
@@ -223,7 +224,9 @@ class Compiler:
                 self.lines = saved_lines
                 param_stores.append(f"  movq %rax, -{slot}(%rbp)")
         body_ty = self.compile_body(fn.body, expected=fn.ret)
-        if fn.ret in FLOAT_TYPES:
+        if body_ty == NEVER:
+            pass
+        elif fn.ret in FLOAT_TYPES:
             pass  # value already in xmm0
         elif fn.ret != VOID:
             self.normalize(fn.ret)
@@ -353,7 +356,7 @@ class Compiler:
             if self.fn is not None and not self.is_float(self.fn.ret):
                 self.normalize(self.fn.ret)
             self.emit(f"  jmp {self.return_label}")
-            return VOID
+            return NEVER
         if h in self.checked.functions or h in self.checked.externs:
             return self.compile_call(node, ty)
         raise self.err(f"compiler spike does not yet support form '{h}'", node)
