@@ -1233,7 +1233,7 @@ static bool wait_user_magic(volatile unsigned long *alias,
 static void test_kernel_compile(test_ctx_t *ctx)
 {
     tinycc_result_t res;
-    int rc = tinycc_compile_ex(tinycc_kernel_src, 0x400000ULL,
+    int rc = tinycc_compile_ex(tinycc_kernel_src, 0xFFFFFFFF80200000ULL,
                                kernel_include_cb, NULL, &res);
     TEST_CHECK_EQ_U(ctx, rc, 0);
     if (rc != 0) {
@@ -1300,7 +1300,7 @@ static void test_kernel_compile(test_ctx_t *ctx)
             TEST_CHECK_EQ_U(ctx, image[1], 'E');
             TEST_CHECK_EQ_U(ctx, image[2], 'L');
             TEST_CHECK_EQ_U(ctx, image[3], 'F');
-            TEST_CHECK_EQ_U(ctx, (uint64_t)image[56] | ((uint64_t)image[57] << 8), 6);
+            TEST_CHECK_EQ_U(ctx, (uint64_t)image[56] | ((uint64_t)image[57] << 8), 7);
             free(image);
         }
     }

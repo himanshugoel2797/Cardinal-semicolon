@@ -31,16 +31,23 @@ that header, and call it from `test_main.c`. Sources are globbed, so re-run
 `run-tests.sh` (which re-configures). Keep tests free of kernel dependencies;
 link real library sources via the `tests/CMakeLists.txt` rather than copying code.
 
-- **`test_tinycc.c`** — host-side TinyCC compile pipeline checks: ELF64
-  ET_EXEC headers/section counts, symbol lookup, includes/macros/structs/
-  bitfields/designated initializers, error paths, microkernel dialect rules
-  (`__cap`/`__must_check`), attributes and custom ELF sections, address-space
-  qualifiers, per-core/TLS metadata, atomic/MMIO intrinsic compilation,
-  compiling the embedded stage-2 selfhost source, and compiling the real
-  kernel/common C amalgamation into an ELF with a compact 128 MiB `.bss` (no
-  x86-64 execution; the in-OS SysTest suite covers execution, the full
-  stage-1 -> stage-2 -> stage-3 bootstrap, and on-device kernel C compilation
-  + boot-stub assembly + image linking).
+- **`test_tinycc.c`** — host-side TinyCC compile pipeline checks: lexer/
+  parser/preprocessor coverage (comments, literal/escape handling, operator
+  precedence, declarations, typedefs/enums/structs/unions/bitfields, arrays,
+  pointers, function pointers, control flow, sizeof/alignof, macros and
+  includes), functions/ABI codegen (recursion, >6 stack args, signed/unsigned
+  conversions, division/modulo, short-circuit, static locals, strings and
+  initializers), microkernel dialect rules (`__cap`, `__must_check`,
+  attributes and custom W^X ELF sections, address-space qualifiers/casts,
+  `__percore`/TLS GS offsets, atomics/sync/fences and MMIO intrinsics),
+  stack-canary setup/check/`ud2` codegen vs naked functions, error/API paths,
+  ELF64 ET_EXEC structure/symbol metadata, and direct `kernel_image.c` image
+  building (program/section headers, relocation patching, symbol table,
+  sentinel patch and error cases). Also compiles the embedded stage-2
+  selfhost source and the real kernel/common C amalgamation into an ELF with
+  a compact 128 MiB `.bss` (no x86-64 execution; the in-OS SysTest suite
+  covers execution, the full stage-1 -> stage-2 -> stage-3 bootstrap, and
+  on-device kernel C compilation + boot-stub assembly + image linking).
 
 - **`test_wasmvm.c`** — host-side WasmVM tests against the compiled wasm32
   fixture: arithmetic/calls, recursion, strings/memory, globals, tables/

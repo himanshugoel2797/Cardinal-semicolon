@@ -496,7 +496,7 @@ static int mas_parse_reg(const char *s, mas_reg_t *r)
         if (mas_streq(name, gp16[i])) { r->cls = 0; r->num = i; r->size = 16; return 0; }
         if (mas_streq(name, gp8[i]))  { r->cls = 0; r->num = i; r->size = 8;  return 0; }
     }
-    if (name[0] == 'c' && name[1] == 'r' && name[2] >= '0' && name[2] <= '8' && name[3] == 0) {
+    if (name[0] == 'c' && name[1] == 'r' && name[2] >= '0' && name[2] <= '7' && name[3] == 0) {
         r->cls = 1; r->num = name[2] - '0'; r->size = 32; return 0;
     }
     static const char *const seg[6] = {"es","cs","ss","ds","fs","gs"};
@@ -760,6 +760,10 @@ static int mas_emit_mov(mas_t *a, mas_op_t *ops, int nops, int force_size)
                 size_t off = a->sec[a->cur_sec].len;
                 mas_emit_imm(a, v.val, v.unresolved, v.uname, 8, off, 0);
             }
+        } else if (size == 8) {
+            mas_put8(a, (uint8_t)(0xB0 + (d->reg.num & 7)));
+            size_t off = a->sec[a->cur_sec].len;
+            mas_emit_imm(a, v.val, v.unresolved, v.uname, 1, off, 1);
         } else {
             mas_emit_op_prefix(a, size);
             mas_put8(a, (uint8_t)(0xB8 + (d->reg.num & 7)));
@@ -772,12 +776,17 @@ static int mas_emit_mov(mas_t *a, mas_op_t *ops, int nops, int force_size)
         mas_val_t v = mas_eval(a, s->expr);
         if (a->err) return -1;
         int size = force_size ? force_size : 32;
+        if (size == 8 && !v.unresolved && !mas_fits_i32(v.val)) {
+            mas_err(a, "movq immediate to memory requires imm32");
+            return -1;
+        }
+        int imm_size = size == 8 ? 4 : size / 8;
         mas_emit_op_prefix(a, size);
         mas_put8(a, 0xC7);
         if (mas_emit_mem(a, d, 0, 1) != 0)
             return -1;
         size_t off = a->sec[a->cur_sec].len;
-        mas_emit_imm(a, v.val, v.unresolved, v.uname, size / 8, off, 1);
+        mas_emit_imm(a, v.val, v.unresolved, v.uname, imm_size, off, 1);
         return 0;
     }
     if (s->kind == OP_REG && s->reg.cls == 0 &&
@@ -792,7 +801,7 @@ static int mas_emit_mov(mas_t *a, mas_op_t *ops, int nops, int force_size)
             return 0;
         }
         mas_emit_op_prefix(a, s->reg.size);
-        mas_put8(a, 0x89);
+        mas_put8(a, s->reg.size == 8 ? 0x88 : 0x89);
         return mas_emit_mem(a, d, s->reg.num, 1);
     }
     if ((s->kind == OP_MEM || s->kind == OP_BARE) && d->kind == OP_REG &&
@@ -807,7 +816,7 @@ static int mas_emit_mov(mas_t *a, mas_op_t *ops, int nops, int force_size)
             return 0;
         }
         mas_emit_op_prefix(a, d->reg.size);
-        mas_put8(a, 0x8B);
+        mas_put8(a, d->reg.size == 8 ? 0x8A : 0x8B);
         return mas_emit_mem(a, s, d->reg.num, 1);
     }
     mas_err(a, "unsupported mov form");
@@ -826,6 +835,13 @@ static int mas_emit_alu_imm(mas_t *a, mas_op_t *ops, int nops, int subop,
     if (a->err) return -1;
     int size = ops[1].reg.size;
     int rn = ops[1].reg.num & 7;
+    if (size == 8) {
+        mas_put8(a, 0x80);
+        mas_put8(a, (uint8_t)(0xC0 | ((subop & 7) << 3) | rn));
+        size_t off = a->sec[a->cur_sec].len;
+        mas_emit_imm(a, v.val, v.unresolved, v.uname, 1, off, 1);
+        return 0;
+    }
     if (mas_fits_i8(v.val) && !v.unresolved) {
         mas_emit_op_prefix(a, size);
         mas_put8(a, 0x83);
@@ -845,7 +861,7 @@ static int mas_emit_alu_imm(mas_t *a, mas_op_t *ops, int nops, int subop,
     mas_put8(a, 0x81);
     mas_put8(a, (uint8_t)(0xC0 | ((subop & 7) << 3) | rn));
     size_t off = a->sec[a->cur_sec].len;
-    mas_emit_imm(a, v.val, v.unresolved, v.uname, 4, off, 1);
+    mas_emit_imm(a, v.val, v.unresolved, v.uname, size == 16 ? 2 : 4, off, 1);
     return 0;
 }
 
@@ -875,11 +891,18 @@ static int mas_emit_test(mas_t *a, mas_op_t *ops, int nops)
     mas_val_t v = mas_eval(a, ops[0].expr);
     if (a->err) return -1;
     int size = ops[1].reg.size;
+    if (size == 8) {
+        mas_put8(a, 0xF6);
+        mas_put8(a, (uint8_t)(0xC0 | (ops[1].reg.num & 7)));
+        size_t off = a->sec[a->cur_sec].len;
+        mas_emit_imm(a, v.val, v.unresolved, v.uname, 1, off, 1);
+        return 0;
+    }
     mas_emit_op_prefix(a, size);
     mas_put8(a, 0xF7);
     mas_put8(a, (uint8_t)(0xC0 | (ops[1].reg.num & 7)));
     size_t off = a->sec[a->cur_sec].len;
-    mas_emit_imm(a, v.val, v.unresolved, v.uname, 4, off, 1);
+    mas_emit_imm(a, v.val, v.unresolved, v.uname, size == 16 ? 2 : 4, off, 1);
     return 0;
 }
 
@@ -954,6 +977,15 @@ static int mas_emit_jmp(mas_t *a, mas_op_t *ops, int nops)
         mas_val_t sel = mas_eval(a, ops[0].expr);
         mas_val_t tgt = mas_eval(a, ops[1].expr);
         if (a->err) return -1;
+        if ((sel.unresolved || tgt.unresolved) && a->final) {
+            mas_err(a, "unresolved far jump operand");
+            return -1;
+        }
+        if (!sel.unresolved && !tgt.unresolved && a->mode == 16 &&
+            (tgt.val > 0xFFFF || sel.val > 0xFFFF)) {
+            mas_err(a, "far jump operand out of range");
+            return -1;
+        }
         mas_put8(a, 0xEA);
         if (a->mode == 16)
             mas_put_le16(a, (uint16_t)tgt.val);
@@ -1033,6 +1065,15 @@ static int mas_emit_instruction(mas_t *a, const char *mnem, const char *rest)
             return -1;
         }
         mas_val_t v = mas_eval(a, ops[0].expr);
+        if (a->err) return -1;
+        if (v.unresolved && a->final) {
+            mas_err(a, "unresolved int immediate");
+            return -1;
+        }
+        if (!v.unresolved && v.val > 255) {
+            mas_err(a, "int immediate out of range");
+            return -1;
+        }
         mas_put8(a, 0xCD);
         mas_put8(a, (uint8_t)v.val);
         return 0;
@@ -1075,6 +1116,10 @@ static int mas_directive(mas_t *a, const char *line)
         if (*p == ',') p++;
         mas_val_t v = mas_eval(a, p);
         if (a->err) return -1;
+        if (v.unresolved && a->final) {
+            mas_err(a, "unresolved .set expression");
+            return -1;
+        }
         if (mas_sym_set(a, name, -1, 0, v.val, 1) == NULL)
             return -1;
         return 0;
@@ -1082,10 +1127,20 @@ static int mas_directive(mas_t *a, const char *line)
     if (mas_streq(dir, "align")) {
         mas_val_t v = mas_eval(a, p);
         if (a->err) return -1;
-        uint64_t n = v.val ? v.val : 1;
+        if (v.unresolved && a->final) {
+            mas_err(a, "unresolved .align expression");
+            return -1;
+        }
+        uint64_t n = (!v.unresolved && v.val) ? v.val : 1;
+        if (n > (1u << 20) || (n & (n - 1)) != 0) {
+            mas_err(a, ".align requires a power of two <= 1MiB");
+            return -1;
+        }
         mas_sec_t *s = &a->sec[a->cur_sec];
         uint64_t gap = mas_align_up(s->len, n) - s->len;
-        if (s->nobits) {
+        int is_code = mas_streq(s->name, ".bootstrap_code") ||
+                      mas_streq(s->name, ".trampoline_code");
+        if (s->nobits || !is_code) {
             for (uint64_t i = 0; i < gap; i++)
                 if (mas_put8(a, 0) != 0) return -1;
         } else {
@@ -1293,12 +1348,14 @@ static int mas_pp_line(mas_t *a, const char *line)
         } else {
             cond = mas_eval_pp_cond(a, p);
         }
-        if (a->cond_sp < 16) {
-            a->cond_parent[a->cond_sp] = parent;
-            a->cond_active[a->cond_sp] = parent && cond;
-            a->cond_taken[a->cond_sp] = parent && cond;
-            a->cond_sp++;
+        if (a->cond_sp >= 16) {
+            mas_err(a, "conditional nesting too deep");
+            return -1;
         }
+        a->cond_parent[a->cond_sp] = parent;
+        a->cond_active[a->cond_sp] = parent && cond;
+        a->cond_taken[a->cond_sp] = parent && cond;
+        a->cond_sp++;
         return 1;
     }
     if (mas_streq(kw, "elif")) {
@@ -1407,6 +1464,7 @@ int tinycc_assemble_boot(const char *boot_src, const char *tramp_src,
     size_t prev_len[MAS_MAX_SECTIONS];
     memset(prev_len, 0, sizeof(prev_len));
     int stable = 0;
+    int converged = 0;
     for (int iter = 0; iter < 12 && !stable; iter++) {
         a->pass = iter;
         a->final = 0;
@@ -1437,6 +1495,11 @@ int tinycc_assemble_boot(const char *boot_src, const char *tramp_src,
         }
         for (int i = 0; i < a->nsec; i++)
             prev_len[i] = a->sec[i].len;
+        if (stable)
+            converged = 1;
+    }
+    if (!a->err && !converged) {
+        mas_err(a, "assembly did not converge");
     }
     if (!a->err) {
         a->pass++;
@@ -1481,6 +1544,19 @@ int tinycc_assemble_boot(const char *boot_src, const char *tramp_src,
     mas_sec_t *tc = &a->sec[tcode_sec];
     mas_sec_t *mb = &a->sec[multi_sec];
     mas_sec_t *td = &a->sec[tdata_sec];
+    if (bc->len > 0x1000 || tc->base < 0xf000 ||
+        tc->base + tc->len > mb->base ||
+        mb->base + mb->len > td->base ||
+        td->base + td->len > 0x10000) {
+        mas_err(a, "assembled section layout overflows reserved region");
+        out->err_line = a->err_line;
+        int ei = 0;
+        while (a->errmsg[ei] != 0 && ei < 127) { out->err[ei] = a->errmsg[ei]; ei++; }
+        out->err[ei] = 0;
+        mas_free_sections(a);
+        free(a);
+        return -1;
+    }
     out->boot_len = bc->len;
     out->boot = (uint8_t *)malloc(bc->len ? bc->len : 1);
     if (out->boot == NULL) {
@@ -1491,7 +1567,24 @@ int tinycc_assemble_boot(const char *boot_src, const char *tramp_src,
     if (bc->len)
         memcpy(out->boot, bc->buf, bc->len);
     mas_sym_t *start = mas_sym_find(a, "_start");
-    out->entry = start ? start->val : (0x100000ULL + 0x2e);
+    if (start == NULL) {
+        mas_err(a, "missing _start symbol");
+        out->err_line = a->err_line;
+        int ei = 0;
+        while (a->errmsg[ei] != 0 && ei < 127) { out->err[ei] = a->errmsg[ei]; ei++; }
+        out->err[ei] = 0;
+        free(out->boot);
+        out->boot = NULL;
+        mas_free_sections(a);
+        free(a);
+        return -1;
+    }
+    out->entry = start->val;
+    out->trampoline_code_len = tc->len;
+    out->multiboot_off = (size_t)(mb->base - 0xf000);
+    out->multiboot_len = mb->len;
+    out->trampoline_data_off = (size_t)(td->base - 0xf000);
+    out->trampoline_data_len = td->len;
 
     uint64_t tramp_end = td->base + td->len;
     if (tramp_end < 0xf000)

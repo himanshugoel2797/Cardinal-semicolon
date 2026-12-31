@@ -426,6 +426,7 @@ struct cc {
     int cont_labels[64];
     int break_sp;
     int cont_sp;
+    int stack_depth; // bytes pushed below the aligned function frame
 
     attr_info_t pending_attr;
     size_t percore_cursor;
@@ -558,8 +559,18 @@ static type_t *array_of(cc_t *cc, type_t *base, int len)
 
 static type_t *decay_type(cc_t *cc, type_t *t)
 {
-    if (t != NULL && t->kind == TY_ARRAY)
-        return ptr_to(cc, t->base);
+    if (t != NULL && t->kind == TY_ARRAY) {
+        type_t *base = t->base;
+        if (t->addr_space != 0 && base != NULL && base->addr_space == 0) {
+            type_t *nb = (type_t *)arena_alloc(cc, sizeof(type_t));
+            if (nb != NULL) {
+                *nb = *base;
+                nb->addr_space = t->addr_space;
+                base = nb;
+            }
+        }
+        return ptr_to(cc, base);
+    }
     return t;
 }
 
@@ -618,16 +629,36 @@ static int cap_type_mismatch(type_t *to, type_t *from)
     return 0;
 }
 
+static bool is_ptrish(type_t *t);
+
+// Return the first non-zero address space anywhere in a type's pointer chain.
+// This catches multi-level pointers such as __user int **, not just the
+// immediate pointee.
+static int type_chain_addr_space(type_t *t)
+{
+    while (t != NULL) {
+        if (t->addr_space != 0)
+            return t->addr_space;
+        if (t->kind != TY_PTR && t->kind != TY_ARRAY)
+            break;
+        t = t->base;
+    }
+    return 0;
+}
+
 static int addr_space_mismatch_depth(type_t *to, type_t *from, int ptr_depth)
 {
     if (to == NULL || from == NULL)
         return 0;
-    if ((to->kind == TY_PTR || to->kind == TY_ARRAY) &&
-        (from->kind == TY_PTR || from->kind == TY_ARRAY))
+    bool tp = is_ptrish(to), fp = is_ptrish(from);
+    if (tp && fp)
         return addr_space_mismatch_depth(to->base, from->base, ptr_depth + 1);
-    if (to->kind == TY_PTR || to->kind == TY_ARRAY ||
-        from->kind == TY_PTR || from->kind == TY_ARRAY)
-        return 0;
+    if (tp || fp) {
+        type_t *p = tp ? to : from;
+        // Converting a pointer to/from an integer (or scalar) is only safe
+        // when the pointer has no non-generic address space.
+        return type_chain_addr_space(p) != 0;
+    }
     // Address-space qualifiers on pointer targets describe the pointed-to
     // object; scalar values loaded from such a location are ordinary values.
     if (ptr_depth == 0)
@@ -642,10 +673,10 @@ static int addr_space_mismatch(type_t *to, type_t *from)
 
 static int ptr_base_addr_space(type_t *t)
 {
-    if (t != NULL && (t->kind == TY_PTR || t->kind == TY_ARRAY) &&
-        t->base != NULL)
-        return t->base->addr_space;
-    return 0;
+    if (t == NULL || (t->kind != TY_PTR && t->kind != TY_ARRAY) ||
+        t->base == NULL)
+        return 0;
+    return type_chain_addr_space(t->base);
 }
 
 static void check_cap_conv(cc_t *cc, type_t *to, type_t *from, int line,
@@ -2560,6 +2591,13 @@ static type_t *parse_type(cc_t *cc)
             t = apply_type_qual(cc, t, &pq);
             break;
         }
+        if (pq.addr_space != 0) {
+            type_qual_t bq;
+            memset(&bq, 0, sizeof(bq));
+            bq.addr_space = pq.addr_space;
+            t = apply_type_qual(cc, t, &bq);
+            pq.addr_space = 0;
+        }
         t = ptr_to(cc, t);
         t = apply_type_qual(cc, t, &pq);
     }
@@ -2576,6 +2614,13 @@ static type_t *parse_stars(cc_t *cc, type_t *base)
         if (!consume_punct(cc, "*")) {
             t = apply_type_qual(cc, t, &q);
             break;
+        }
+        if (q.addr_space != 0) {
+            type_qual_t bq;
+            memset(&bq, 0, sizeof(bq));
+            bq.addr_space = q.addr_space;
+            t = apply_type_qual(cc, t, &bq);
+            q.addr_space = 0;
         }
         t = ptr_to(cc, t);
         t = apply_type_qual(cc, t, &q);
@@ -3065,10 +3110,14 @@ static node_t *parse_primary(cc_t *cc)
             node_t *e = parse_expr(cc);
             if (e == NULL) return NULL;
             if (!expect_punct(cc, ")")) return NULL;
+            if (e->kind == ND_STR)
+                return new_num(cc, (int64_t)cc->strings[e->str_id].len + 1, line);
             return new_num(cc, (int64_t)(e->ty ? e->ty->size : 0), line);
         }
         node_t *e = parse_unary(cc);
         if (e == NULL) return NULL;
+        if (e->kind == ND_STR)
+            return new_num(cc, (int64_t)cc->strings[e->str_id].len + 1, line);
         return new_num(cc, (int64_t)(e->ty ? e->ty->size : 0), line);
     }
 
@@ -3136,6 +3185,23 @@ static node_t *parse_primary(cc_t *cc)
             if (minargs >= 0 && (nargs < minargs || nargs > maxargs)) {
                 cc_error(cc, line, "wrong number of intrinsic arguments");
                 return NULL;
+            }
+            bool mem_intrin =
+                iid == INTRIN_SYNC_LOCK_TEST_AND_SET ||
+                iid == INTRIN_SYNC_LOCK_RELEASE ||
+                iid == INTRIN_SYNC_BOOL_CAS || iid == INTRIN_SYNC_VAL_CAS ||
+                (iid >= INTRIN_ATOMIC_LOAD_N && iid <= INTRIN_ATOMIC_CMPXCHG_N) ||
+                (iid >= INTRIN_MMIO_READ8 && iid <= INTRIN_MMIO_WRITE64);
+            if (mem_intrin && nargs > 0 && args[0]->ty != NULL) {
+                type_t *at = args[0]->ty;
+                if (!is_ptrish(at)) {
+                    cc_error(cc, line, "memory intrinsic requires a pointer");
+                    return NULL;
+                }
+                if (type_is_user_pointer(at)) {
+                    cc_error(cc, line, "cannot dereference __user pointer directly");
+                    return NULL;
+                }
             }
             if (nargs > 0) {
                 n->args = (node_t **)arena_alloc(cc, (size_t)nargs * sizeof(node_t *));
@@ -3725,7 +3791,29 @@ static node_t *parse_cond(cc_t *cc)
             }
             n->ty = t->ty;
         } else {
-            n->ty = (is_ptrish(t->ty) && is_ptrish(e->ty)) ? t->ty : &ty_long_s;
+            bool tp = is_ptrish(t->ty), ep = is_ptrish(e->ty);
+            bool tnull = (t->kind == ND_NUM && t->ival == 0);
+            bool enull = (e->kind == ND_NUM && e->ival == 0);
+            if (tp && ep) {
+                if (cap_type_mismatch(t->ty, e->ty)) {
+                    cc_error(cc, line, "conditional mixes capability and non-capability");
+                    return NULL;
+                }
+                if (addr_space_mismatch(t->ty, e->ty)) {
+                    cc_error(cc, line, "conditional mixes address spaces");
+                    return NULL;
+                }
+                n->ty = t->ty;
+            } else if (tp && enull) {
+                n->ty = t->ty;
+            } else if (ep && tnull) {
+                n->ty = e->ty;
+            } else if (ptr_base_addr_space(t->ty) || ptr_base_addr_space(e->ty)) {
+                cc_error(cc, line, "conditional mixes address spaces");
+                return NULL;
+            } else {
+                n->ty = &ty_long_s;
+            }
         }
         return n;
     }
@@ -4007,6 +4095,11 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
     saved_pending = cc->pending_attr;
     attr_info_t attrs;
     memset(&attrs, 0, sizeof(attrs));
+    // Attributes placed before `struct`/`union` (e.g. typedef
+    // __attribute__((packed)) struct { ... } T) belong to the record type.
+    attrs.packed = saved_pending.packed;
+    attrs.aligned = saved_pending.aligned;
+    attrs.addr_space = saved_pending.addr_space;
     int packed = parse_record_attributes(cc, &attrs);
     char tag[128];
     tag[0] = 0;
@@ -4074,8 +4167,17 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
         for (;;) {
             type_t *mt = parse_stars(cc, base0);
             char mname[128];
-            mt = parse_declarator(cc, mt, mname, sizeof(mname), peek(cc)->line);
-            if (mt == NULL) return NULL;
+            if (is_punct(cc, ":")) {
+                // Unnamed bitfield: `unsigned : 3;` or zero-width `int : 0;`.
+                mname[0] = '_'; mname[1] = 'a'; mname[2] = 'n'; mname[3] = 'o'; mname[4] = 'n'; mname[5] = 0;
+            } else {
+                mt = parse_declarator(cc, mt, mname, sizeof(mname), peek(cc)->line);
+                if (mt == NULL) return NULL;
+            }
+            size_t malign = mt->align;
+            if (cc->pending_attr.aligned > 0 &&
+                (size_t)cc->pending_attr.aligned > malign)
+                malign = (size_t)cc->pending_attr.aligned;
             if (seen_flex) {
                 cc_error(cc, line, "flexible array member must be last");
                 return NULL;
@@ -4111,9 +4213,11 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
                 }
                 if (bit_width == 0) {
                     if (!is_union) {
-                        cur_off = align_up(cur_off, mt->align);
+                        cur_off = align_up(cur_off, malign);
                         bit_active = 0;
                     }
+                    if (malign > max_align)
+                        max_align = malign;
                     if (consume_punct(cc, ","))
                         continue;
                     if (!expect_punct(cc, ";"))
@@ -4142,7 +4246,7 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
                         m->bit_offset = (int)bit_pos;
                         bit_pos += (size_t)bit_width;
                     } else {
-                        cur_off = align_up(cur_off, mt->align);
+                        cur_off = align_up(cur_off, malign);
                         bit_unit_off = cur_off;
                         bit_unit_size = mt->size;
                         bit_pos = (size_t)bit_width;
@@ -4159,11 +4263,11 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
             } else {
                 bit_active = 0;
                 if (!packed)
-                    cur_off = align_up(cur_off, mt->align);
+                    cur_off = align_up(cur_off, malign);
                 m->offset = (int)cur_off;
                 cur_off += mt->size;
             }
-            if (mt->align > max_align) max_align = mt->align;
+            if (malign > max_align) max_align = malign;
             if (head == NULL) head = m; else tail->next = m;
             tail = m;
             if (consume_punct(cc, ","))
@@ -4204,7 +4308,11 @@ static type_t *parse_record_type(cc_t *cc, bool is_union)
     }
     ty->members = head;
     ty->align = packed ? (req_align ? req_align : 1) : max_align;
-    ty->size = is_union ? max_size : (packed ? cur_off : align_up(cur_off, max_align));
+    if (is_union)
+        ty->size = align_up(max_size, ty->align ? ty->align : 1);
+    else
+        ty->size = packed ? align_up(cur_off, ty->align ? ty->align : 1)
+                          : align_up(cur_off, max_align);
     ty->is_packed = packed;
     cc->pending_attr = saved_pending;
 
@@ -4336,6 +4444,10 @@ static int parse_local_string_assign(cc_t *cc, type_t *ty, node_t *base, int str
                                      int line, node_t **head, node_t **tail)
 {
     int slen = cc->strings[str_id].len;
+    if (ty->array_len >= 0 && slen > ty->array_len) {
+        cc_error(cc, line, "string initializer is too long for array");
+        return -1;
+    }
     for (int i = 0; i <= slen && i < ty->array_len; i++) {
         int ch = (i < slen) ? (unsigned char)cc->strings[str_id].data[i] : 0;
         node_t *idx = new_num(cc, i, line);
@@ -4575,6 +4687,15 @@ static node_t *parse_decl_stmt(cc_t *cc)
             }
         }
 
+        if (init != NULL && init->kind == ND_STR && ty->kind == TY_ARRAY &&
+            ty->base->kind == TY_CHAR) {
+            int slen = cc->strings[init->str_id].len;
+            if (ty->array_len >= 0 && slen > ty->array_len) {
+                cc_error(cc, line, "string initializer is too long for array");
+                return NULL;
+            }
+        }
+
         if (is_static) {
             char uname[160];
             int ul = 0;
@@ -4665,7 +4786,7 @@ static node_t *parse_decl_stmt(cc_t *cc)
             tail = vd;
 
             int slen = cc->strings[init->str_id].len;
-            for (int i = 0; i <= slen; i++) {
+            for (int i = 0; i <= slen && i < ty->array_len; i++) {
                 int ch = (i < slen) ? (unsigned char)cc->strings[init->str_id].data[i] : 0;
                 node_t *var = new_node(cc, ND_VAR, line);
                 var->sym = sym;
@@ -5032,9 +5153,19 @@ static bool eval_const(node_t *n, int64_t *out)
         return true;
     case ND_CAST:
         if (!eval_const(n->lhs, &a)) return false;
-        if (n->ty && n->ty->size == 1) *out = (int8_t)a;
-        else if (n->ty && n->ty->size == 4) *out = (int32_t)a;
-        else *out = a;
+        if (n->ty != NULL) {
+            bool uns = n->ty->is_unsigned != 0;
+            if (n->ty->size == 1)
+                *out = uns ? (int64_t)(uint8_t)a : (int64_t)(int8_t)a;
+            else if (n->ty->size == 2)
+                *out = uns ? (int64_t)(uint16_t)a : (int64_t)(int16_t)a;
+            else if (n->ty->size == 4)
+                *out = uns ? (int64_t)(uint32_t)a : (int64_t)(int32_t)a;
+            else
+                *out = a;
+        } else {
+            *out = a;
+        }
         return true;
     case ND_COND:
         if (!eval_const(n->cond, &a)) return false;
@@ -5048,8 +5179,16 @@ static bool eval_const(node_t *n, int64_t *out)
         case ND_ADD: *out = a + b; return true;
         case ND_SUB: *out = a - b; return true;
         case ND_MUL: *out = a * b; return true;
-        case ND_DIV: if (b == 0) return false; *out = a / b; return true;
-        case ND_MOD: if (b == 0) return false; *out = a % b; return true;
+        case ND_DIV:
+            if (b == 0) return false;
+            if (a == (int64_t)((uint64_t)1 << 63) && b == -1) return false;
+            *out = a / b;
+            return true;
+        case ND_MOD:
+            if (b == 0) return false;
+            if (a == (int64_t)((uint64_t)1 << 63) && b == -1) return false;
+            *out = a % b;
+            return true;
         case ND_EQ: *out = a == b; return true;
         case ND_NE: *out = a != b; return true;
         case ND_LT: *out = a < b; return true;
@@ -5061,8 +5200,14 @@ static bool eval_const(node_t *n, int64_t *out)
         case ND_BITAND: *out = a & b; return true;
         case ND_BITOR: *out = a | b; return true;
         case ND_BITXOR: *out = a ^ b; return true;
-        case ND_SHL: *out = a << b; return true;
-        case ND_SHR: *out = a >> b; return true;
+        case ND_SHL:
+            if (b < 0 || b >= 64) return false;
+            *out = (int64_t)((uint64_t)a << (unsigned)b);
+            return true;
+        case ND_SHR:
+            if (b < 0 || b >= 64) return false;
+            *out = a >> b;
+            return true;
         default: return false;
         }
     }
@@ -5088,10 +5233,13 @@ static int parse_global_init_leaf(cc_t *cc, symbol_t *sym, type_t *ty, int off,
             return add_ginit(cc, sym, off, 2, 8, 0, id);
         }
         if (ty->kind == TY_ARRAY && ty->base->kind == TY_CHAR) {
+            int slen = cc->strings[id].len;
             if (ty->array_len < 0) {
-                int slen = cc->strings[id].len;
                 ty->array_len = slen + 1;
                 ty->size = (size_t)(slen + 1);
+            } else if (slen > ty->array_len) {
+                cc_error(cc, line, "string initializer is too long for array");
+                return -1;
             }
             int sz = (int)ty->size;
             return add_ginit(cc, sym, off, 3, sz, 0, id);
@@ -5241,8 +5389,13 @@ static void parse_global_initializer(cc_t *cc, symbol_t *sym, node_t *init, int 
         int id = init->str_id;
         if (sym->ty->kind == TY_ARRAY && sym->ty->base->kind == TY_CHAR) {
             int slen = cc->strings[id].len;
-            sym->ty->array_len = slen + 1;
-            sym->ty->size = (size_t)(slen + 1);
+            if (sym->ty->array_len < 0) {
+                sym->ty->array_len = slen + 1;
+                sym->ty->size = (size_t)(slen + 1);
+            } else if (slen > sym->ty->array_len) {
+                cc_error(cc, line, "string initializer is too long for array");
+                return;
+            }
             sym->init_kind = 3;
             sym->init_str = id;
             return;
@@ -5581,10 +5734,21 @@ static void emit_jcc_label(cc_t *cc, uint8_t cc_code, int label)
     add_fixup(cc, 0, off, label);
 }
 
-static void emit_push_rax(cc_t *cc) { emit8(cc, 0x50); }
-static void emit_pop_rax(cc_t *cc) { emit8(cc, 0x58); }
-static void emit_pop_rcx(cc_t *cc) { emit8(cc, 0x59); }
-static void emit_pop_rdx(cc_t *cc) { emit8(cc, 0x5A); }
+static void emit_push_rax(cc_t *cc) { emit8(cc, 0x50); cc->stack_depth += 8; }
+static void emit_pop_rax(cc_t *cc) { emit8(cc, 0x58); cc->stack_depth -= 8; }
+static void emit_pop_rcx(cc_t *cc) { emit8(cc, 0x59); cc->stack_depth -= 8; }
+static void emit_pop_rdx(cc_t *cc) { emit8(cc, 0x5A); cc->stack_depth -= 8; }
+static void emit_sub_rsp(cc_t *cc, int bytes)
+{
+    if (bytes <= 0)
+        return;
+    if (bytes <= 127) {
+        emit8(cc, 0x48); emit8(cc, 0x83); emit8(cc, 0xEC); emit8(cc, (uint8_t)bytes);
+    } else {
+        emit8(cc, 0x48); emit8(cc, 0x81); emit8(cc, 0xEC); emit32(cc, (uint32_t)bytes);
+    }
+    cc->stack_depth += bytes;
+}
 
 static void emit_mov_rcx_rax(cc_t *cc)
 {
@@ -5643,6 +5807,7 @@ static void emit_add_rsp(cc_t *cc, int bytes)
     } else {
         emit8(cc, 0x48); emit8(cc, 0x81); emit8(cc, 0xC4); emit32(cc, (uint32_t)bytes);
     }
+    cc->stack_depth -= bytes;
 }
 
 // mov [rbp+disp32], reg64
@@ -5814,9 +5979,11 @@ static void emit_binop(cc_t *cc, node_kind_t kind, type_t *lty, type_t *rty)
     case ND_SHL:
         emit8(cc, 0x48); emit8(cc, 0xD3); emit8(cc, 0xE0); // shl rax, cl
         break;
-    case ND_SHR:
-        emit8(cc, 0x48); emit8(cc, 0xD3); emit8(cc, uns ? 0xE8 : 0xF8); // shr/sar rax, cl
+    case ND_SHR: {
+        bool luns = (lty && lty->is_unsigned) != 0;
+        emit8(cc, 0x48); emit8(cc, 0xD3); emit8(cc, luns ? 0xE8 : 0xF8); // shr/sar rax, cl
         break;
+    }
     default:
         break;
     }
@@ -5964,8 +6131,13 @@ static void emit_thread_fence(cc_t *cc, int order)
 // Normalize rax to the signedness/width of ty (matches cast/load behavior).
 static void emit_normalize_rax(cc_t *cc, type_t *ty)
 {
-    if (ty == NULL)
+    if (ty == NULL || ty->kind == TY_VOID || ty->kind == TY_STRUCT ||
+        ty->kind == TY_ARRAY || ty->kind == TY_FUNC)
         return;
+    if (ty->is_bool) {
+        emit_bool_normalize(cc);
+        return;
+    }
     bool uns = ty->is_unsigned != 0;
     if (ty->size == 1) {
         emit8(cc, 0x48); emit8(cc, 0x0F); emit8(cc, uns ? 0xB6 : 0xBE); emit8(cc, 0xC0);
@@ -6092,16 +6264,18 @@ static void emit_atomic_cmpxchg(cc_t *cc, node_t *n)
     int size = node_ptr_size(n->args[0]);
     type_t *bt = node_ptr_base_type(n->args[0]);
     int gs = (bt != NULL && bt->addr_space == 256) ? 1 : 0;
+    type_t *et = node_ptr_base_type(n->args[1]);
+    int egs = (et != NULL && et->addr_space == 256) ? 1 : 0;
     gen_expr(cc, n->args[0]);
     emit_push_rax(cc);
     gen_expr(cc, n->args[1]);
     emit_push_rax(cc);
     gen_expr(cc, n->args[2]);
     emit_mov_rcx_rax(cc); // rcx = desired
-    emit8(cc, 0x5E); // pop rsi (expected pointer)
-    emit8(cc, 0x5F); // pop rdi (object pointer)
+    emit8(cc, 0x5E); cc->stack_depth -= 8; // pop rsi (expected pointer)
+    emit8(cc, 0x5F); cc->stack_depth -= 8; // pop rdi (object pointer)
     emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xCA); // mov rdx, rcx
-    emit_atomic_load_reg(cc, size, 6, gs); // rax = *expected
+    emit_atomic_load_reg(cc, size, 6, egs); // rax = *expected
     emit_cmpxchg_mem(cc, size, gs);
     int fail = new_label(cc);
     int done = new_label(cc);
@@ -6109,7 +6283,7 @@ static void emit_atomic_cmpxchg(cc_t *cc, node_t *n)
     emit8(cc, 0xB8); emit32(cc, 1);
     emit_jmp_label(cc, done);
     bind_label(cc, fail);
-    emit_atomic_store_reg(cc, size, 6, gs); // *expected = actual old value
+    emit_atomic_store_reg(cc, size, 6, egs); // *expected = actual old value
     emit8(cc, 0x31); emit8(cc, 0xC0);
     bind_label(cc, done);
 }
@@ -6138,13 +6312,26 @@ static void emit_sync_cas(cc_t *cc, node_t *n, int want_bool)
     }
 }
 
-// Copy ty->size bytes from (rax) to (rcx); clobbers rsi/rdi/rcx.
-static void emit_copy_struct(cc_t *cc, size_t size)
+// Copy ty->size bytes from (rax) to (rcx); clobbers rsi/rdi/rcx/rax.
+static void emit_copy_struct(cc_t *cc, size_t size, int src_gs, int dst_gs)
 {
     emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xC6); // mov rsi, rax
     emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xCF); // mov rdi, rcx
     emit8(cc, 0x48); emit8(cc, 0xB9); emit64(cc, (uint64_t)size); // mov rcx, size
-    emit8(cc, 0xF3); emit8(cc, 0xA4); // rep movsb
+    if (!src_gs && !dst_gs) {
+        emit8(cc, 0xF3); emit8(cc, 0xA4); // rep movsb
+        return;
+    }
+    int loop = new_label(cc);
+    bind_label(cc, loop);
+    if (src_gs) emit8(cc, 0x65);
+    emit8(cc, 0x8A); emit8(cc, 0x06); // mov al, [rsi]
+    if (dst_gs) emit8(cc, 0x65);
+    emit8(cc, 0x88); emit8(cc, 0x07); // mov [rdi], al
+    emit8(cc, 0x48); emit8(cc, 0xFF); emit8(cc, 0xC6); // inc rsi
+    emit8(cc, 0x48); emit8(cc, 0xFF); emit8(cc, 0xC7); // inc rdi
+    emit8(cc, 0x48); emit8(cc, 0xFF); emit8(cc, 0xC9); // dec rcx
+    emit_jcc_label(cc, 0x85, loop);
 }
 
 static void gen_addr(cc_t *cc, node_t *n)
@@ -6365,15 +6552,16 @@ static void gen_expr(cc_t *cc, node_t *n)
             emit_push_rax(cc);
             gen_addr(cc, n->rhs);
             emit_pop_rcx(cc);
-            emit_copy_struct(cc, n->lhs->ty->size);
+            emit_copy_struct(cc, n->lhs->ty->size,
+                             n->rhs->ty->addr_space == 256,
+                             n->lhs->ty->addr_space == 256);
             return;
         }
         gen_addr(cc, n->lhs);
         emit_push_rax(cc);
         if (n->op == OP_NONE) {
             gen_expr(cc, n->rhs);
-            if (n->lhs->ty->is_bool)
-                emit_bool_normalize(cc);
+            emit_normalize_rax(cc, n->lhs->ty);
             emit_pop_rcx(cc);
             emit_store_rax_to_rcx(cc, n->lhs->ty);
         } else {
@@ -6383,8 +6571,7 @@ static void gen_expr(cc_t *cc, node_t *n)
             emit_mov_rcx_rax(cc);
             emit_pop_rax(cc);
             emit_binop(cc, compound_to_kind(n->op), n->lhs->ty, n->rhs->ty);
-            if (n->lhs->ty->is_bool)
-                emit_bool_normalize(cc);
+            emit_normalize_rax(cc, n->lhs->ty);
             emit_pop_rcx(cc);
             emit_store_rax_to_rcx(cc, n->lhs->ty);
         }
@@ -6409,7 +6596,7 @@ static void gen_expr(cc_t *cc, node_t *n)
             emit_pop_rdx(cc); // old
             emit_pop_rcx(cc); // addr
             if (post) {
-                emit8(cc, 0x52); // push old
+                emit8(cc, 0x52); cc->stack_depth += 8; // push old
                 emit_bitfield_store(cc, m);
                 emit_pop_rax(cc); // return old
             } else {
@@ -6426,12 +6613,20 @@ static void gen_expr(cc_t *cc, node_t *n)
             type_t *dt = decay_type(cc, n->lhs->ty);
             step = dt->base ? dt->base->size : 1;
         }
-        if (step > 127) step = 1;
         if (inc) {
-            emit8(cc, 0x48); emit8(cc, 0x83); emit8(cc, 0xC0); emit8(cc, (uint8_t)step); // add rax, imm8
+            if (step <= 127) {
+                emit8(cc, 0x48); emit8(cc, 0x83); emit8(cc, 0xC0); emit8(cc, (uint8_t)step);
+            } else {
+                emit8(cc, 0x48); emit8(cc, 0x05); emit32(cc, (uint32_t)step); // add rax, imm32
+            }
         } else {
-            emit8(cc, 0x48); emit8(cc, 0x83); emit8(cc, 0xE8); emit8(cc, (uint8_t)step); // sub rax, imm8
+            if (step <= 127) {
+                emit8(cc, 0x48); emit8(cc, 0x83); emit8(cc, 0xE8); emit8(cc, (uint8_t)step);
+            } else {
+                emit8(cc, 0x48); emit8(cc, 0x2D); emit32(cc, (uint32_t)step); // sub rax, imm32
+            }
         }
+        emit_normalize_rax(cc, n->lhs->ty);
         emit_pop_rdx(cc); // old value
         emit_pop_rcx(cc); // address
         emit_store_rax_to_rcx(cc, n->lhs->ty);
@@ -6451,8 +6646,18 @@ static void gen_expr(cc_t *cc, node_t *n)
                     return;
             }
         }
+        func_t *callee = NULL;
+        if (n->sym != NULL && n->sym->fid >= 0 && n->sym->fid < cc->nfuncs)
+            callee = &cc->funcs[n->sym->fid];
+        int nstack = n->nargs > 6 ? n->nargs - 6 : 0;
+        int pad = (((cc->stack_depth / 8) + nstack) & 1) ? 8 : 0;
+        if (pad)
+            emit_sub_rsp(cc, pad);
         for (int i = n->nargs - 1; i >= 0; i--) {
             gen_expr(cc, n->args[i]);
+            if (callee != NULL && i < callee->nparams &&
+                callee->params[i] != NULL)
+                emit_normalize_rax(cc, callee->params[i]->ty);
             emit_push_rax(cc);
         }
         static const uint8_t pop_lo[6] = {0x5F, 0x5E, 0x5A, 0x59, 0, 0}; // rdi rsi rdx rcx
@@ -6465,16 +6670,21 @@ static void gen_expr(cc_t *cc, node_t *n)
             } else {
                 emit8(cc, 0x41); emit8(cc, 0x59); // pop r9
             }
+            cc->stack_depth -= 8;
         }
         emit8(cc, 0xE8);
         size_t off = cc->code_len;
         emit32(cc, 0);
         add_fixup(cc, 1, off, n->sym->fid);
-        if (n->nargs > 6)
-            emit_add_rsp(cc, (n->nargs - 6) * 8);
+        emit_add_rsp(cc, nstack * 8 + pad);
+        emit_normalize_rax(cc, n->ty);
         return;
     }
     case ND_ICALL: {
+        int extra = n->nargs > 6 ? n->nargs - 6 : 0;
+        int pad = (((cc->stack_depth / 8) + 1 + extra) & 1) ? 8 : 0;
+        if (pad)
+            emit_sub_rsp(cc, pad);
         gen_expr(cc, n->lhs);
         emit_push_rax(cc); // callee address
         for (int i = n->nargs - 1; i >= 0; i--) {
@@ -6491,16 +6701,20 @@ static void gen_expr(cc_t *cc, node_t *n)
             } else {
                 emit8(cc, 0x41); emit8(cc, 0x59);
             }
+            cc->stack_depth -= 8;
         }
-        int extra = n->nargs > 6 ? n->nargs - 6 : 0;
         emit_load_rax_rsp_disp(cc, extra * 8); // callee address
         emit8(cc, 0xFF); emit8(cc, 0xD0); // call rax
-        emit_add_rsp(cc, (extra + 1) * 8);
+        emit_add_rsp(cc, (extra + 1) * 8 + pad);
+        emit_normalize_rax(cc, n->ty);
         return;
     }
     case ND_SYSCALL: {
         // __syscall(num, a1, a2, a3, a4, a5): Cardinal user ABI is
         // set=0 in r13, number in r12, args rdi rsi rdx r10 r8 r9.
+        // Preserve callee-saved r12/r13 across the syscall.
+        emit8(cc, 0x41); emit8(cc, 0x54); cc->stack_depth += 8; // push r12
+        emit8(cc, 0x41); emit8(cc, 0x55); cc->stack_depth += 8; // push r13
         for (int i = n->nargs - 1; i >= 0; i--) {
             gen_expr(cc, n->args[i]);
             emit_push_rax(cc);
@@ -6519,9 +6733,12 @@ static void gen_expr(cc_t *cc, node_t *n)
             else if (i == 3) { emit8(cc, 0x5A); }                   // pop rdx
             else if (i == 4) { emit8(cc, 0x41); emit8(cc, 0x5A); }  // pop r10
             else if (i == 5) { emit8(cc, 0x41); emit8(cc, 0x58); }  // pop r8
+            cc->stack_depth -= 8;
         }
         emit8(cc, 0x45); emit8(cc, 0x31); emit8(cc, 0xED); // xor r13d,r13d
         emit8(cc, 0x0F); emit8(cc, 0x05);                  // syscall
+        emit8(cc, 0x41); emit8(cc, 0x5D); cc->stack_depth -= 8; // pop r13
+        emit8(cc, 0x41); emit8(cc, 0x5C); cc->stack_depth -= 8; // pop r12
         return;
     }
     case ND_INTRIN: {
@@ -6609,13 +6826,13 @@ static void gen_expr(cc_t *cc, node_t *n)
                 gen_expr(cc, n->args[i]);
                 emit_push_rax(cc);
             }
-            emit8(cc, 0x5F); // pop rdi = address
+            emit8(cc, 0x5F); cc->stack_depth -= 8; // pop rdi = address
             if (n->op == INTRIN_MMIO_READ8 || n->op == INTRIN_MMIO_READ16 ||
                 n->op == INTRIN_MMIO_READ32 || n->op == INTRIN_MMIO_READ64) {
                 emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF8); // mov rax, rdi
                 emit_load_from_rax(cc, &lt);
             } else {
-                emit8(cc, 0x5E); // pop rsi = value
+                emit8(cc, 0x5E); cc->stack_depth -= 8; // pop rsi = value
                 emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF0); // mov rax, rsi
                 emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF9); // mov rcx, rdi
                 emit_store_rax_to_rcx(cc, &lt);
@@ -6627,10 +6844,14 @@ static void gen_expr(cc_t *cc, node_t *n)
             gen_expr(cc, n->args[i]);
             emit_push_rax(cc);
         }
-        if (n->nargs >= 1)
+        if (n->nargs >= 1) {
             emit8(cc, 0x5F); // pop rdi
-        if (n->nargs >= 2)
+            cc->stack_depth -= 8;
+        }
+        if (n->nargs >= 2) {
             emit8(cc, 0x5E); // pop rsi
+            cc->stack_depth -= 8;
+        }
         switch (n->op) {
         case INTRIN_OUTB:
         case INTRIN_OUTW:
@@ -6674,8 +6895,8 @@ static void gen_expr(cc_t *cc, node_t *n)
             emit8(cc, 0xF4);
             break;
         case INTRIN_CLI:
-            emit8(cc, 0x9C); // pushfq
-            emit8(cc, 0x58); // pop rax
+            emit8(cc, 0x9C); cc->stack_depth += 8; // pushfq
+            emit8(cc, 0x58); cc->stack_depth -= 8; // pop rax
             emit8(cc, 0xFA); // cli
             emit8(cc, 0x48); emit8(cc, 0x25);
             emit32(cc, 0x200); // and rax, 0x200
@@ -6697,14 +6918,31 @@ static void gen_expr(cc_t *cc, node_t *n)
         case INTRIN_POPCNT32:
             emit8(cc, 0xF3); emit8(cc, 0x0F); emit8(cc, 0xB8); emit8(cc, 0xC7);
             break;
-        case INTRIN_SYNC_LOCK_TEST_AND_SET:
-            emit8(cc, 0x89); emit8(cc, 0xF0); // mov eax, esi
-            emit8(cc, 0x87); emit8(cc, 0x07); // xchg [rdi], eax
+        case INTRIN_SYNC_LOCK_TEST_AND_SET: {
+            int sz = node_ptr_size(n->args[0]);
+            type_t *bt = node_ptr_base_type(n->args[0]);
+            int gs = (bt != NULL && bt->addr_space == 256) ? 1 : 0;
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF0); // mov rax, rsi
+            if (gs) emit8(cc, 0x65);
+            if (sz == 1) {
+                emit8(cc, 0x86); emit8(cc, 0x07); // xchg al, [rdi]
+            } else if (sz == 2) {
+                emit8(cc, 0x66); emit8(cc, 0x87); emit8(cc, 0x07); // xchg ax, [rdi]
+            } else if (sz == 4) {
+                emit8(cc, 0x87); emit8(cc, 0x07); // xchg eax, [rdi]
+            } else {
+                emit8(cc, 0x48); emit8(cc, 0x87); emit8(cc, 0x07); // xchg rax, [rdi]
+            }
+            emit_normalize_rax(cc, bt);
             break;
-        case INTRIN_SYNC_LOCK_RELEASE:
-            emit8(cc, 0xC7); emit8(cc, 0x07); emit32(cc, 0); // mov dword [rdi], 0
-            emit8(cc, 0x31); emit8(cc, 0xC0);
+        }
+        case INTRIN_SYNC_LOCK_RELEASE: {
+            type_t *bt = node_ptr_base_type(n->args[0]);
+            emit8(cc, 0x31); emit8(cc, 0xC0); // xor eax, eax
+            emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xF9); // mov rcx, rdi
+            emit_store_rax_to_rcx(cc, bt);
             break;
+        }
         case INTRIN_SYNC_SYNCHRONIZE:
             emit8(cc, 0x0F); emit8(cc, 0xAE); emit8(cc, 0xF0); // mfence
             break;
@@ -6921,8 +7159,13 @@ static void gen_stmt(cc_t *cc, node_t *n)
         return;
     }
     case ND_RETURN:
-        if (n->lhs != NULL)
+        if (n->lhs != NULL) {
             gen_expr(cc, n->lhs);
+            if (cc->cur_func >= 0 && cc->cur_func < cc->nfuncs) {
+                type_t *rt = cc->funcs[cc->cur_func].sym->ty;
+                emit_normalize_rax(cc, rt);
+            }
+        }
         emit_jmp_label(cc, cc->epilogue_label);
         return;
     case ND_BREAK:
@@ -6961,7 +7204,9 @@ static void gen_vardecl(cc_t *cc, node_t *n)
         emit_push_rax(cc);
         gen_addr(cc, n->lhs);
         emit_pop_rcx(cc);
-        emit_copy_struct(cc, sym->ty->size);
+        emit_copy_struct(cc, sym->ty->size,
+                         n->lhs->ty && n->lhs->ty->addr_space == 256,
+                         sym->ty->addr_space == 256);
         return;
     }
     if (sym->ty->kind == TY_ARRAY || sym->ty->kind == TY_STRUCT) {
@@ -7084,6 +7329,7 @@ static void gen_function(cc_t *cc, int fid)
         }
     }
 
+    cc->stack_depth = 0;
     int ep = new_label(cc);
     cc->epilogue_label = ep;
     int saved_break = cc->break_sp;
@@ -7563,7 +7809,7 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
                 return -1;
             }
             size_t sz = g->ty->size;
-            if (sz != 1 && sz != 4 && sz != 8) {
+            if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
                 cc_error(cc, 0, "unsupported global initializer size");
                 free(data);
                 return -1;
@@ -7573,7 +7819,7 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
             add_dfix(cc, g->data_off, 3, g->init_str);
         } else if (g->init_kind == 3) {
             strlit_t *sl = &cc->strings[g->init_str];
-            for (int j = 0; j <= sl->len; j++)
+            for (int j = 0; j <= sl->len && (size_t)j < g->ty->size; j++)
                 dst[j] = (uint8_t)sl->data[j];
         }
         for (ginit_t *e = g->ginit; e != NULL; e = e->next) {

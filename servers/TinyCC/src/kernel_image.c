@@ -7,7 +7,9 @@
 
 #define KERNEL_VADDR 0xFFFFFFFF80000000ULL
 #define BOOT_BASE 0x100000ULL
-#define BOOT_MEMSZ 0x45000ULL
+#define BOOT_CODE_SIZE 0x1000ULL
+#define BOOT_STACK_BASE 0x101000ULL
+#define BOOT_STACK_SIZE 0x44000ULL
 #define TRAMP_BASE 0xF000ULL
 #define TRAMP_STACK_BASE 0x10000ULL
 #define TRAMP_STACK_SIZE 0x7000ULL
@@ -85,16 +87,42 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
         return -1;
     size_t boot_len = asmres->boot_len;
     size_t tramp_len = asmres->tramp_len;
+    if (boot_len == 0 || boot_len > BOOT_CODE_SIZE ||
+        tramp_len == 0 || tramp_len > (TRAMP_STACK_BASE - TRAMP_BASE))
+        return -1;
+    if (asmres->entry < BOOT_BASE ||
+        asmres->entry >= BOOT_BASE + (uint64_t)boot_len)
+        return -1;
+    if (asmres->nrelocs < 0 ||
+        (asmres->nrelocs > 0 && asmres->relocs == NULL))
+        return -1;
+    if ((res->text_len > 0 && res->text == NULL) ||
+        (res->data_len > 0 && res->data == NULL))
+        return -1;
+    if (res->text_addr < KERNEL_VADDR || res->data_addr < KERNEL_VADDR ||
+        res->bss_addr < KERNEL_VADDR)
+        return -1;
+    if (res->text_len > ~(uint64_t)0 - res->text_addr ||
+        res->data_len > ~(uint64_t)0 - res->data_addr ||
+        res->bss_len > ~(uint64_t)0 - res->bss_addr)
+        return -1;
+    if (res->text_addr + res->text_len > res->data_addr ||
+        res->data_addr + res->data_len > res->bss_addr)
+        return -1;
 
     uint64_t main_addr = 0, tramp_stack_addr = 0, smp_boot_addr = 0;
     uint64_t end_addr = 0, end_size = 0;
-    int kind = 0;
-    if (tinycc_find_symbol(res, "main", &main_addr, NULL, NULL) != 0 ||
-        tinycc_find_symbol(res, "tramp_stack", &tramp_stack_addr, NULL, NULL) != 0 ||
-        tinycc_find_symbol(res, "smp_bootstrap", &smp_boot_addr, NULL, NULL) != 0 ||
+    int main_kind = 0, tramp_kind = 0, smp_kind = 0, kind = 0;
+    if (tinycc_find_symbol(res, "main", &main_addr, NULL, &main_kind) != 0 ||
+        tinycc_find_symbol(res, "tramp_stack", &tramp_stack_addr, NULL, &tramp_kind) != 0 ||
+        tinycc_find_symbol(res, "smp_bootstrap", &smp_boot_addr, NULL, &smp_kind) != 0 ||
         tinycc_find_symbol(res, "tinycc_kernel_end_phys", &end_addr, &end_size, &kind) != 0)
         return -1;
-    if (end_addr < res->data_addr || end_addr + 8 > res->data_addr + res->data_len)
+    if (main_kind != 1 || smp_kind != 1 || tramp_kind != 2 ||
+        kind != 2 || end_size < 8)
+        return -1;
+    if (end_addr < res->data_addr || end_addr - res->data_addr > res->data_len ||
+        res->data_len - (end_addr - res->data_addr) < 8)
         return -1;
 
     uint64_t kernel_end_phys = res->bss_addr + res->bss_len - KERNEL_VADDR;
@@ -170,13 +198,21 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
     for (int ri = 0; ri < asmres->nrelocs; ri++) {
         const tinycc_asm_reloc_t *rel = &asmres->relocs[ri];
         uint64_t sym_addr = 0;
+        if (rel->target != 0 && rel->target != 1) {
+            free(boot); free(tramp); free(symtab); free(strtab); free(data);
+            return -1;
+        }
         if (tinycc_find_symbol(res, rel->name, &sym_addr, NULL, NULL) != 0) {
             free(boot); free(tramp); free(symtab); free(strtab); free(data);
             return -1;
         }
         uint8_t *dst = rel->target == 0 ? boot : tramp;
         size_t limit = rel->target == 0 ? boot_len : tramp_len;
-        if (rel->offset + 4 > limit) {
+        if (rel->offset > limit || limit - rel->offset < 4) {
+            free(boot); free(tramp); free(symtab); free(strtab); free(data);
+            return -1;
+        }
+        if ((uint64_t)(int64_t)(int32_t)(uint32_t)sym_addr != sym_addr) {
             free(boot); free(tramp); free(symtab); free(strtab); free(data);
             return -1;
         }
@@ -185,7 +221,7 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
 
     const char shstr[] = "\0.multiboot\0.bootstrap_stack\0.trampoline_code\0"
                          ".trampoline_stack\0.text\0.data\0.bss\0.symtab\0"
-                         ".strtab\0.shstrtab\0";
+                         ".strtab\0.shstrtab\0.trampoline_data\0";
     size_t shstr_len = sizeof(shstr) - 1;
 
     uint64_t boot_off = 0x1000;
@@ -198,7 +234,7 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
     uint64_t symtab_off = ki_align_up(strtab_off + strtab_len, 8);
     uint64_t shstr_off = symtab_off + symtab_len;
     uint64_t shoff = ki_align_up(shstr_off + shstr_len, 8);
-    size_t total = (size_t)(shoff + 11 * 64);
+    size_t total = (size_t)(shoff + 12 * 64);
     uint8_t *img = (uint8_t *)malloc(total);
     if (img == NULL) {
         free(boot); free(tramp); free(symtab); free(strtab); free(data);
@@ -216,23 +252,29 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
     ki_wr64(img + 40, shoff);
     ki_wr16(img + 52, 64);
     ki_wr16(img + 54, 56);
-    ki_wr16(img + 56, 6);
+    ki_wr16(img + 56, 7);
     ki_wr16(img + 58, 64);
-    ki_wr16(img + 60, 11);
+    ki_wr16(img + 60, 12);
     ki_wr16(img + 62, 10);
 
     uint8_t *ph = img + 64;
+    // The boot scratch variables live in the first 4 KiB boot code page, so
+    // that page stays W+X (for the temporary multiboot scratch words), but the
+    // boot stack is a separate non-executable RW segment.
     ki_phdr(ph + 0 * 56, 1, 7, boot_off, BOOT_BASE, BOOT_BASE,
-            boot_len, BOOT_MEMSZ, 0x1000);
-    ki_phdr(ph + 1 * 56, 1, 5, tramp_off, TRAMP_BASE, TRAMP_BASE,
+            boot_len, BOOT_CODE_SIZE, 0x1000);
+    ki_phdr(ph + 1 * 56, 1, 6, boot_off + boot_len,
+            BOOT_STACK_BASE, BOOT_STACK_BASE,
+            0, BOOT_STACK_SIZE, 0x1000); // R|W stack, NX
+    ki_phdr(ph + 2 * 56, 1, 5, tramp_off, TRAMP_BASE, TRAMP_BASE,
             tramp_len, tramp_len, 8); // R|X
-    ki_phdr(ph + 2 * 56, 1, 6, tstack_off, TRAMP_STACK_BASE, TRAMP_STACK_BASE,
+    ki_phdr(ph + 3 * 56, 1, 6, tstack_off, TRAMP_STACK_BASE, TRAMP_STACK_BASE,
             TRAMP_STACK_SIZE, TRAMP_STACK_SIZE, 1); // R|W
-    ki_phdr(ph + 3 * 56, 1, 5, text_off, res->text_addr,
+    ki_phdr(ph + 4 * 56, 1, 5, text_off, res->text_addr,
             res->text_addr - KERNEL_VADDR, res->text_len, res->text_len, 16); // R|X
-    ki_phdr(ph + 4 * 56, 1, 6, data_off, res->data_addr,
+    ki_phdr(ph + 5 * 56, 1, 6, data_off, res->data_addr,
             res->data_addr - KERNEL_VADDR, res->data_len, res->data_len, 16); // R|W
-    ki_phdr(ph + 5 * 56, 1, 6, bss_off, res->bss_addr,
+    ki_phdr(ph + 6 * 56, 1, 6, bss_off, res->bss_addr,
             res->bss_addr - KERNEL_VADDR, 0, res->bss_len, 0x1000); // R|W
 
     memcpy(img + boot_off, boot, boot_len);
@@ -246,11 +288,14 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
 
     uint8_t *sh = img + shoff;
     ki_shdr(sh + 1 * 64, ki_shname(shstr, ".multiboot"), 1, 6,
-            BOOT_BASE, boot_off, boot_len, 1, 0, 0, 0);
+            TRAMP_BASE + asmres->multiboot_off,
+            tramp_off + asmres->multiboot_off,
+            asmres->multiboot_len, 8, 0, 0, 0);
     ki_shdr(sh + 2 * 64, ki_shname(shstr, ".bootstrap_stack"), 8, 3,
-            BOOT_BASE + 0x1000, boot_off + boot_len, 0x44000, 0x1000, 0, 0, 0);
+            BOOT_STACK_BASE, boot_off + boot_len, BOOT_STACK_SIZE,
+            0x1000, 0, 0, 0);
     ki_shdr(sh + 3 * 64, ki_shname(shstr, ".trampoline_code"), 1, 6,
-            TRAMP_BASE, tramp_off, tramp_len, 8, 0, 0, 0);
+            TRAMP_BASE, tramp_off, asmres->trampoline_code_len, 8, 0, 0, 0);
     ki_shdr(sh + 4 * 64, ki_shname(shstr, ".trampoline_stack"), 1, 3,
             TRAMP_STACK_BASE, tstack_off, TRAMP_STACK_SIZE, 1, 0, 0, 0);
     ki_shdr(sh + 5 * 64, ki_shname(shstr, ".text"), 1, 6,
@@ -265,6 +310,10 @@ int tinycc_kernel_image_build(const tinycc_result_t *res,
             0, strtab_off, strtab_len, 1, 0, 0, 0);
     ki_shdr(sh + 10 * 64, ki_shname(shstr, ".shstrtab"), 3, 0,
             0, shstr_off, shstr_len, 1, 0, 0, 0);
+    ki_shdr(sh + 11 * 64, ki_shname(shstr, ".trampoline_data"), 1, 6,
+            TRAMP_BASE + asmres->trampoline_data_off,
+            tramp_off + asmres->trampoline_data_off,
+            asmres->trampoline_data_len, 1, 0, 0, 0);
 
     info->entry = asmres->entry;
     info->kernel_end_phys = kernel_end_phys;

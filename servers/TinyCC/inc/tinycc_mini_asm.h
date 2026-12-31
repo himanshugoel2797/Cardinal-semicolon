@@ -21,6 +21,11 @@ typedef struct {
     uint64_t entry;      // address of _start
     uint8_t *tramp;      // .trampoline_code + .multiboot + .trampoline_data
     size_t tramp_len;
+    size_t trampoline_code_len;
+    size_t multiboot_off;
+    size_t multiboot_len;
+    size_t trampoline_data_off;
+    size_t trampoline_data_len;
     tinycc_asm_reloc_t *relocs;
     int nrelocs;
     char err[128];

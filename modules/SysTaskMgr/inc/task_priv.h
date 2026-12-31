@@ -18,7 +18,7 @@
 #define TASK_NAME_LEN 256
 #define MAX_DESCRIPTOR_COUNT 256
 #define KERNEL_STACK_LEN KiB(32)
-#define USER_STACK_LEN KiB(32)
+#define USER_STACK_LEN KiB(64)
 
 typedef enum
 {

@@ -63,7 +63,12 @@ int main(int argc, char **argv)
         return 1;
     }
     FILE *f = fopen(argv[1], "wb");
-    if (f == NULL || fwrite(image, 1, image_len, f) != image_len) {
+    if (f == NULL) {
+        perror(argv[1]);
+        free(image);
+        return 1;
+    }
+    if (fwrite(image, 1, image_len, f) != image_len) {
         perror(argv[1]);
         fclose(f);
         free(image);

@@ -4,7 +4,9 @@ SET(TINYCC_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 SET(TINYCC_KERNEL_HEADER "${TINYCC_GEN_DIR}/tinycc_kernel_generated.h")
 FILE(GLOB_RECURSE TINYCC_KERNEL_DEPS
     "${CMAKE_CURRENT_SOURCE_DIR}/../../common/inc/*.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/inc/*.h")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/inc/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../libs/module_lib/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../libs/crypto/*.h")
 ADD_CUSTOM_COMMAND(
     OUTPUT "${TINYCC_KERNEL_HEADER}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${TINYCC_GEN_DIR}"

@@ -360,12 +360,33 @@ capability-oriented dialect for the microkernel (implemented in
 - **Address-space annotations:** `__user`, `__kernel`, `__shared`, `__dma`,
   `__mmio` are parsed as qualifiers and preserved in type metadata. Direct
   dereference of `__user` pointers is rejected, implicit conversions between
-  address-space pointers are diagnosed, and explicit casts from an
+  address-space pointers (including pointer<->integer, multi-level pointers
+  and conditional expressions) are diagnosed, and explicit casts from an
   address-space pointer to an ordinary pointer/integer are rejected; audited
-  extraction goes through `__builtin_addrspace_raw()`. `__mmio` regions use
-  the narrow `__builtin_mmio_{read,write}{8,16,32,64}` intrinsics. Existing
-  privileged intrinsics (`__syscall`, port I/O, MSR, cli/sti, halt, pause,
-  popcnt) are unchanged.
+  extraction goes through `__builtin_addrspace_raw()`. Atomic/MMIO intrinsics
+  reject `__user` pointers. `__mmio` regions use the narrow
+  `__builtin_mmio_{read,write}{8,16,32,64}` intrinsics. Existing privileged
+  intrinsics (`__syscall`, port I/O, MSR, cli/sti, halt, pause, popcnt) are
+  unchanged.
+- **Review/test hardening:** the host suite now covers lexer/parser/
+  preprocessor, ABI/codegen, dialect/address spaces/atomics, stack canaries,
+  error paths, ELF output and the kernel image builder. Review fixes include
+  bounds-checked local/global string initializers (no stack overrun or fixed
+  array shrinking), proper union/packed/aligned sizes and member alignment,
+  unnamed bitfields, 2-byte global initializers, `sizeof("literal")`,
+  signed-shift/cast constant evaluation, 16-byte stack alignment at direct and
+  indirect call sites, result normalization at calls/returns/assignments,
+  GS-relative per-core fixes (CAS expected pointer, struct copies, array
+  member decay, `__sync_lock_*` width/GS), and kernel-image validation
+  (entry/relocation/symbol/layout checks, boot stack split out of the
+  executable segment, accurate `.multiboot`/`.trampoline_data` section
+  headers, strict assembler encoding/bounds/convergence errors). Remaining
+  known gaps: `_Atomic`-qualified objects are not automatically lowered to
+  atomic RMW (use `__atomic_*`/`__sync_*`), call arity/type checks are still
+  partial (especially indirect calls), integer literal suffixes/octal and full
+  C integer-promotion rules are incomplete, stack canaries are deterministic
+  compile-time values, and the 4 KiB boot scratch page remains W+X because
+  boot.S stores its temporary multiboot words there.
 - **IDL/SysIPC extensions:** `dispatchgen.py` accepts `cap` fields (mapped to
   `ipc_cap_t`), `oneway` operations (no reply struct; generated stubs call
   `ipc_call_oneway`; dispatch entry `rep_size = 0`), and `shared bytes`
@@ -594,7 +615,7 @@ portability", pursue WasmVM.
 ## Verification commands
 
 ```sh
-# host tests (incl. TinyCC/WasmVM/Forth checks; 217 checks) + dispatchgen
+# host tests (incl. TinyCC/WasmVM/Forth checks; 1146 checks) + dispatchgen
 ./scripts/run-tests.sh
 python3 tools/dispatchgen/tests/test_dispatchgen.py
 
