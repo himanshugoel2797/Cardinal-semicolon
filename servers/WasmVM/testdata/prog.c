@@ -32,3 +32,14 @@ int inc(int x) { return x + 1; }
 int dbl(int x) { return x * 2; }
 int (*fn_tbl[2])(int) = { inc, dbl };
 int indirect(int i, int x) { return fn_tbl[i](x); }
+int sw(int x) {
+    switch (x) {
+    case 0: return 10;
+    case 1: return 20;
+    case 2: return 30;
+    case 3: return 40;
+    default: return 50;
+    }
+}
+int mem_size(void) { return __builtin_wasm_memory_size(0); }
+int mem_grow(int pages) { return __builtin_wasm_memory_grow(0, pages); }

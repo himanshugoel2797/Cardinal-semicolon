@@ -27,16 +27,16 @@ loadable CELF modules with in-OS SysTest suites, built by the normal
 
 | Approach | Module | Implementation | `.text` size | What runs on-device | Tests |
 |---|---|---|---|---|---|
-| A. Tiny native C compiler | `TinyCC.celf` | 3,080 lines C (`servers/TinyCC/src/tinycc.c`) | 57.7 KiB | Parses a practical C subset, emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 8 |
-| B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 30.9 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow, calls, globals, tables/`call_indirect`, linear memory/data segments | 3 |
-| C. Extensible Forth runtime | `Forth.celf` | 626 lines C (`servers/Forth/src/forth.c`) | 19.6 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output | 5 |
+| A. Tiny native C compiler | `TinyCC.celf` | 4,611 lines C (`servers/TinyCC/src/tinycc.c`) | 94.7 KiB | Parses a practical C subset (structs, typedefs, enums, switch, function pointers, initializers, static locals, simple `#define`/`#if`), emits x86-64 ELF `ET_EXEC` directly (no assembler/linker), images accepted by `user_elf_load()`, generated code executed natively in-OS and as a ring-3 user task | 13 |
+| B. Host Clang -> wasm32 + in-OS interpreter | `WasmVM.celf` | 1,445 lines C (`servers/WasmVM/src/wasmvm.c`) | 36.0 KiB | Loads wasm32 modules produced by the existing host Clang, interprets i32/i64 control flow (incl. `br_table`), calls, globals, tables/`call_indirect`, linear memory/data segments, `memory.size`/`grow` | 4 |
+| C. Extensible Forth runtime | `Forth.celf` | 626 lines C (`servers/Forth/src/forth.c`) | 19.2 KiB | Interactive/scripted stack language with colon definitions, recursion, compile-time control flow, variables/constants, memory, output | 5 |
 
-For scale: these three implementations together are ~5,150 lines of C and
-~108 KiB of executable text. A Clang/LLVM port is measured in millions of
+For scale: these three implementations together are ~6,700 lines of C and
+~150 KiB of executable text. A Clang/LLVM port is measured in millions of
 lines and hundreds of megabytes, before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **166 tests, 0 failed** under KVM and TCG.
+the suite is **172 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -51,14 +51,22 @@ machine-code emitter and its own ELF writer. It deliberately has **no
 assembler, no linker, no external headers, and no libc dependency**:
 
 - Lexer + parser for a practical C subset.
-- Type system: `char` (1), `int` (4), `long` (8), `void`, pointers, arrays.
-- Globals (with constant or string initializers), string literals, local
-  variables/arrays, functions with up to 6 SysV register arguments.
-- Statements: blocks, declarations, `if`/`else`, `while`, `for`, `return`,
-  `break`, `continue`, `;`.
+- Type system: `char` (1), `int` (4), `long`/`long long` (8), `void`, pointers,
+  multi-dimensional arrays, `struct`/`union`, `typedef`, `enum`, function
+  pointer types.
+- Globals (constant, string, and brace initializer lists), string literals,
+  local variables/arrays/structs, functions with up to 6 SysV register
+  arguments, function pointers/indirect calls.
+- Statements: blocks, declarations, `if`/`else`, `while`, `do`/`while`, `for`,
+  `switch`/`case`/`default`, `return`, `break`, `continue`, `;`.
 - Expressions: assignment and compound assignment, prefix/postfix `++`/`--`,
   arithmetic, bitwise, shifts, comparisons, short-circuit `&&`/`||`, ternary,
-  comma, casts, `sizeof`, array indexing, address-of/deref, function calls.
+  comma, casts, `sizeof`, array indexing, address-of/deref, `.`/`->` member
+  access, function calls, struct copy assignment.
+- `static` local variables (backed by unique globals), object-like `#define`/
+  `#undef` and conditional `#ifdef`/`#ifndef`/`#if`/`#else`/`#endif`.
+- `__syscall(num, a1..a5)` intrinsic emits the Cardinal user syscall ABI, so
+  compiled programs can call kernel services (e.g. the debug-write syscall).
 - Emits an ELF `ET_EXEC` with `.text` and `.data` sections (page-separated so
   the kernel's `user_elf_load()` applies executable vs writable permissions),
   plus a `_start` stub that calls `main` and ends the task through the syscall
@@ -83,7 +91,8 @@ globals.
 
 ### Verified in-OS
 
-`TinyCC.*` SysTest cases compile on-device and execute the emitted native code:
+`TinyCC.*` SysTest cases (13) compile on-device and execute the emitted native
+code:
 
 - `add_main`: `int add(int,int)` + `main` returns 42.
 - `recursion_loop_globals`: recursive `fib(10)`, `for` loop `sum(10)`, mutable
@@ -96,28 +105,43 @@ globals.
 - `elf_loader_accepts_image`: compiles with default user base `0x400000`,
   creates a real `task_permissions_none` task and loads the image through
   `user_elf_load()` (entry point matches).
-- `user_task_executes_compiled_elf`: compiles a user program on-device, maps a
-  result page into a fresh `task_permissions_none` address space, loads and
-  starts the ELF as a ring-3 user task, and verifies the program wrote `42` to
-  the mapped page before the test ends the task.
+- `structs_typedefs_enums_switch`: `typedef struct`, self-referential linked
+  struct, `->`, enum constants, `switch`/fallthrough/default, non-power-of-two
+  struct array scaling, struct copy assignment, `do`/`while`, `long long`,
+  `unsigned` -> 160.
+- `function_pointers`: function-pointer typedef, direct/indirect calls through
+  locals and parameters -> 67.
+- `initializer_lists`: local/global array and struct brace initializers, nested
+  arrays, pointer arrays, string arrays -> 611.
+- `preprocessor`: object-like macros, nested expansion, redefinition, strings
+  left untouched, `#undef`, `#ifdef`/`#ifndef`/`#if`/`#else`/`#endif`, rejected
+  `#include` and unterminated conditionals.
+- `static_locals`: persistent function-local scalars and arrays -> 136.
+- `user_task_executes_compiled_elf`: compiles a prime-summation program
+  (structs, loops, recursion-free helpers, switch, global pointer, `__syscall`)
+  on-device, maps a result page into a fresh `task_permissions_none` address
+  space, starts the ELF in ring 3, verifies it wrote `1060` (sum of primes below
+  100) to the mapped page, and its debug-write syscall prints
+  `TINYCC-RING3-OK` to the serial log.
 - `error_reporting`: undefined identifiers and syntax errors fail cleanly with
   an error message instead of crashing.
 
 ### Limitations / honest gaps
 
-This is intentionally a subset, not C11: no `struct`/`union`/`enum`/`typedef`,
-no `switch`, no preprocessor, no multi-dimensional arrays, no function pointers,
-no floating point, no variadic calls, and only up to 6 arguments/parameters.
-Globals need constant/string initializers; forward global types are assumed
-`long` until declared.
+This is intentionally a subset, not C11: no `#include`/function-like macros,
+no floating point, no variadic calls, no bitfields, no `goto`/labels, no
+designated initializers, no compound literals, and only up to 6
+arguments/parameters. Globals need constant/string/list initializers; forward
+global types are assumed `long` until declared.
 
 ### Path to actual self-compilation
 
 The compiler is written in C, so the incremental path is:
 
-1. Add `typedef`, `struct`, `enum`, `switch`, initializer lists, `unsigned`
-   and simple `#define`/`#include` handling (still a few thousand lines, not
-   millions).
+1. Add the remaining C constructs needed by the compiler's own sources
+   (`#include`/function-like macros, bitfields, variadic calls, `goto`, larger
+   argument counts, unsigned arithmetic semantics). Much of the parser/type/
+   initializer/preprocessor work is already in place.
 2. Compile TinyCC with the host Clang once to get `TinyCC.celf`.
 3. Use on-device TinyCC to compile a second-stage compiler from source and run
    it. This is a classic tiny-compiler bootstrap; the OS never needs GCC/Clang.
@@ -173,8 +197,11 @@ recursion, `select`, memory loads/stores, and function-pointer dispatch:
 - `main(0,0) = 117` (global store + calls)
 - `indirect(0,41) = 42`, `indirect(1,21) = 42` (`table`/`element`/
   `call_indirect`)
+- `sw(2)=30`, `sw(9)=50` (switch), plus a second `-O0` fixture exercising
+  `br_table`, unoptimized globals/stack code and the same call/memory paths.
 - Memory/data check: 2 pages (128 KiB), data segment contains `"cardinal"` at
-  offset 1024.
+  offset 1024; `memory.size()=2`, `memory.grow(1)` returns 2 and grows to 3
+  pages (192 KiB).
 - Bad magic / truncated module / missing export / wrong arg count are rejected
   cleanly.
 
@@ -230,6 +257,32 @@ a threaded-code colon compiler:
 - Forth is traditionally self-hosting via a metacompiler: the next experiment
   would be to add defining words/immediate words and a save/load image format,
   letting Forth extend its own compiler at runtime.
+
+---
+
+## OS changes made to support on-device execution
+
+While testing the TinyCC ring-3 path we found and fixed a real user-syscall
+bug and added the minimal service needed for compiled programs to produce
+observable output:
+
+- **Syscall dispatch table indexing fix** (`SysUser/src/platform/x86_64/syscall.c`):
+  the entry path loaded `syscall_set_table[0]` and then indexed *that* by the
+  set number, so every syscall through set 0 resolved to `syscall_funcs[set]`
+  instead of `syscall_funcs[number]` (returning CS_UNKN for normal calls). It
+  now loads `syscall_set_table[r13]` directly with a GS-relative indexed load.
+- **Syscall numbers aligned** (`libs/syscalls/cs_syscall.h`): constants now match
+  SysTaskMgr's registrations (nanosleep=1, task_map=2..task_end=7,
+  openspecialset=8, write=9).
+- **`CS_SYSCALL_WRITE` (9)** (`SysTaskMgr`): a bounded (<=1 KiB) debug-serial
+  write syscall for user tasks. It validates the user range and, under SMAP,
+  copies through the page's physical alias rather than dereferencing user
+  memory in ring 0.
+- **Real `nanosleep`**: the syscall now calls `task_sleep(task_current(), ns)`
+  instead of returning immediately.
+- **TinyCC `__syscall` intrinsic**: emits the user syscall ABI (set 0 in r13,
+  number in r12, args rdi/rsi/rdx/r10/r8), used by the ring-3 test to print
+  `TINYCC-RING3-OK` and verify the syscall return value.
 
 ---
 
@@ -289,4 +342,4 @@ cmake --build build --target image test-image
 ./scripts/run-tests-qemu.sh
 ```
 
-Expected in-OS result: `[SysTest] ============ 166 tests, 0 failed ============`.
+Expected in-OS result: `[SysTest] ============ 172 tests, 0 failed ============`.

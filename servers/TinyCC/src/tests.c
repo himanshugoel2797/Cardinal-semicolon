@@ -228,14 +228,196 @@ static void test_elf_loader_accepts_image(test_ctx_t *ctx)
     tinycc_result_free(&res);
 }
 
+static void test_structs_typedefs_enums_switch(test_ctx_t *ctx)
+{
+    const char *src =
+        "typedef struct Point { int x; int y; } Point;\n"
+        "struct Node { int val; struct Node *next; };\n"
+        "struct Triple { int a; int b; int c; };\n"
+        "enum Color { RED, GREEN = 5, BLUE, SHIFTED = (1 << 3) };\n"
+        "int classify(int v) {\n"
+        "  switch (v) {\n"
+        "    case 0: return 10;\n"
+        "    case 1:\n"
+        "    case 2: return 20;\n"
+        "    default: return 30;\n"
+        "  }\n"
+        "}\n"
+        "int main() {\n"
+        "  Point p; p.x = 3; p.y = 4;\n"
+        "  Point *pp = &p;\n"
+        "  struct Node n1; struct Node n2;\n"
+        "  n1.val = 7; n1.next = &n2; n2.val = 35; n2.next = 0;\n"
+        "  int s = pp->x + pp->y + n1.next->val;\n"
+        "  s += classify(0) + classify(2) + classify(9);\n"
+        "  s += GREEN + BLUE + SHIFTED + RED;\n"
+        "  struct Triple arr[3];\n"
+        "  arr[0].a = 1; arr[1].b = 2; arr[2].c = 12;\n"
+        "  s += arr[2].c + arr[1].b + arr[0].a;\n"
+        "  Point q; q = *pp; s += q.x + q.y;\n"
+        "  int k = 0; do { k++; } while (k < 3); s += k;\n"
+        "  long long ll = 10; s += (int)ll;\n"
+        "  unsigned int u = 4; s += u;\n"
+        "  return s;\n"
+        "}\n";
+    // 7 + 35 + 10 + 20 + 30 + 5 + 6 + 8 + 0 + 12 + 2 + 1 = 136
+    // + 7 (struct copy) + 3 (do/while) + 10 (long long) + 4 (unsigned) = 160
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 160);
+}
+
+static void test_function_pointers(test_ctx_t *ctx)
+{
+    const char *src =
+        "typedef int (*binop)(int, int);\n"
+        "int add2(int a, int b) { return a + b; }\n"
+        "int mul2(int a, int b) { return a * b; }\n"
+        "int apply(binop f, int a, int b) { return f(a, b); }\n"
+        "int apply2(int (*f)(int, int), int a, int b) { return f(a, b); }\n"
+        "int main() {\n"
+        "  binop op = add2;\n"
+        "  int r = op(3, 4);\n"
+        "  op = mul2;\n"
+        "  r += apply(op, 5, 6);\n"
+        "  r += apply2(add2, 10, 20);\n"
+        "  return r;\n"
+        "}\n";
+    // 7 + 30 + 30 = 67
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 67);
+}
+
+static void test_initializer_lists(test_ctx_t *ctx)
+{
+    const char *src =
+        "typedef struct P { int x; int y; } P;\n"
+        "int garr[3] = {7, 8, 9};\n"
+        "P gp = {11, 12};\n"
+        "char gs[] = \"ok\";\n"
+        "char *gnames[2] = {\"one\", \"two\"};\n"
+        "int main() {\n"
+        "  int a[4] = {10, 20, 30, 40};\n"
+        "  P p = {5, 6};\n"
+        "  int m[2][3] = {{1, 2, 3}, {4, 5, 6}};\n"
+        "  int s = 0;\n"
+        "  for (int i = 0; i < 4; i++) s += a[i];\n"
+        "  s += p.x + p.y;\n"
+        "  s += garr[0] + garr[1] + garr[2];\n"
+        "  s += gp.x + gp.y;\n"
+        "  s += gs[0] + gs[1];\n"
+        "  s += gnames[0][0] + gnames[1][0];\n"
+        "  s += m[1][2] + m[0][1];\n"
+        "  return s;\n"
+        "}\n";
+    // 100 + 11 + 24 + 23 + 218 + 227 + 8 = 611
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 611);
+}
+
+static void test_preprocessor(test_ctx_t *ctx)
+{
+    const char *src =
+        "#define N 10\n"
+        "#define M (N + 5)\n"
+        "#define FLAG 1\n"
+        "int main() {\n"
+        "  int a[N];\n"
+        "  int s = 0;\n"
+        "  for (int i = 0; i < N; i++) a[i] = i;\n"
+        "  s = a[N - 1] + M + FLAG;\n"
+        "  return s;\n"
+        "}\n";
+    // 9 + 15 + 1 = 25
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 25);
+
+    const char *redef =
+        "#define X 4\n"
+        "#define X 8\n"
+        "int main() { return X; }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(redef, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 8);
+
+    const char *str =
+        "#define N 10\n"
+        "char *s = \"N\";\n"
+        "int main() { return s[0]; }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(str, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 'N');
+
+    const char *cond =
+        "#define A 1\n"
+        "#ifdef A\n"
+        "#define V 10\n"
+        "#else\n"
+        "#define V 20\n"
+        "#endif\n"
+        "#ifndef B\n"
+        "#define W 5\n"
+        "#endif\n"
+        "#if 0\n"
+        "#define V 999\n"
+        "#endif\n"
+        "int main() { return V + W; }\n";
+    TEST_CHECK_EQ_U(ctx, compile_and_call(cond, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 15);
+
+    tinycc_result_t res;
+    TEST_CHECK(ctx, tinycc_compile("#define N 4\n#undef N\nint main() { return N; }\n", &res) != 0);
+    tinycc_result_free(&res);
+    TEST_CHECK(ctx, tinycc_compile("#include <x.h>\nint main(){return 0;}", &res) != 0);
+    tinycc_result_free(&res);
+    TEST_CHECK(ctx, tinycc_compile("#ifdef X\nint main(){return 0;}\n", &res) != 0);
+    tinycc_result_free(&res);
+}
+
+static void test_static_locals(test_ctx_t *ctx)
+{
+    const char *src =
+        "int counter() { static int n = 0; n++; return n; }\n"
+        "int arrsum() { static int a[2] = {5, 7}; a[0]++; return a[0] + a[1]; }\n"
+        "int main() {\n"
+        "  int r = counter() * 100 + counter() * 10 + counter();\n"
+        "  r += arrsum();\n"
+        "  return r;\n"
+        "}\n";
+    // counter: 1*100 + 2*10 + 3 = 123; arrsum: (5+1)+7 = 13 => 136
+    long r = -1;
+    TEST_CHECK_EQ_U(ctx, compile_and_call(src, "main", 0, 0, &r), 0);
+    TEST_CHECK_EQ_U(ctx, r, 136);
+}
+
 // End-to-end ring-3 test: compile a user ELF on-device, load it into a real
 // user task, start it, and verify it wrote a result into a page mapped into
 // that task's address space (proves the generated ELF executes as user code).
 static void test_user_task_executes_compiled_elf(test_ctx_t *ctx)
 {
     const char *src =
-        "long *p = (long *)0x2000000;\n"
-        "int main() { *p = 42; while (1) { } return 0; }\n";
+        "typedef struct Acc { long sum; int count; } Acc;\n"
+        "char msg[] = \"TINYCC-RING3-OK\\n\";\n"
+        "long *out = (long *)0x2000000;\n"
+        "int is_prime(int n) {\n"
+        "  if (n < 2) return 0;\n"
+        "  for (int i = 2; i * i <= n; i++) { if (n % i == 0) return 0; }\n"
+        "  return 1;\n"
+        "}\n"
+        "int main() {\n"
+        "  Acc a; a.sum = 0; a.count = 0;\n"
+        "  for (int n = 2; n < 100; n++) {\n"
+        "    if (is_prime(n)) { a.sum += n; a.count++; }\n"
+        "  }\n"
+        "  long wr = __syscall(9, msg, 16);\n"
+        "  switch (a.count) {\n"
+        "    case 25: *out = a.sum + (wr == 0 ? 0 : 100000); break;\n"
+        "    default: *out = -1; break;\n"
+        "  }\n"
+        "  while (1) { }\n"
+        "  return 0;\n"
+        "}\n";
     tinycc_result_t res;
     TEST_CHECK_EQ_U(ctx, tinycc_compile(src, &res), 0);
     if (res.elf == NULL) {
@@ -267,9 +449,15 @@ static void test_user_task_executes_compiled_elf(test_ctx_t *ctx)
             *alias = 0;
             timer_timeout_t to;
             timer_timeout_start(&to, SEC(2));
-            while (*alias != 42 && !timer_timeout_expired(&to))
+            while (*alias != 1060 && !timer_timeout_expired(&to))
                 task_yield();
-            TEST_CHECK_EQ_U(ctx, *alias, 42);
+            if (*alias != 1060) {
+                char nb[32];
+                DEBUG_PRINT("[TinyCC] user result=");
+                DEBUG_PRINT(ltoa((long long)*alias, nb, 10));
+                DEBUG_PRINT("\r\n");
+            }
+            TEST_CHECK_EQ_U(ctx, *alias, 1060);
         }
         task_end_kernel(tid);
     }
@@ -297,6 +485,11 @@ void tinycc_register_tests(void)
         {"control_flow_ops", test_control_flow_ops, TEST_RUN_INLINE},
         {"increment_char_cast", test_increment_char_cast, TEST_RUN_INLINE},
         {"elf_loader_accepts_image", test_elf_loader_accepts_image, TEST_RUN_INLINE},
+        {"structs_typedefs_enums_switch", test_structs_typedefs_enums_switch, TEST_RUN_INLINE},
+        {"function_pointers", test_function_pointers, TEST_RUN_INLINE},
+        {"initializer_lists", test_initializer_lists, TEST_RUN_INLINE},
+        {"preprocessor", test_preprocessor, TEST_RUN_INLINE},
+        {"static_locals", test_static_locals, TEST_RUN_INLINE},
         {"user_task_executes_compiled_elf", test_user_task_executes_compiled_elf, TEST_RUN_TASK},
         {"error_reporting", test_error_reporting, TEST_RUN_INLINE},
     };

@@ -108,11 +108,12 @@ keys. Signing exists, but verification is not yet a load boundary.
   with a per-core TLS `syscall_state_t` saved/restored across tasks
   (`syscall_getfullstate`/`syscall_setfullstate`). `syscall_sethandler()` fills
   the global `syscall_funcs` table; `syscall_set_syscallset()` fills the current
-  TLS table. `openspecialset_syscall()` in `task.c` is a stub (sets the set to
-  `NULL`). The number assignments are currently inconsistent: `cs_syscall.h`
-  defines `CS_SYSCALL_NANOSLEEP = 0`, `ENDTASK = 1`, `OPENSPECIALSET = 2`, while
-  `task.c` registers `nanosleep_syscall` at index 1 and `task_end_syscall` at
-  index 7. There are no IPC, capability, or user-driver syscalls.
+  TLS table. `openspecialset_syscall()` in `task.c` exposes the default table
+  for a requested set. `cs_syscall.h` numbers now match `task.c`'s registrations
+  (nanosleep=1, task_map/updatemap/unmap=2..4, task_create/start/end=5..7,
+  openspecialset=8, debug serial write=9); the entry path loads
+  `syscall_set_table[r13]` correctly (indexed by set) before indexing the
+  handler by r12. There are still no IPC, capability, or user-driver syscalls.
 
 ### 1.4 Servers and drivers today
 

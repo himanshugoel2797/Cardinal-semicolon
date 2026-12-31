@@ -25,6 +25,12 @@ typedef struct arena_chunk {
 
 typedef struct cc cc_t;
 
+typedef struct macro {
+    char *name;
+    char *body;
+    struct macro *next;
+} macro_t;
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -36,7 +42,16 @@ typedef enum {
     TY_LONG,
     TY_PTR,
     TY_ARRAY,
+    TY_STRUCT,
+    TY_FUNC,
 } type_kind_t;
+
+typedef struct member {
+    char *name;
+    struct type *ty;
+    int offset;
+    struct member *next;
+} member_t;
 
 typedef struct type {
     type_kind_t kind;
@@ -44,12 +59,14 @@ typedef struct type {
     size_t align;
     struct type *base;
     int array_len; // -1 = incomplete
+    member_t *members;
+    int is_union;
 } type_t;
 
-static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0};
-static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0};
-static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0};
-static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0};
+static type_t ty_void_s = {TY_VOID, 0, 1, NULL, 0, NULL, 0};
+static type_t ty_char_s = {TY_CHAR, 1, 1, NULL, 0, NULL, 0};
+static type_t ty_int_s = {TY_INT, 4, 4, NULL, 0, NULL, 0};
+static type_t ty_long_s = {TY_LONG, 8, 8, NULL, 0, NULL, 0};
 
 // ---------------------------------------------------------------------------
 // Tokens
@@ -111,16 +128,22 @@ typedef enum {
     ND_ASSIGN,
     ND_CAST,
     ND_CALL,
+    ND_ICALL,
+    ND_SYSCALL,
     ND_COND,
     ND_PREINC,
     ND_PREDEC,
     ND_POSTINC,
     ND_POSTDEC,
     ND_COMMA,
+    ND_MEMBER,
+    ND_SWITCH,
+    ND_CASE,
     ND_BLOCK,
     ND_EXPR_STMT,
     ND_IF,
     ND_WHILE,
+    ND_DO_WHILE,
     ND_FOR,
     ND_RETURN,
     ND_BREAK,
@@ -153,6 +176,15 @@ struct node {
     int nargs;
 };
 
+typedef struct ginit {
+    int off;
+    int kind; // 1 const, 2 string addr, 3 string bytes
+    int size;
+    int64_t val;
+    int str_id;
+    struct ginit *next;
+} ginit_t;
+
 struct symbol {
     char *name;
     type_t *ty;
@@ -166,6 +198,8 @@ struct symbol {
     int init_kind;   // 0 none, 1 const, 2 string addr, 3 string bytes
     int64_t init_val;
     int init_str;
+    ginit_t *ginit;
+    ginit_t *ginit_tail;
     struct symbol *next;
 };
 
@@ -202,9 +236,29 @@ typedef struct dfix {
     int id;
 } dfix_t;
 
+typedef struct typedef_entry {
+    char *name;
+    type_t *ty;
+    struct typedef_entry *next;
+} typedef_entry_t;
+
+typedef struct enum_entry {
+    char *name;
+    int64_t val;
+    struct enum_entry *next;
+} enum_entry_t;
+
+typedef struct struct_tag {
+    char *name;
+    type_t *ty;
+    struct struct_tag *next;
+} struct_tag_t;
+
 struct cc {
     const char *src;
     size_t src_len;
+    char *preprocessed;
+    macro_t *macros;
 
     arena_chunk_t *arena;
 
@@ -249,6 +303,12 @@ struct cc {
     int local_offset;
     int cur_func;
     uint64_t text_base;
+
+    struct typedef_entry *typedefs;
+    struct enum_entry *enums;
+    struct struct_tag *struct_tags;
+    int switch_depth;
+    int static_counter;
 
     // codegen state
     int epilogue_label;
@@ -365,6 +425,8 @@ static type_t *decay_type(cc_t *cc, type_t *t)
     return t;
 }
 
+static member_t *find_member(type_t *ty, const char *name);
+
 static bool is_ptrish(type_t *t)
 {
     return t != NULL && (t->kind == TY_PTR || t->kind == TY_ARRAY);
@@ -380,6 +442,399 @@ static size_t align_up(size_t v, size_t a)
     if (a == 0)
         a = 1;
     return (v + a - 1) & ~(a - 1);
+}
+
+// ---------------------------------------------------------------------------
+// Minimal preprocessor: object-like #define / #undef
+// ---------------------------------------------------------------------------
+
+static int is_ident_start(int c);
+static int is_ident_char(int c);
+
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} sbuf_t;
+
+static int sb_reserve(sbuf_t *sb, size_t extra)
+{
+    if (sb->len + extra + 1 <= sb->cap)
+        return 0;
+    size_t ncap = sb->cap ? sb->cap * 2 : 256;
+    while (ncap < sb->len + extra + 1)
+        ncap *= 2;
+    char *nb = (char *)realloc(sb->buf, ncap);
+    if (nb == NULL)
+        return -1;
+    sb->buf = nb;
+    sb->cap = ncap;
+    return 0;
+}
+
+static int sb_putn(sbuf_t *sb, const char *s, size_t n)
+{
+    if (sb_reserve(sb, n) != 0)
+        return -1;
+    for (size_t i = 0; i < n; i++)
+        sb->buf[sb->len++] = s[i];
+    sb->buf[sb->len] = 0;
+    return 0;
+}
+
+static int sb_putc(sbuf_t *sb, char c)
+{
+    return sb_putn(sb, &c, 1);
+}
+
+static macro_t *find_macro(cc_t *cc, const char *name)
+{
+    for (macro_t *m = cc->macros; m != NULL; m = m->next)
+        if (strcmp(m->name, name) == 0)
+            return m;
+    return NULL;
+}
+
+static int define_macro(cc_t *cc, const char *name, const char *body, int line)
+{
+    macro_t *m = find_macro(cc, name);
+    if (m == NULL) {
+        m = (macro_t *)arena_alloc(cc, sizeof(macro_t));
+        if (m == NULL) return -1;
+        m->name = arena_strndup(cc, name, (int)strlen(name));
+        if (m->name == NULL) return -1;
+        m->next = cc->macros;
+        cc->macros = m;
+    }
+    m->body = arena_strndup(cc, body, (int)strlen(body));
+    if (m->body == NULL) return -1;
+    (void)line;
+    return 0;
+}
+
+static int undef_macro(cc_t *cc, const char *name)
+{
+    macro_t **pp = &cc->macros;
+    while (*pp != NULL) {
+        if (strcmp((*pp)->name, name) == 0) {
+            *pp = (*pp)->next;
+            return 0;
+        }
+        pp = &(*pp)->next;
+    }
+    return 0;
+}
+
+static int expand_text(cc_t *cc, sbuf_t *sb, const char *s, size_t n,
+                       int depth, int *block_comment)
+{
+    if (depth > 16) {
+        cc_error(cc, 0, "macro expansion too deep");
+        return -1;
+    }
+    size_t i = 0;
+    while (i < n) {
+        if (*block_comment) {
+            if (s[i] == '*' && i + 1 < n && s[i + 1] == '/') {
+                if (sb_putn(sb, "*/", 2) != 0) return -1;
+                i += 2;
+                *block_comment = 0;
+            } else {
+                if (sb_putc(sb, s[i]) != 0) return -1;
+                i++;
+            }
+            continue;
+        }
+        if (s[i] == '/' && i + 1 < n && s[i + 1] == '/') {
+            return sb_putn(sb, s + i, n - i);
+        }
+        if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
+            if (sb_putn(sb, "/*", 2) != 0) return -1;
+            i += 2;
+            *block_comment = 1;
+            continue;
+        }
+        if (s[i] == '"' || s[i] == '\'') {
+            char quote = s[i];
+            if (sb_putc(sb, s[i++]) != 0) return -1;
+            while (i < n) {
+                char c = s[i++];
+                if (sb_putc(sb, c) != 0) return -1;
+                if (c == '\\' && i < n) {
+                    if (sb_putc(sb, s[i++]) != 0) return -1;
+                } else if (c == quote) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (is_ident_start((unsigned char)s[i])) {
+            size_t start = i;
+            while (i < n && is_ident_char((unsigned char)s[i])) i++;
+            char name[128];
+            size_t nl = i - start;
+            if (nl > 127) nl = 127;
+            for (size_t j = 0; j < nl; j++) name[j] = s[start + j];
+            name[nl] = 0;
+            macro_t *m = find_macro(cc, name);
+            if (m != NULL) {
+                if (expand_text(cc, sb, m->body, strlen(m->body), depth + 1, block_comment) != 0)
+                    return -1;
+            } else {
+                if (sb_putn(sb, s + start, i - start) != 0) return -1;
+            }
+            continue;
+        }
+        if (sb_putc(sb, s[i]) != 0) return -1;
+        i++;
+    }
+    return 0;
+}
+
+typedef struct {
+    int parent_active;
+    int active;
+    int taken;
+} pp_cond_t;
+
+static int hex_val(int c);
+
+static int pp_parse_number(const char *s, int64_t *out)
+{
+    if (s == NULL || *s == 0)
+        return 0;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    if (*s == 0) return 0;
+    uint64_t v = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+        if (*s == 0) return 0;
+        while (*s) {
+            int d = hex_val((unsigned char)*s);
+            if (d < 0) return 0;
+            v = v * 16 + (uint64_t)d;
+            s++;
+        }
+    } else {
+        while (*s) {
+            if (*s < '0' || *s > '9') return 0;
+            v = v * 10 + (uint64_t)(*s - '0');
+            s++;
+        }
+    }
+    *out = neg ? -(int64_t)v : (int64_t)v;
+    return 1;
+}
+
+static int pp_active(pp_cond_t *stack, int sp)
+{
+    return sp == 0 ? 1 : stack[sp - 1].active;
+}
+
+static int preprocess_source(cc_t *cc)
+{
+    sbuf_t out;
+    memset(&out, 0, sizeof(out));
+    if (sb_reserve(&out, 64) != 0) {
+        cc_error(cc, 0, "out of memory");
+        return -1;
+    }
+    out.buf[0] = 0;
+
+    const char *p = cc->src;
+    const char *end = cc->src + cc->src_len;
+    int line_no = 0;
+    int block_comment = 0;
+    pp_cond_t cond_stack[32];
+    int cond_sp = 0;
+    while (p < end) {
+        line_no++;
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        const char *line_end = p;
+        bool has_nl = (p < end && *p == '\n');
+        if (has_nl) p++;
+
+        const char *q = line;
+        while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+        if (q < line_end && *q == '#' && !block_comment) {
+            q++;
+            while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+            // Conditional directives are always processed (even when inactive).
+            if (q + 5 <= line_end && strncmp(q, "ifdef", 5) == 0 &&
+                (q + 5 == line_end || q[5] == ' ' || q[5] == '\t')) {
+                q += 5;
+                while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                const char *ns = q;
+                while (q < line_end && is_ident_char((unsigned char)*q)) q++;
+                char name[128];
+                int nl = (int)(q - ns) < 127 ? (int)(q - ns) : 127;
+                for (int i = 0; i < nl; i++) name[i] = ns[i];
+                name[nl] = 0;
+                int parent = pp_active(cond_stack, cond_sp);
+                int active = parent && find_macro(cc, name) != NULL;
+                if (cond_sp < 32) {
+                    cond_stack[cond_sp].parent_active = parent;
+                    cond_stack[cond_sp].active = active;
+                    cond_stack[cond_sp].taken = active;
+                    cond_sp++;
+                }
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            if (q + 6 <= line_end && strncmp(q, "ifndef", 6) == 0 &&
+                (q + 6 == line_end || q[6] == ' ' || q[6] == '\t')) {
+                q += 6;
+                while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                const char *ns = q;
+                while (q < line_end && is_ident_char((unsigned char)*q)) q++;
+                char name[128];
+                int nl = (int)(q - ns) < 127 ? (int)(q - ns) : 127;
+                for (int i = 0; i < nl; i++) name[i] = ns[i];
+                name[nl] = 0;
+                int parent = pp_active(cond_stack, cond_sp);
+                int active = parent && find_macro(cc, name) == NULL;
+                if (cond_sp < 32) {
+                    cond_stack[cond_sp].parent_active = parent;
+                    cond_stack[cond_sp].active = active;
+                    cond_stack[cond_sp].taken = active;
+                    cond_sp++;
+                }
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            if (q + 2 <= line_end && strncmp(q, "if", 2) == 0 &&
+                (q + 2 == line_end || q[2] == ' ' || q[2] == '\t')) {
+                q += 2;
+                while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                const char *vs = q;
+                const char *ve = line_end;
+                while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r')) ve--;
+                char expr[128];
+                int el = (int)(ve - vs) < 127 ? (int)(ve - vs) : 127;
+                for (int i = 0; i < el; i++) expr[i] = vs[i];
+                expr[el] = 0;
+                int64_t val = 0;
+                macro_t *m = find_macro(cc, expr);
+                if (m != NULL) {
+                    if (!pp_parse_number(m->body, &val)) val = 1;
+                } else if (!pp_parse_number(expr, &val)) {
+                    val = 1;
+                }
+                int parent = pp_active(cond_stack, cond_sp);
+                int active = parent && (val != 0);
+                if (cond_sp < 32) {
+                    cond_stack[cond_sp].parent_active = parent;
+                    cond_stack[cond_sp].active = active;
+                    cond_stack[cond_sp].taken = active;
+                    cond_sp++;
+                }
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            if (q + 4 <= line_end && strncmp(q, "else", 4) == 0 &&
+                (q + 4 == line_end || q[4] == ' ' || q[4] == '\t')) {
+                if (cond_sp <= 0) {
+                    cc_error(cc, line_no, "#else without #if");
+                    free(out.buf);
+                    return -1;
+                }
+                pp_cond_t *top = &cond_stack[cond_sp - 1];
+                top->active = top->parent_active && !top->taken;
+                top->taken = 1;
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            if (q + 5 <= line_end && strncmp(q, "endif", 5) == 0 &&
+                (q + 5 == line_end || q[5] == ' ' || q[5] == '\t')) {
+                if (cond_sp <= 0) {
+                    cc_error(cc, line_no, "#endif without #if");
+                    free(out.buf);
+                    return -1;
+                }
+                cond_sp--;
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            if (!pp_active(cond_stack, cond_sp)) {
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            if (q + 6 <= line_end && strncmp(q, "define", 6) == 0 &&
+                (q + 6 == line_end || q[6] == ' ' || q[6] == '\t')) {
+                q += 6;
+                while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                const char *ns = q;
+                while (q < line_end && is_ident_char((unsigned char)*q)) q++;
+                if (q == ns) {
+                    cc_error(cc, line_no, "bad #define");
+                    free(out.buf);
+                    return -1;
+                }
+                char name[128];
+                int nl = (int)(q - ns) < 127 ? (int)(q - ns) : 127;
+                for (int i = 0; i < nl; i++) name[i] = ns[i];
+                name[nl] = 0;
+                while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                const char *bs = q;
+                const char *be = line_end;
+                while (be > bs && (be[-1] == ' ' || be[-1] == '\t' || be[-1] == '\r')) be--;
+                char body[256];
+                int bl = (int)(be - bs);
+                if (bl > 255) bl = 255;
+                for (int i = 0; i < bl; i++) body[i] = bs[i];
+                body[bl] = 0;
+                if (define_macro(cc, name, body, line_no) != 0) {
+                    free(out.buf);
+                    return -1;
+                }
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            if (q + 5 <= line_end && strncmp(q, "undef", 5) == 0 &&
+                (q + 5 == line_end || q[5] == ' ' || q[5] == '\t')) {
+                q += 5;
+                while (q < line_end && (*q == ' ' || *q == '\t')) q++;
+                const char *ns = q;
+                while (q < line_end && is_ident_char((unsigned char)*q)) q++;
+                char name[128];
+                int nl = (int)(q - ns) < 127 ? (int)(q - ns) : 127;
+                for (int i = 0; i < nl; i++) name[i] = ns[i];
+                name[nl] = 0;
+                undef_macro(cc, name);
+                if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+                continue;
+            }
+            cc_error(cc, line_no, "unsupported preprocessor directive");
+            free(out.buf);
+            return -1;
+        }
+        if (!pp_active(cond_stack, cond_sp)) {
+            if (has_nl && sb_putc(&out, '\n') != 0) { free(out.buf); cc_error(cc, line_no, "out of memory"); return -1; }
+            continue;
+        }
+        if (expand_text(cc, &out, line, (size_t)(line_end - line), 0, &block_comment) != 0) {
+            free(out.buf);
+            return -1;
+        }
+        if (has_nl) {
+            if (sb_putc(&out, '\n') != 0) {
+                free(out.buf);
+                cc_error(cc, line_no, "out of memory");
+                return -1;
+            }
+        }
+    }
+    if (cond_sp != 0) {
+        cc_error(cc, line_no, "unterminated #if/#ifdef");
+        free(out.buf);
+        return -1;
+    }
+    cc->preprocessed = out.buf;
+    cc->src = out.buf;
+    cc->src_len = out.len;
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -456,7 +911,7 @@ static int lex_source(cc_t *cc)
     int line = 1;
     static const char *puncts[] = {
         "<<=", ">>=", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
-        "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+        "++", "--", "->", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
         "(", ")", "{", "}", "[", "]", ";", ",", "+", "-", "*", "/", "%",
         "&", "|", "^", "~", "!", "<", ">", "=", "?", ":", ".", NULL
     };
@@ -739,32 +1194,86 @@ static node_t *new_num(cc_t *cc, int64_t v, int line)
     return n;
 }
 
+static type_t *find_typedef(cc_t *cc, const char *name)
+{
+    for (typedef_entry_t *e = cc->typedefs; e != NULL; e = e->next)
+        if (strcmp(e->name, name) == 0)
+            return e->ty;
+    return NULL;
+}
+
+static int add_typedef(cc_t *cc, const char *name, type_t *ty)
+{
+    typedef_entry_t *e = (typedef_entry_t *)arena_alloc(cc, sizeof(typedef_entry_t));
+    if (e == NULL)
+        return -1;
+    e->name = arena_strndup(cc, name, (int)strlen(name));
+    if (e->name == NULL)
+        return -1;
+    e->ty = ty;
+    e->next = cc->typedefs;
+    cc->typedefs = e;
+    return 0;
+}
+
+static bool is_typedef_token(cc_t *cc)
+{
+    token_t *t = peek(cc);
+    if (t->kind != TK_IDENT)
+        return false;
+    char name[128];
+    int n = t->len < 127 ? t->len : 127;
+    for (int i = 0; i < n; i++) name[i] = t->start[i];
+    name[n] = 0;
+    return find_typedef(cc, name) != NULL;
+}
+
 static bool is_type_start(cc_t *cc)
 {
-    return is_kw(cc, "int") || is_kw(cc, "long") || is_kw(cc, "char") || is_kw(cc, "void");
+    return is_kw(cc, "int") || is_kw(cc, "long") || is_kw(cc, "char") ||
+           is_kw(cc, "void") || is_kw(cc, "struct") || is_kw(cc, "union") ||
+           is_kw(cc, "enum") || is_kw(cc, "unsigned") || is_kw(cc, "signed") ||
+           is_kw(cc, "short") || is_kw(cc, "const") || is_kw(cc, "volatile") ||
+           is_kw(cc, "static") || is_kw(cc, "extern") || is_kw(cc, "register") ||
+           is_typedef_token(cc);
+}
+
+static type_t *parse_base_type(cc_t *cc);
+static type_t *parse_record_type(cc_t *cc, bool is_union);
+static type_t *parse_enum_type(cc_t *cc);
+static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name_cap, int line);
+
+static void skip_type_qualifiers(cc_t *cc)
+{
+    while (is_kw(cc, "const") || is_kw(cc, "volatile") || is_kw(cc, "static") ||
+           is_kw(cc, "extern") || is_kw(cc, "register") || is_kw(cc, "inline"))
+        advance(cc);
 }
 
 static type_t *parse_type(cc_t *cc)
 {
-    type_t *t = NULL;
-    if (consume_kw(cc, "int")) t = &ty_int_s;
-    else if (consume_kw(cc, "long")) t = &ty_long_s;
-    else if (consume_kw(cc, "char")) t = &ty_char_s;
-    else if (consume_kw(cc, "void")) t = &ty_void_s;
-    else {
-        cc_error(cc, peek(cc)->line, "expected type");
+    skip_type_qualifiers(cc);
+    type_t *t = parse_base_type(cc);
+    if (t == NULL)
         return NULL;
-    }
-    while (consume_punct(cc, "*"))
+    for (;;) {
+        skip_type_qualifiers(cc);
+        if (!consume_punct(cc, "*"))
+            break;
         t = ptr_to(cc, t);
+    }
     return t;
 }
 
 static type_t *parse_stars(cc_t *cc, type_t *base)
 {
     type_t *t = base;
-    while (consume_punct(cc, "*"))
+    for (;;) {
+        skip_type_qualifiers(cc);
+        if (!consume_punct(cc, "*"))
+            break;
         t = ptr_to(cc, t);
+    }
     return t;
 }
 
@@ -891,12 +1400,20 @@ static symbol_t *add_global(cc_t *cc, const char *name, type_t *ty, bool is_func
     return sym;
 }
 
-static symbol_t *find_or_create_func(cc_t *cc, const char *name, int line)
+static symbol_t *find_func_symbol(cc_t *cc, const char *name)
 {
     for (int i = 0; i < cc->nfuncs; i++) {
         if (strcmp(cc->funcs[i].sym->name, name) == 0)
             return cc->funcs[i].sym;
     }
+    return NULL;
+}
+
+static symbol_t *find_or_create_func(cc_t *cc, const char *name, int line)
+{
+    symbol_t *s = find_func_symbol(cc, name);
+    if (s != NULL)
+        return s;
     return add_global(cc, name, &ty_long_s, true, line);
 }
 
@@ -992,6 +1509,8 @@ static bool is_lvalue(node_t *n)
         return n->ty != NULL && n->ty->kind != TY_ARRAY;
     if (n->kind == ND_DEREF)
         return n->ty != NULL && n->ty->kind != TY_VOID;
+    if (n->kind == ND_MEMBER)
+        return n->ty != NULL && n->ty->kind != TY_ARRAY;
     return false;
 }
 
@@ -1067,14 +1586,101 @@ static node_t *parse_primary(cc_t *cc)
         name[nlen] = 0;
         advance(cc);
 
-        if (consume_punct(cc, "(")) {
-            symbol_t *fsym = find_or_create_func(cc, name, line);
-            if (fsym == NULL) return NULL;
-            node_t *n = new_node(cc, ND_CALL, line);
+        if (strcmp(name, "__syscall") == 0 && consume_punct(cc, "(")) {
+            node_t *n = new_node(cc, ND_SYSCALL, line);
             if (n == NULL) return NULL;
-            n->sym = fsym;
-            n->ty = fsym->ty ? fsym->ty : &ty_long_s;
+            node_t *args[6];
+            int nargs = 0;
+            if (!consume_punct(cc, ")")) {
+                for (;;) {
+                    node_t *a = parse_assign(cc);
+                    if (a == NULL) return NULL;
+                    if (nargs >= 6) {
+                        cc_error(cc, line, "too many __syscall arguments (max 6)");
+                        return NULL;
+                    }
+                    args[nargs++] = a;
+                    if (consume_punct(cc, ")"))
+                        break;
+                    if (!expect_punct(cc, ","))
+                        return NULL;
+                }
+            }
+            if (nargs == 0) {
+                cc_error(cc, line, "__syscall needs a syscall number");
+                return NULL;
+            }
+            n->args = (node_t **)arena_alloc(cc, (size_t)nargs * sizeof(node_t *));
+            if (n->args == NULL) return NULL;
+            for (int i = 0; i < nargs; i++)
+                n->args[i] = args[i];
+            n->nargs = nargs;
+            n->ty = &ty_long_s;
+            return n;
+        }
 
+        symbol_t *sym = find_local(cc, name);
+        if (sym == NULL) {
+            for (enum_entry_t *e = cc->enums; e != NULL; e = e->next) {
+                if (strcmp(e->name, name) == 0)
+                    return new_num(cc, e->val, line);
+            }
+            sym = find_global(cc, name);
+            if (sym == NULL) {
+                sym = find_func_symbol(cc, name);
+                if (sym == NULL) {
+                    if (is_punct(cc, "("))
+                        sym = find_or_create_func(cc, name, line);
+                    else
+                        sym = find_or_create_global(cc, name, line);
+                }
+            }
+        }
+        if (sym == NULL) return NULL;
+        node_t *n = new_node(cc, ND_VAR, line);
+        if (n == NULL) return NULL;
+        n->sym = sym;
+        if (sym->is_func) {
+            type_t *ft = new_type(cc, TY_FUNC, 1, 1, sym->ty ? sym->ty : &ty_long_s, 0);
+            if (ft == NULL) return NULL;
+            n->ty = ptr_to(cc, ft);
+        } else {
+            n->ty = sym->ty;
+        }
+        return n;
+    }
+
+    cc_error(cc, line, "expected expression");
+    return NULL;
+}
+
+static node_t *parse_postfix(cc_t *cc)
+{
+    node_t *e = parse_primary(cc);
+    if (e == NULL)
+        return NULL;
+    for (;;) {
+        if (is_punct(cc, "(")) {
+            int line = peek(cc)->line;
+            advance(cc);
+            node_t *n;
+            if (e->kind == ND_VAR && e->sym != NULL && e->sym->is_func) {
+                n = new_node(cc, ND_CALL, line);
+                if (n == NULL) return NULL;
+                n->sym = e->sym;
+                n->ty = e->sym->ty ? e->sym->ty : &ty_long_s;
+            } else {
+                type_t *ct = e->ty;
+                if (ct == NULL || ct->kind != TY_PTR || ct->base == NULL ||
+                    ct->base->kind != TY_FUNC) {
+                    cc_error(cc, line, "called object is not a function");
+                    return NULL;
+                }
+                n = new_node(cc, ND_ICALL, line);
+                if (n == NULL) return NULL;
+                n->lhs = e;
+                n->ty = ct->base->base ? ct->base->base : &ty_long_s;
+            }
             node_t *args[6];
             int nargs = 0;
             if (!consume_punct(cc, ")")) {
@@ -1099,31 +1705,8 @@ static node_t *parse_primary(cc_t *cc)
                     n->args[i] = args[i];
             }
             n->nargs = nargs;
-            return n;
-        }
-
-        symbol_t *sym = lookup_symbol(cc, name);
-        if (sym == NULL)
-            sym = find_or_create_global(cc, name, line);
-        if (sym == NULL) return NULL;
-        node_t *n = new_node(cc, ND_VAR, line);
-        if (n == NULL) return NULL;
-        n->sym = sym;
-        n->ty = sym->ty;
-        return n;
-    }
-
-    cc_error(cc, line, "expected expression");
-    return NULL;
-}
-
-static node_t *parse_postfix(cc_t *cc)
-{
-    node_t *e = parse_primary(cc);
-    if (e == NULL)
-        return NULL;
-    for (;;) {
-        if (is_punct(cc, "[")) {
+            e = n;
+        } else if (is_punct(cc, "[")) {
             int line = peek(cc)->line;
             advance(cc);
             node_t *idx = parse_expr(cc);
@@ -1141,11 +1724,53 @@ static node_t *parse_postfix(cc_t *cc)
             d->lhs = add;
             d->ty = base;
             e = d;
+        } else if (is_punct(cc, ".") || is_punct(cc, "->")) {
+            bool arrow = is_punct(cc, "->");
+            int line = peek(cc)->line;
+            advance(cc);
+            token_t *mt = peek(cc);
+            if (mt->kind != TK_IDENT) {
+                cc_error(cc, line, "expected member name");
+                return NULL;
+            }
+            char mname[128];
+            int mn = mt->len < 127 ? mt->len : 127;
+            for (int i = 0; i < mn; i++) mname[i] = mt->start[i];
+            mname[mn] = 0;
+            advance(cc);
+            node_t *base = e;
+            if (arrow) {
+                if (!is_ptrish(base->ty)) {
+                    cc_error(cc, line, "-> requires a pointer to struct");
+                    return NULL;
+                }
+                type_t *bt = decay_type(cc, base->ty)->base;
+                node_t *d = new_node(cc, ND_DEREF, line);
+                if (d == NULL) return NULL;
+                d->lhs = base;
+                d->ty = bt;
+                base = d;
+            }
+            if (base->ty == NULL || base->ty->kind != TY_STRUCT) {
+                cc_error(cc, line, "member access on non-struct");
+                return NULL;
+            }
+            member_t *m = find_member(base->ty, mname);
+            if (m == NULL) {
+                cc_error(cc, line, "unknown struct member");
+                return NULL;
+            }
+            node_t *mem = new_node(cc, ND_MEMBER, line);
+            if (mem == NULL) return NULL;
+            mem->lhs = base;
+            mem->ty = m->ty;
+            mem->ival = m->offset;
+            e = mem;
         } else if (is_punct(cc, "++") || is_punct(cc, "--")) {
             bool inc = is_punct(cc, "++");
             int line = peek(cc)->line;
             advance(cc);
-            if (!is_lvalue(e)) {
+            if (!is_lvalue(e) || (e->ty && e->ty->kind == TY_STRUCT)) {
                 cc_error(cc, line, "operand of ++/-- is not an lvalue");
                 return NULL;
             }
@@ -1219,7 +1844,7 @@ static node_t *parse_unary(cc_t *cc)
         advance(cc);
         node_t *op = parse_unary(cc);
         if (op == NULL) return NULL;
-        if (!is_lvalue(op)) {
+        if (!is_lvalue(op) || (op->ty && op->ty->kind == TY_STRUCT)) {
             cc_error(cc, line, "operand of ++/-- is not an lvalue");
             return NULL;
         }
@@ -1446,6 +2071,12 @@ static node_t *parse_assign(cc_t *cc)
     }
     node_t *r = parse_assign(cc);
     if (r == NULL) return NULL;
+    if (l->ty && l->ty->kind == TY_STRUCT) {
+        if (op != OP_NONE || r->ty == NULL || r->ty->kind != TY_STRUCT || !is_lvalue(r)) {
+            cc_error(cc, line, "invalid struct assignment");
+            return NULL;
+        }
+    }
     node_t *n = new_node(cc, ND_ASSIGN, line);
     if (n == NULL) return NULL;
     n->lhs = l;
@@ -1479,10 +2110,38 @@ static node_t *parse_expr(cc_t *cc)
 
 static type_t *parse_base_type(cc_t *cc)
 {
-    if (consume_kw(cc, "int")) return &ty_int_s;
-    if (consume_kw(cc, "long")) return &ty_long_s;
+    skip_type_qualifiers(cc);
+    if (consume_kw(cc, "struct")) return parse_record_type(cc, false);
+    if (consume_kw(cc, "union")) return parse_record_type(cc, true);
+    if (consume_kw(cc, "enum")) return parse_enum_type(cc);
+
+    bool is_unsigned = false, is_signed = false, is_short = false;
+    for (;;) {
+        if (consume_kw(cc, "unsigned")) { is_unsigned = true; continue; }
+        if (consume_kw(cc, "signed")) { is_signed = true; continue; }
+        if (consume_kw(cc, "short")) { is_short = true; continue; }
+        break;
+    }
+    (void)is_unsigned; (void)is_signed;
+    if (consume_kw(cc, "int")) return is_short ? &ty_int_s : &ty_int_s;
+    if (consume_kw(cc, "long")) { (void)consume_kw(cc, "long"); return &ty_long_s; }
     if (consume_kw(cc, "char")) return &ty_char_s;
     if (consume_kw(cc, "void")) return &ty_void_s;
+    if (is_unsigned || is_signed || is_short)
+        return is_short ? &ty_int_s : &ty_int_s;
+
+    token_t *t = peek(cc);
+    if (t->kind == TK_IDENT) {
+        char name[128];
+        int n = t->len < 127 ? t->len : 127;
+        for (int i = 0; i < n; i++) name[i] = t->start[i];
+        name[n] = 0;
+        type_t *td = find_typedef(cc, name);
+        if (td != NULL) {
+            advance(cc);
+            return td;
+        }
+    }
     cc_error(cc, peek(cc)->line, "expected type");
     return NULL;
 }
@@ -1490,6 +2149,47 @@ static type_t *parse_base_type(cc_t *cc)
 // Parse: IDENT ( '[' [NUM] ']' )?
 static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name_cap, int line)
 {
+    if (is_punct(cc, "(")) {
+        advance(cc);
+        int stars = 0;
+        while (consume_punct(cc, "*"))
+            stars++;
+        if (stars == 0) {
+            cc_error(cc, line, "unsupported parenthesized declarator");
+            return NULL;
+        }
+        token_t *nt = peek(cc);
+        if (nt->kind != TK_IDENT) {
+            cc_error(cc, line, "expected function pointer name");
+            return NULL;
+        }
+        int nlen = nt->len < (name_cap - 1) ? nt->len : (name_cap - 1);
+        for (int i = 0; i < nlen; i++)
+            name_out[i] = nt->start[i];
+        name_out[nlen] = 0;
+        advance(cc);
+        if (!expect_punct(cc, ")"))
+            return NULL;
+        if (!expect_punct(cc, "("))
+            return NULL;
+        int depth = 1;
+        while (depth > 0 && peek(cc)->kind != TK_EOF) {
+            if (is_punct(cc, "(")) { depth++; advance(cc); }
+            else if (is_punct(cc, ")")) { depth--; advance(cc); }
+            else advance(cc);
+        }
+        if (depth != 0) {
+            cc_error(cc, line, "unterminated function pointer params");
+            return NULL;
+        }
+        type_t *ft = new_type(cc, TY_FUNC, 1, 1, base, 0);
+        if (ft == NULL) return NULL;
+        type_t *ty = ptr_to(cc, ft);
+        for (int i = 1; i < stars; i++)
+            ty = ptr_to(cc, ty);
+        return ty;
+    }
+
     token_t *t = peek(cc);
     if (t->kind != TK_IDENT) {
         cc_error(cc, line, "expected identifier");
@@ -1502,7 +2202,9 @@ static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name
     advance(cc);
 
     type_t *ty = base;
-    if (consume_punct(cc, "[")) {
+    int dims[4];
+    int ndims = 0;
+    while (consume_punct(cc, "[")) {
         int len = -1;
         if (!consume_punct(cc, "]")) {
             token_t *nt = peek(cc);
@@ -1519,19 +2221,343 @@ static type_t *parse_declarator(cc_t *cc, type_t *base, char *name_out, int name
             if (!expect_punct(cc, "]"))
                 return NULL;
         }
-        ty = array_of(cc, base, len);
+        if (ndims >= 4) {
+            cc_error(cc, line, "too many array dimensions");
+            return NULL;
+        }
+        dims[ndims++] = len;
     }
+    for (int i = ndims - 1; i >= 0; i--)
+        ty = array_of(cc, ty, dims[i]);
     return ty;
+}
+
+static bool eval_const(node_t *n, int64_t *out);
+
+static member_t *find_member(type_t *ty, const char *name)
+{
+    if (ty == NULL || ty->kind != TY_STRUCT)
+        return NULL;
+    for (member_t *m = ty->members; m != NULL; m = m->next)
+        if (strcmp(m->name, name) == 0)
+            return m;
+    return NULL;
+}
+
+static type_t *find_struct_tag(cc_t *cc, const char *name)
+{
+    for (struct_tag_t *t = cc->struct_tags; t != NULL; t = t->next)
+        if (strcmp(t->name, name) == 0)
+            return t->ty;
+    return NULL;
+}
+
+static type_t *parse_record_type(cc_t *cc, bool is_union)
+{
+    int line = peek(cc)->line;
+    char tag[128];
+    tag[0] = 0;
+    if (peek(cc)->kind == TK_IDENT) {
+        token_t *t = peek(cc);
+        int n = t->len < 127 ? t->len : 127;
+        for (int i = 0; i < n; i++) tag[i] = t->start[i];
+        tag[n] = 0;
+        advance(cc);
+    }
+    if (!is_punct(cc, "{")) {
+        if (tag[0] == 0) {
+            cc_error(cc, line, "expected struct tag or body");
+            return NULL;
+        }
+        type_t *ty = find_struct_tag(cc, tag);
+        if (ty == NULL) {
+            cc_error(cc, line, "unknown struct/union tag");
+            return NULL;
+        }
+        return ty;
+    }
+    advance(cc); // {
+
+    type_t *ty = NULL;
+    if (tag[0] != 0) {
+        type_t *existing = find_struct_tag(cc, tag);
+        if (existing != NULL) {
+            ty = existing;
+        } else {
+            ty = new_type(cc, TY_STRUCT, 0, 1, NULL, 0);
+            if (ty == NULL) return NULL;
+            struct_tag_t *st = (struct_tag_t *)arena_alloc(cc, sizeof(struct_tag_t));
+            if (st == NULL) return NULL;
+            st->name = arena_strndup(cc, tag, (int)strlen(tag));
+            st->ty = ty;
+            st->next = cc->struct_tags;
+            cc->struct_tags = st;
+        }
+    } else {
+        ty = new_type(cc, TY_STRUCT, 0, 1, NULL, 0);
+        if (ty == NULL) return NULL;
+    }
+    ty->is_union = is_union ? 1 : 0;
+    member_t *head = NULL, *tail = NULL;
+    size_t cur_off = 0, max_align = 1, max_size = 0;
+
+    while (!is_punct(cc, "}") && peek(cc)->kind != TK_EOF) {
+        type_t *base0 = parse_base_type(cc);
+        if (cc->err) return NULL;
+        for (;;) {
+            type_t *mt = parse_stars(cc, base0);
+            char mname[128];
+            mt = parse_declarator(cc, mt, mname, sizeof(mname), peek(cc)->line);
+            if (mt == NULL) return NULL;
+            if (mt->kind == TY_VOID || (mt->kind == TY_ARRAY && mt->array_len < 0)) {
+                cc_error(cc, line, "invalid struct member type");
+                return NULL;
+            }
+            member_t *m = (member_t *)arena_alloc(cc, sizeof(member_t));
+            if (m == NULL) return NULL;
+            m->name = arena_strndup(cc, mname, (int)strlen(mname));
+            m->ty = mt;
+            if (is_union) {
+                m->offset = 0;
+                if (mt->size > max_size) max_size = mt->size;
+            } else {
+                cur_off = align_up(cur_off, mt->align);
+                m->offset = (int)cur_off;
+                cur_off += mt->size;
+            }
+            if (mt->align > max_align) max_align = mt->align;
+            if (head == NULL) head = m; else tail->next = m;
+            tail = m;
+            if (consume_punct(cc, ","))
+                continue;
+            if (!expect_punct(cc, ";"))
+                return NULL;
+            break;
+        }
+    }
+    if (!expect_punct(cc, "}"))
+        return NULL;
+    ty->members = head;
+    ty->align = max_align;
+    ty->size = is_union ? max_size : align_up(cur_off, max_align);
+
+    return ty;
+}
+
+static type_t *parse_enum_type(cc_t *cc)
+{
+    int line = peek(cc)->line;
+    if (peek(cc)->kind == TK_IDENT)
+        advance(cc); // optional tag
+    if (!is_punct(cc, "{"))
+        return &ty_int_s;
+    advance(cc);
+    int64_t next_val = 0;
+    while (!is_punct(cc, "}") && peek(cc)->kind != TK_EOF) {
+        token_t *nt = peek(cc);
+        if (nt->kind != TK_IDENT) {
+            cc_error(cc, line, "expected enumerator name");
+            return NULL;
+        }
+        char name[128];
+        int n = nt->len < 127 ? nt->len : 127;
+        for (int i = 0; i < n; i++) name[i] = nt->start[i];
+        name[n] = 0;
+        advance(cc);
+        if (consume_punct(cc, "=")) {
+            node_t *e = parse_assign(cc);
+            if (e == NULL) return NULL;
+            if (!eval_const(e, &next_val)) {
+                cc_error(cc, line, "enum value must be constant");
+                return NULL;
+            }
+        }
+        enum_entry_t *en = (enum_entry_t *)arena_alloc(cc, sizeof(enum_entry_t));
+        if (en == NULL) return NULL;
+        en->name = arena_strndup(cc, name, (int)strlen(name));
+        en->val = next_val++;
+        en->next = cc->enums;
+        cc->enums = en;
+        if (consume_punct(cc, ","))
+            continue;
+        break;
+    }
+    if (!expect_punct(cc, "}"))
+        return NULL;
+    return &ty_int_s;
 }
 
 static node_t *parse_stmt(cc_t *cc);
 static node_t *parse_block(cc_t *cc);
 
+static int add_ginit(cc_t *cc, symbol_t *sym, int off, int kind, int size,
+                     int64_t val, int str_id)
+{
+    ginit_t *e = (ginit_t *)arena_alloc(cc, sizeof(ginit_t));
+    if (e == NULL)
+        return -1;
+    e->off = off;
+    e->kind = kind;
+    e->size = size;
+    e->val = val;
+    e->str_id = str_id;
+    e->next = NULL;
+    if (sym->ginit_tail != NULL)
+        sym->ginit_tail->next = e;
+    else
+        sym->ginit = e;
+    sym->ginit_tail = e;
+    return 0;
+}
+
+static void append_stmt(node_t **head, node_t **tail, node_t *st)
+{
+    if (*head == NULL) *head = st; else (*tail)->next = st;
+    *tail = st;
+}
+
+static int parse_local_init_rec(cc_t *cc, type_t *ty, node_t *base, int line,
+                                node_t **head, node_t **tail);
+static int parse_global_init_rec(cc_t *cc, symbol_t *sym, type_t *ty, int base_off, int line);
+static void parse_global_initializer(cc_t *cc, symbol_t *sym, node_t *init, int line);
+
+static int parse_local_string_assign(cc_t *cc, type_t *ty, node_t *base, int str_id,
+                                     int line, node_t **head, node_t **tail)
+{
+    int slen = cc->strings[str_id].len;
+    for (int i = 0; i <= slen && i < ty->array_len; i++) {
+        int ch = (i < slen) ? (unsigned char)cc->strings[str_id].data[i] : 0;
+        node_t *idx = new_num(cc, i, line);
+        node_t *add = new_binary(cc, ND_ADD, base, idx, line);
+        if (add == NULL) return -1;
+        node_t *d = new_node(cc, ND_DEREF, line);
+        if (d == NULL) return -1;
+        d->lhs = add;
+        d->ty = &ty_char_s;
+        node_t *rhs = new_num(cc, ch, line);
+        node_t *as = new_node(cc, ND_ASSIGN, line);
+        if (as == NULL) return -1;
+        as->lhs = d;
+        as->rhs = rhs;
+        as->op = OP_NONE;
+        as->ty = &ty_char_s;
+        node_t *st = new_node(cc, ND_EXPR_STMT, line);
+        if (st == NULL) return -1;
+        st->lhs = as;
+        append_stmt(head, tail, st);
+    }
+    return 0;
+}
+
+static int parse_local_init_rec(cc_t *cc, type_t *ty, node_t *base, int line,
+                                node_t **head, node_t **tail)
+{
+    if (consume_punct(cc, "{")) {
+        if (ty->kind == TY_ARRAY) {
+            if (ty->array_len < 0) {
+                cc_error(cc, line, "incomplete array initializer");
+                return -1;
+            }
+            int i = 0;
+            while (i < ty->array_len && !is_punct(cc, "}")) {
+                node_t *idx = new_num(cc, i, line);
+                node_t *add = new_binary(cc, ND_ADD, base, idx, line);
+                if (add == NULL) return -1;
+                node_t *d = new_node(cc, ND_DEREF, line);
+                if (d == NULL) return -1;
+                d->lhs = add;
+                d->ty = ty->base;
+                if (parse_local_init_rec(cc, ty->base, d, line, head, tail) != 0)
+                    return -1;
+                i++;
+                if (consume_punct(cc, ","))
+                    continue;
+                break;
+            }
+            (void)consume_punct(cc, ",");
+            if (!expect_punct(cc, "}"))
+                return -1;
+            return 0;
+        }
+        if (ty->kind == TY_STRUCT) {
+            member_t *m = ty->members;
+            while (m != NULL && !is_punct(cc, "}")) {
+                node_t *mem = new_node(cc, ND_MEMBER, line);
+                if (mem == NULL) return -1;
+                mem->lhs = base;
+                mem->ty = m->ty;
+                mem->ival = m->offset;
+                if (parse_local_init_rec(cc, m->ty, mem, line, head, tail) != 0)
+                    return -1;
+                m = m->next;
+                if (consume_punct(cc, ","))
+                    continue;
+                break;
+            }
+            (void)consume_punct(cc, ",");
+            if (!expect_punct(cc, "}"))
+                return -1;
+            return 0;
+        }
+        node_t *expr = parse_assign(cc);
+        if (expr == NULL) return -1;
+        node_t *as = new_node(cc, ND_ASSIGN, line);
+        if (as == NULL) return -1;
+        as->lhs = base;
+        as->rhs = expr;
+        as->op = OP_NONE;
+        as->ty = ty;
+        node_t *st = new_node(cc, ND_EXPR_STMT, line);
+        if (st == NULL) return -1;
+        st->lhs = as;
+        append_stmt(head, tail, st);
+        (void)consume_punct(cc, ",");
+        if (!expect_punct(cc, "}"))
+            return -1;
+        return 0;
+    }
+
+    node_t *expr = parse_assign(cc);
+    if (expr == NULL) return -1;
+    if (ty->kind == TY_ARRAY && ty->base->kind == TY_CHAR && expr->kind == ND_STR) {
+        if (ty->array_len < 0) {
+            cc_error(cc, line, "incomplete array initializer");
+            return -1;
+        }
+        return parse_local_string_assign(cc, ty, base, expr->str_id, line, head, tail);
+    }
+    if (ty->kind == TY_ARRAY || ty->kind == TY_STRUCT) {
+        cc_error(cc, line, "aggregate initializer needs braces");
+        return -1;
+    }
+    node_t *as = new_node(cc, ND_ASSIGN, line);
+    if (as == NULL) return -1;
+    as->lhs = base;
+    as->rhs = expr;
+    as->op = OP_NONE;
+    as->ty = ty;
+    node_t *st = new_node(cc, ND_EXPR_STMT, line);
+    if (st == NULL) return -1;
+    st->lhs = as;
+    append_stmt(head, tail, st);
+    return 0;
+}
+
 static node_t *parse_decl_stmt(cc_t *cc)
 {
     int line = peek(cc)->line;
+    bool is_typedef = consume_kw(cc, "typedef");
+    bool is_static = false;
+    while (is_kw(cc, "static")) {
+        is_static = true;
+        advance(cc);
+    }
     type_t *base0 = parse_base_type(cc);
     if (cc->err) return NULL;
+    if (is_punct(cc, ";")) {
+        advance(cc);
+        return new_node(cc, ND_NULL_STMT, line);
+    }
 
     node_t *head = NULL;
     node_t *tail = NULL;
@@ -1542,10 +2568,24 @@ static node_t *parse_decl_stmt(cc_t *cc)
         type_t *ty = parse_declarator(cc, t, name, sizeof(name), peek(cc)->line);
         if (ty == NULL) return NULL;
 
+        if (is_typedef) {
+            if (add_typedef(cc, name, ty) != 0) return NULL;
+            if (consume_punct(cc, ","))
+                continue;
+            if (!expect_punct(cc, ";"))
+                return NULL;
+            break;
+        }
+
         node_t *init = NULL;
+        bool list_init = false;
         if (consume_punct(cc, "=")) {
-            init = parse_assign(cc);
-            if (init == NULL) return NULL;
+            if (is_punct(cc, "{")) {
+                list_init = true;
+            } else {
+                init = parse_assign(cc);
+                if (init == NULL) return NULL;
+            }
         }
 
         if (ty->kind == TY_ARRAY && ty->array_len < 0) {
@@ -1559,10 +2599,76 @@ static node_t *parse_decl_stmt(cc_t *cc)
             }
         }
 
+        if (is_static) {
+            char uname[160];
+            int ul = 0;
+            const char *prefix = "static_";
+            while (prefix[ul] != 0) { uname[ul] = prefix[ul]; ul++; }
+            char num[16];
+            int v = cc->static_counter++;
+            int nl = 0;
+            if (v == 0) num[nl++] = '0';
+            else {
+                char rev[16];
+                int rl = 0;
+                while (v > 0 && rl < 15) { rev[rl++] = (char)('0' + v % 10); v /= 10; }
+                while (rl > 0) num[nl++] = rev[--rl];
+            }
+            for (int i = 0; i < nl && ul < 150; i++) uname[ul++] = num[i];
+            if (ul < 150) uname[ul++] = '_';
+            for (int i = 0; name[i] != 0 && ul < 159; i++) uname[ul++] = name[i];
+            uname[ul] = 0;
+
+            symbol_t *gsym = add_global(cc, uname, ty, false, line);
+            if (gsym == NULL) return NULL;
+            gsym->ty = ty;
+            gsym->is_func = false;
+            gsym->defined = true;
+            if (list_init) {
+                if (parse_global_init_rec(cc, gsym, ty, 0, line) != 0)
+                    return NULL;
+            } else {
+                parse_global_initializer(cc, gsym, init, line);
+                if (cc->err) return NULL;
+            }
+
+            symbol_t *alias = (symbol_t *)arena_alloc(cc, sizeof(symbol_t));
+            if (alias == NULL) return NULL;
+            alias->name = arena_strndup(cc, name, (int)strlen(name));
+            if (alias->name == NULL) return NULL;
+            alias->ty = ty;
+            alias->is_local = false;
+            alias->is_func = false;
+            alias->gid = gsym->gid;
+            alias->fid = -1;
+            alias->next = cc->scope ? cc->scope->syms : NULL;
+            if (cc->scope != NULL)
+                cc->scope->syms = alias;
+
+            if (consume_punct(cc, ","))
+                continue;
+            if (!expect_punct(cc, ";"))
+                return NULL;
+            break;
+        }
+
         symbol_t *sym = declare_local(cc, name, ty, line);
         if (sym == NULL) return NULL;
 
-        if (init != NULL && init->kind == ND_STR && ty->kind == TY_ARRAY &&
+        if (list_init) {
+            node_t *vd = new_node(cc, ND_VARDECL, line);
+            if (vd == NULL) return NULL;
+            vd->sym = sym;
+            vd->ty = ty;
+            vd->lhs = NULL;
+            append_stmt(&head, &tail, vd);
+            node_t *base = new_node(cc, ND_VAR, line);
+            if (base == NULL) return NULL;
+            base->sym = sym;
+            base->ty = ty;
+            if (parse_local_init_rec(cc, ty, base, line, &head, &tail) != 0)
+                return NULL;
+        } else if (init != NULL && init->kind == ND_STR && ty->kind == TY_ARRAY &&
             ty->base->kind == TY_CHAR) {
             // Emit zero-init of the array then element assignments.
             node_t *vd = new_node(cc, ND_VARDECL, line);
@@ -1651,8 +2757,59 @@ static node_t *parse_stmt(cc_t *cc)
     if (is_punct(cc, "{"))
         return parse_block(cc);
 
-    if (is_type_start(cc))
+    if (is_kw(cc, "typedef") || is_type_start(cc))
         return parse_decl_stmt(cc);
+
+    if (consume_kw(cc, "switch")) {
+        if (!expect_punct(cc, "(")) return NULL;
+        node_t *c = parse_expr(cc);
+        if (c == NULL) return NULL;
+        if (!expect_punct(cc, ")")) return NULL;
+        cc->switch_depth++;
+        node_t *b = parse_stmt(cc);
+        cc->switch_depth--;
+        if (b == NULL) return NULL;
+        node_t *n = new_node(cc, ND_SWITCH, line);
+        n->cond = c;
+        n->body = b;
+        return n;
+    }
+
+    if (consume_kw(cc, "case")) {
+        if (cc->switch_depth <= 0) {
+            cc_error(cc, line, "case outside switch");
+            return NULL;
+        }
+        node_t *e = parse_cond(cc);
+        if (e == NULL) return NULL;
+        int64_t v = 0;
+        if (!eval_const(e, &v)) {
+            cc_error(cc, line, "case value must be constant");
+            return NULL;
+        }
+        if (!expect_punct(cc, ":")) return NULL;
+        node_t *st = parse_stmt(cc);
+        if (st == NULL) return NULL;
+        node_t *n = new_node(cc, ND_CASE, line);
+        n->ival = v;
+        n->str_id = 0;
+        n->lhs = st;
+        return n;
+    }
+
+    if (consume_kw(cc, "default")) {
+        if (cc->switch_depth <= 0) {
+            cc_error(cc, line, "default outside switch");
+            return NULL;
+        }
+        if (!expect_punct(cc, ":")) return NULL;
+        node_t *st = parse_stmt(cc);
+        if (st == NULL) return NULL;
+        node_t *n = new_node(cc, ND_CASE, line);
+        n->str_id = 1;
+        n->lhs = st;
+        return n;
+    }
 
     if (consume_kw(cc, "if")) {
         if (!expect_punct(cc, "(")) return NULL;
@@ -1683,6 +2840,24 @@ static node_t *parse_stmt(cc_t *cc)
         node_t *n = new_node(cc, ND_WHILE, line);
         n->cond = c;
         n->body = b;
+        return n;
+    }
+
+    if (consume_kw(cc, "do")) {
+        node_t *b = parse_stmt(cc);
+        if (b == NULL) return NULL;
+        if (!consume_kw(cc, "while")) {
+            cc_error(cc, line, "expected while after do body");
+            return NULL;
+        }
+        if (!expect_punct(cc, "(")) return NULL;
+        node_t *c = parse_expr(cc);
+        if (c == NULL) return NULL;
+        if (!expect_punct(cc, ")")) return NULL;
+        if (!expect_punct(cc, ";")) return NULL;
+        node_t *n = new_node(cc, ND_DO_WHILE, line);
+        n->body = b;
+        n->cond = c;
         return n;
     }
 
@@ -1815,10 +2990,99 @@ static bool eval_const(node_t *n, int64_t *out)
     return false;
 }
 
+static int parse_global_init_leaf(cc_t *cc, symbol_t *sym, type_t *ty, int off,
+                                  node_t *expr, int line)
+{
+    if (expr == NULL) return -1;
+    if (expr->kind == ND_STR) {
+        int id = expr->str_id;
+        if (ty->kind == TY_PTR) {
+            return add_ginit(cc, sym, off, 2, 8, 0, id);
+        }
+        if (ty->kind == TY_ARRAY && ty->base->kind == TY_CHAR) {
+            if (ty->array_len < 0) {
+                int slen = cc->strings[id].len;
+                ty->array_len = slen + 1;
+                ty->size = (size_t)(slen + 1);
+            }
+            int sz = (int)ty->size;
+            return add_ginit(cc, sym, off, 3, sz, 0, id);
+        }
+        cc_error(cc, line, "invalid string initializer");
+        return -1;
+    }
+    if (ty->kind == TY_ARRAY || ty->kind == TY_STRUCT) {
+        cc_error(cc, line, "aggregate initializer needs braces");
+        return -1;
+    }
+    int64_t v = 0;
+    if (!eval_const(expr, &v)) {
+        cc_error(cc, line, "global initializer is not constant");
+        return -1;
+    }
+    return add_ginit(cc, sym, off, 1, (int)ty->size, v, 0);
+}
+
+static int parse_global_init_rec(cc_t *cc, symbol_t *sym, type_t *ty, int base_off, int line)
+{
+    if (consume_punct(cc, "{")) {
+        if (ty->kind == TY_ARRAY) {
+            if (ty->array_len < 0) {
+                cc_error(cc, line, "incomplete global array initializer");
+                return -1;
+            }
+            int i = 0;
+            while (i < ty->array_len && !is_punct(cc, "}")) {
+                if (parse_global_init_rec(cc, sym, ty->base,
+                                          base_off + i * (int)ty->base->size, line) != 0)
+                    return -1;
+                i++;
+                if (consume_punct(cc, ","))
+                    continue;
+                break;
+            }
+            (void)consume_punct(cc, ",");
+            if (!expect_punct(cc, "}"))
+                return -1;
+            return 0;
+        }
+        if (ty->kind == TY_STRUCT) {
+            member_t *m = ty->members;
+            while (m != NULL && !is_punct(cc, "}")) {
+                if (parse_global_init_rec(cc, sym, m->ty, base_off + m->offset, line) != 0)
+                    return -1;
+                m = m->next;
+                if (consume_punct(cc, ","))
+                    continue;
+                break;
+            }
+            (void)consume_punct(cc, ",");
+            if (!expect_punct(cc, "}"))
+                return -1;
+            return 0;
+        }
+        node_t *expr = parse_assign(cc);
+        if (expr == NULL) return -1;
+        if (parse_global_init_leaf(cc, sym, ty, base_off, expr, line) != 0)
+            return -1;
+        (void)consume_punct(cc, ",");
+        if (!expect_punct(cc, "}"))
+            return -1;
+        return 0;
+    }
+    node_t *expr = parse_assign(cc);
+    if (expr == NULL) return -1;
+    return parse_global_init_leaf(cc, sym, ty, base_off, expr, line);
+}
+
 static void parse_global_initializer(cc_t *cc, symbol_t *sym, node_t *init, int line)
 {
     if (init == NULL) {
         sym->init_kind = 0;
+        return;
+    }
+    if (sym->ty->kind == TY_STRUCT) {
+        cc_error(cc, line, "struct global initializer unsupported");
         return;
     }
     if (init->kind == ND_STR) {
@@ -1924,12 +3188,31 @@ static int parse_toplevel(cc_t *cc)
         if (consume_punct(cc, ";"))
             continue;
         int line = peek(cc)->line;
+        bool is_typedef = consume_kw(cc, "typedef");
         type_t *base0 = parse_base_type(cc);
         if (cc->err) return -1;
+        if (is_punct(cc, ";")) {
+            // bare tag/enum definition: struct Foo { ... }; enum E { ... };
+            advance(cc);
+            continue;
+        }
         type_t *t = parse_stars(cc, base0);
         char name[128];
         type_t *ty = parse_declarator(cc, t, name, sizeof(name), line);
         if (ty == NULL) return -1;
+
+        if (is_typedef) {
+            if (add_typedef(cc, name, ty) != 0) return -1;
+            while (consume_punct(cc, ",")) {
+                t = parse_stars(cc, base0);
+                ty = parse_declarator(cc, t, name, sizeof(name), peek(cc)->line);
+                if (ty == NULL) return -1;
+                if (add_typedef(cc, name, ty) != 0) return -1;
+            }
+            if (!expect_punct(cc, ";"))
+                return -1;
+            continue;
+        }
 
         if (is_punct(cc, "(")) {
             parse_function(cc, ty, name, line);
@@ -1940,16 +3223,26 @@ static int parse_toplevel(cc_t *cc)
         // global variable declaration list
         for (;;) {
             node_t *init = NULL;
+            bool list_init = false;
             if (consume_punct(cc, "=")) {
-                init = parse_assign(cc);
-                if (init == NULL) return -1;
+                if (is_punct(cc, "{")) {
+                    list_init = true;
+                } else {
+                    init = parse_assign(cc);
+                    if (init == NULL) return -1;
+                }
             }
             symbol_t *sym = find_or_create_global(cc, name, line);
             if (sym == NULL) return -1;
             sym->ty = ty;
             sym->is_func = false;
             sym->defined = true;
-            parse_global_initializer(cc, sym, init, line);
+            if (list_init) {
+                if (parse_global_init_rec(cc, sym, ty, 0, line) != 0)
+                    return -1;
+            } else {
+                parse_global_initializer(cc, sym, init, line);
+            }
             if (cc->err) return -1;
 
             if (consume_punct(cc, ",")) {
@@ -2149,36 +3442,61 @@ static void emit_store_rax_to_rcx(cc_t *cc, type_t *ty)
     }
 }
 
+static int pow2_shift(size_t v)
+{
+    if (v == 0 || (v & (v - 1)) != 0)
+        return -1;
+    int sh = 0;
+    while (v > 1) { v >>= 1; sh++; }
+    return sh;
+}
+
 static void emit_scale_rcx(cc_t *cc, size_t elem_size)
 {
-    int sh = 0;
-    if (elem_size == 2) sh = 1;
-    else if (elem_size == 4) sh = 2;
-    else if (elem_size == 8) sh = 3;
-    if (sh > 0) {
-        emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xE1); emit8(cc, (uint8_t)sh);
+    if (elem_size <= 1)
+        return;
+    int sh = pow2_shift(elem_size);
+    if (sh >= 0) {
+        if (sh > 0) {
+            emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xE1); emit8(cc, (uint8_t)sh);
+        }
+    } else {
+        // imul rcx, rcx, imm32
+        emit8(cc, 0x48); emit8(cc, 0x69); emit8(cc, 0xC9);
+        emit32(cc, (uint32_t)elem_size);
     }
 }
 
 static void emit_scale_rax(cc_t *cc, size_t elem_size)
 {
-    int sh = 0;
-    if (elem_size == 2) sh = 1;
-    else if (elem_size == 4) sh = 2;
-    else if (elem_size == 8) sh = 3;
-    if (sh > 0) {
-        emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xE0); emit8(cc, (uint8_t)sh);
+    if (elem_size <= 1)
+        return;
+    int sh = pow2_shift(elem_size);
+    if (sh >= 0) {
+        if (sh > 0) {
+            emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xE0); emit8(cc, (uint8_t)sh);
+        }
+    } else {
+        // imul rax, rax, imm32
+        emit8(cc, 0x48); emit8(cc, 0x69); emit8(cc, 0xC0);
+        emit32(cc, (uint32_t)elem_size);
     }
 }
 
 static void emit_unscale_rax(cc_t *cc, size_t elem_size)
 {
-    int sh = 0;
-    if (elem_size == 2) sh = 1;
-    else if (elem_size == 4) sh = 2;
-    else if (elem_size == 8) sh = 3;
-    if (sh > 0) {
-        emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xF8); emit8(cc, (uint8_t)sh);
+    if (elem_size <= 1)
+        return;
+    int sh = pow2_shift(elem_size);
+    if (sh >= 0) {
+        if (sh > 0) {
+            emit8(cc, 0x48); emit8(cc, 0xC1); emit8(cc, 0xF8); emit8(cc, (uint8_t)sh);
+        }
+    } else {
+        // rcx = elem_size; cqo; idiv rcx
+        emit_movabs_rcx_imm(cc, (uint64_t)elem_size);
+        emit8(cc, 0x48); emit8(cc, 0x99);
+        emit8(cc, 0x48); emit8(cc, 0xF7); emit8(cc, 0xF9);
     }
 }
 
@@ -2263,6 +3581,15 @@ static void gen_expr(cc_t *cc, node_t *n);
 static void gen_stmt(cc_t *cc, node_t *n);
 static void gen_vardecl(cc_t *cc, node_t *n);
 
+// Copy ty->size bytes from (rax) to (rcx); clobbers rsi/rdi/rcx.
+static void emit_copy_struct(cc_t *cc, size_t size)
+{
+    emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xC6); // mov rsi, rax
+    emit8(cc, 0x48); emit8(cc, 0x89); emit8(cc, 0xCF); // mov rdi, rcx
+    emit8(cc, 0x48); emit8(cc, 0xB9); emit64(cc, (uint64_t)size); // mov rcx, size
+    emit8(cc, 0xF3); emit8(cc, 0xA4); // rep movsb
+}
+
 static void gen_addr(cc_t *cc, node_t *n)
 {
     if (n == NULL || cc->err)
@@ -2277,6 +3604,13 @@ static void gen_addr(cc_t *cc, node_t *n)
         return;
     case ND_DEREF:
         gen_expr(cc, n->lhs);
+        return;
+    case ND_MEMBER:
+        gen_addr(cc, n->lhs);
+        if (n->ival != 0) {
+            emit_movabs_rcx_imm(cc, (uint64_t)n->ival);
+            emit8(cc, 0x48); emit8(cc, 0x01); emit8(cc, 0xC8); // add rcx, rax
+        }
         return;
     default:
         cc_error(cc, n->line, "not an lvalue");
@@ -2297,11 +3631,15 @@ static void gen_expr(cc_t *cc, node_t *n)
         return;
     case ND_VAR:
         if (n->sym->is_func) {
-            cc_error(cc, n->line, "function used as value");
+            emit_movabs_rax_fixup(cc, 4, n->sym->fid);
             return;
         }
         if (n->sym->ty->kind == TY_ARRAY) {
             gen_addr(cc, n);
+            return;
+        }
+        if (n->sym->ty->kind == TY_STRUCT) {
+            cc_error(cc, n->line, "struct value unsupported");
             return;
         }
         gen_addr(cc, n);
@@ -2312,6 +3650,19 @@ static void gen_expr(cc_t *cc, node_t *n)
         return;
     case ND_DEREF:
         gen_expr(cc, n->lhs);
+        if (n->ty->kind == TY_STRUCT) {
+            cc_error(cc, n->line, "struct value unsupported");
+            return;
+        }
+        if (n->ty->kind != TY_ARRAY)
+            emit_load_from_rax(cc, n->ty);
+        return;
+    case ND_MEMBER:
+        if (n->ty->kind == TY_STRUCT) {
+            cc_error(cc, n->line, "struct value unsupported");
+            return;
+        }
+        gen_addr(cc, n);
         if (n->ty->kind != TY_ARRAY)
             emit_load_from_rax(cc, n->ty);
         return;
@@ -2415,6 +3766,14 @@ static void gen_expr(cc_t *cc, node_t *n)
         emit_binop(cc, n->kind, n->lhs->ty, n->rhs->ty);
         return;
     case ND_ASSIGN: {
+        if (n->lhs->ty->kind == TY_STRUCT) {
+            gen_addr(cc, n->lhs);
+            emit_push_rax(cc);
+            gen_addr(cc, n->rhs);
+            emit_pop_rcx(cc);
+            emit_copy_struct(cc, n->lhs->ty->size);
+            return;
+        }
         gen_addr(cc, n->lhs);
         emit_push_rax(cc);
         if (n->op == OP_NONE) {
@@ -2479,10 +3838,81 @@ static void gen_expr(cc_t *cc, node_t *n)
         add_fixup(cc, 1, off, n->sym->fid);
         return;
     }
+    case ND_ICALL: {
+        gen_expr(cc, n->lhs);
+        emit_push_rax(cc); // callee address
+        for (int i = n->nargs - 1; i >= 0; i--) {
+            gen_expr(cc, n->args[i]);
+            emit_push_rax(cc);
+        }
+        static const uint8_t pop_lo[6] = {0x5F, 0x5E, 0x5A, 0x59, 0, 0};
+        for (int i = 0; i < n->nargs; i++) {
+            if (i < 4) {
+                emit8(cc, pop_lo[i]);
+            } else if (i == 4) {
+                emit8(cc, 0x41); emit8(cc, 0x58);
+            } else {
+                emit8(cc, 0x41); emit8(cc, 0x59);
+            }
+        }
+        emit_pop_rax(cc); // callee address
+        emit8(cc, 0xFF); emit8(cc, 0xD0); // call rax
+        return;
+    }
+    case ND_SYSCALL: {
+        // __syscall(num, a1, a2, a3, a4, a5): Cardinal user ABI is
+        // set=0 in r13, number in r12, args rdi rsi rdx r10 r8 r9.
+        for (int i = n->nargs - 1; i >= 0; i--) {
+            gen_expr(cc, n->args[i]);
+            emit_push_rax(cc);
+        }
+        // Zero all argument registers first so omitted args are deterministic.
+        emit8(cc, 0x31); emit8(cc, 0xFF);             // xor edi,edi
+        emit8(cc, 0x31); emit8(cc, 0xF6);             // xor esi,esi
+        emit8(cc, 0x31); emit8(cc, 0xD2);             // xor edx,edx
+        emit8(cc, 0x45); emit8(cc, 0x31); emit8(cc, 0xD2); // xor r10d,r10d
+        emit8(cc, 0x45); emit8(cc, 0x31); emit8(cc, 0xC0); // xor r8d,r8d
+        emit8(cc, 0x45); emit8(cc, 0x31); emit8(cc, 0xC9); // xor r9d,r9d
+        for (int i = 0; i < n->nargs; i++) {
+            if (i == 0) { emit8(cc, 0x41); emit8(cc, 0x5C); }      // pop r12
+            else if (i == 1) { emit8(cc, 0x5F); }                   // pop rdi
+            else if (i == 2) { emit8(cc, 0x5E); }                   // pop rsi
+            else if (i == 3) { emit8(cc, 0x5A); }                   // pop rdx
+            else if (i == 4) { emit8(cc, 0x41); emit8(cc, 0x5A); }  // pop r10
+            else if (i == 5) { emit8(cc, 0x41); emit8(cc, 0x58); }  // pop r8
+        }
+        emit8(cc, 0x45); emit8(cc, 0x31); emit8(cc, 0xED); // xor r13d,r13d
+        emit8(cc, 0x0F); emit8(cc, 0x05);                  // syscall
+        return;
+    }
     default:
         cc_error(cc, n->line, "unsupported expression");
         return;
     }
+}
+
+static void collect_cases(node_t *n, node_t **arr, int *count, int max)
+{
+    if (n == NULL || n->kind == ND_SWITCH)
+        return;
+    if (n->kind == ND_CASE) {
+        if (*count < max)
+            arr[(*count)++] = n;
+        collect_cases(n->lhs, arr, count, max);
+        return;
+    }
+    if (n->kind == ND_BLOCK) {
+        for (node_t *s = n->body; s != NULL; s = s->next)
+            collect_cases(s, arr, count, max);
+        return;
+    }
+    if (n->kind == ND_IF) {
+        collect_cases(n->then_b, arr, count, max);
+        collect_cases(n->else_b, arr, count, max);
+        return;
+    }
+    if (n->kind == ND_WHILE || n->kind == ND_FOR)
+        collect_cases(n->body, arr, count, max);
 }
 
 static void gen_stmt(cc_t *cc, node_t *n)
@@ -2498,6 +3928,44 @@ static void gen_stmt(cc_t *cc, node_t *n)
         return;
     case ND_EXPR_STMT:
         gen_expr(cc, n->lhs);
+        return;
+    case ND_SWITCH: {
+        node_t *cases[64];
+        int ncases = 0;
+        collect_cases(n->body, cases, &ncases, 64);
+        int lend = new_label(cc);
+        int ldef = -1;
+        for (int i = 0; i < ncases; i++) {
+            cases[i]->op = new_label(cc);
+            if (cases[i]->str_id == 1)
+                ldef = cases[i]->op;
+        }
+        gen_expr(cc, n->cond);
+        for (int i = 0; i < ncases; i++) {
+            if (cases[i]->str_id == 1)
+                continue;
+            emit_movabs_rcx_imm(cc, (uint64_t)cases[i]->ival);
+            emit8(cc, 0x48); emit8(cc, 0x39); emit8(cc, 0xC8); // cmp rax, rcx
+            emit_jcc_label(cc, 0x84, cases[i]->op);            // je case
+        }
+        if (ldef >= 0)
+            emit_jmp_label(cc, ldef);
+        else
+            emit_jmp_label(cc, lend);
+        bool pushed = false;
+        if (cc->break_sp < 64) {
+            cc->break_labels[cc->break_sp++] = lend;
+            pushed = true;
+        }
+        gen_stmt(cc, n->body);
+        if (pushed)
+            cc->break_sp--;
+        bind_label(cc, lend);
+        return;
+    }
+    case ND_CASE:
+        bind_label(cc, n->op);
+        gen_stmt(cc, n->lhs);
         return;
     case ND_VARDECL:
         gen_vardecl(cc, n);
@@ -2534,6 +4002,26 @@ static void gen_stmt(cc_t *cc, node_t *n)
         gen_stmt(cc, n->body);
         if (cc->break_sp > 0) { cc->break_sp--; cc->cont_sp--; }
         emit_jmp_label(cc, lbegin);
+        bind_label(cc, lend);
+        return;
+    }
+    case ND_DO_WHILE: {
+        int lbegin = new_label(cc);
+        int lcont = new_label(cc);
+        int lend = new_label(cc);
+        bind_label(cc, lbegin);
+        bool pushed = false;
+        if (cc->break_sp < 64 && cc->cont_sp < 64) {
+            cc->break_labels[cc->break_sp++] = lend;
+            cc->cont_labels[cc->cont_sp++] = lcont;
+            pushed = true;
+        }
+        gen_stmt(cc, n->body);
+        if (pushed) { cc->break_sp--; cc->cont_sp--; }
+        bind_label(cc, lcont);
+        gen_expr(cc, n->cond);
+        emit8(cc, 0x48); emit8(cc, 0x85); emit8(cc, 0xC0);
+        emit_jcc_label(cc, 0x85, lbegin); // jnz
         bind_label(cc, lend);
         return;
     }
@@ -2591,8 +4079,10 @@ static void gen_stmt(cc_t *cc, node_t *n)
 static void gen_vardecl(cc_t *cc, node_t *n)
 {
     symbol_t *sym = n->sym;
-    if (sym->ty->kind == TY_ARRAY) {
-        // Zero the array byte-by-byte (small arrays; keeps code tiny).
+    if (sym->ty->size == 0)
+        return;
+    if (sym->ty->kind == TY_ARRAY || sym->ty->kind == TY_STRUCT) {
+        // Zero the object byte-by-byte (small objects; keeps code tiny).
         if (sym->is_local)
             emit_lea_rax_rbp(cc, -sym->offset);
         else
@@ -2610,6 +4100,17 @@ static void gen_vardecl(cc_t *cc, node_t *n)
         if (n->lhs != NULL) {
             // (local array initializers are desugared by the parser)
         }
+        return;
+    }
+    if (sym->ty->kind == TY_STRUCT && n->lhs != NULL) {
+        if (sym->is_local)
+            emit_lea_rax_rbp(cc, -sym->offset);
+        else
+            emit_movabs_rax_fixup(cc, 2, sym->gid);
+        emit_push_rax(cc);
+        gen_addr(cc, n->lhs);
+        emit_pop_rcx(cc);
+        emit_copy_struct(cc, sym->ty->size);
         return;
     }
     if (sym->is_local)
@@ -2777,6 +4278,25 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
             for (int j = 0; j <= sl->len; j++)
                 dst[j] = (uint8_t)sl->data[j];
         }
+        for (ginit_t *e = g->ginit; e != NULL; e = e->next) {
+            if (e->off < 0 || e->off + e->size > (int)g->ty->size) {
+                cc_error(cc, 0, "global initializer out of bounds");
+                free(data);
+                return -1;
+            }
+            uint8_t *d = dst + e->off;
+            if (e->kind == 1) {
+                write_le(d, (uint64_t)e->val, e->size);
+            } else if (e->kind == 2) {
+                add_dfix(cc, g->data_off + e->off, 3, e->str_id);
+            } else if (e->kind == 3) {
+                strlit_t *sl = &cc->strings[e->str_id];
+                int n = sl->len + 1;
+                if (n > e->size) n = e->size;
+                for (int j = 0; j < n; j++)
+                    d[j] = (uint8_t)sl->data[j];
+            }
+        }
     }
     // Copy strings into .data.
     for (int i = 0; i < cc->nstrings; i++) {
@@ -2821,6 +4341,14 @@ static int emit_elf(cc_t *cc, uint64_t text_base, tinycc_result_t *out)
                 return -1;
             }
             uint64_t addr = data_base + (uint64_t)cc->strings[f->id].off;
+            write_le(p, addr, 8);
+        } else if (f->kind == 4) {
+            if (f->id < 0 || f->id >= cc->nfuncs || cc->funcs[f->id].code_off < 0) {
+                cc_error(cc, 0, "reference to undefined function");
+                free(data);
+                return -1;
+            }
+            uint64_t addr = text_base + (uint64_t)cc->funcs[f->id].code_off;
             write_le(p, addr, 8);
         }
     }
@@ -3005,6 +4533,7 @@ int tinycc_find_symbol(const tinycc_result_t *res, const char *name,
 static void cc_cleanup(cc_t *cc)
 {
     arena_free(cc);
+    free(cc->preprocessed);
     free(cc->toks);
     free(cc->code);
     free(cc->label_pos);
@@ -3035,7 +4564,9 @@ int tinycc_compile_at(const char *src, uint64_t text_base, tinycc_result_t *out)
     cc.epilogue_label = -1;
 
     int rc = 0;
-    if (lex_source(&cc) != 0) {
+    if (preprocess_source(&cc) != 0) {
+        rc = -1;
+    } else if (lex_source(&cc) != 0) {
         rc = -1;
     } else if (parse_toplevel(&cc) != 0) {
         rc = -1;

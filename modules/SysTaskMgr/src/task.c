@@ -1724,8 +1724,54 @@ cs_error task_sleep(cs_id id, uint64_t ns)
     return CS_OK;
 }
 
-cs_error nanosleep_syscall()
+cs_error nanosleep_syscall(uint64_t ns)
 {
+    if (ns == 0)
+        return CS_OK;
+    return task_sleep(task_current(), ns);
+}
+
+static cs_error task_write_syscall(const char *buf, uint64_t len)
+{
+    if (len == 0)
+        return CS_OK;
+    if (buf == NULL || len > 1024)
+        return CS_INVALIDARG;
+    process_desc_t *cur = current_task();
+    if (cur == NULL)
+        return CS_DNE;
+    if (!validate_task_range(cur, (uintptr_t)buf, (size_t)len, false))
+        return CS_INVALIDARG;
+    char tmp[129];
+    uint64_t off = 0;
+    bool user = (cur->permissions & task_permissions_kernel) == 0;
+    while (off < len) {
+        size_t n = (size_t)(len - off);
+        if (n > 128)
+            n = 128;
+        if (!user) {
+            for (size_t i = 0; i < n; i++)
+                tmp[i] = buf[off + i];
+        } else {
+            // Kernel access to user pages faults under SMAP; copy through the
+            // physical alias of the validated page instead.
+            uintptr_t va = (uintptr_t)buf + off;
+            intptr_t phys = 0;
+            if (vmem_virttophys(cur->mem, (intptr_t)(va & ~(uintptr_t)(KiB(4) - 1)), &phys) != CS_OK)
+                return CS_INVALIDARG;
+            intptr_t kv = vmem_phystovirt(phys, KiB(4), vmem_flags_cachewriteback);
+            size_t page_off = (size_t)(va & (KiB(4) - 1));
+            size_t avail = (size_t)KiB(4) - page_off;
+            if (n > avail)
+                n = avail;
+            const uint8_t *src = (const uint8_t *)(uintptr_t)kv + page_off;
+            for (size_t i = 0; i < n; i++)
+                tmp[i] = (char)src[i];
+        }
+        tmp[n] = 0;
+        print_str(tmp);
+        off += n;
+    }
     return CS_OK;
 }
 
@@ -1936,6 +1982,7 @@ int module_init()
     syscall_sethandler(7, (void *)task_end_syscall);
 
     syscall_sethandler(8, (void *)openspecialset_syscall); //Request a special set of syscalls to be enabled for this process
+    syscall_sethandler(9, (void *)task_write_syscall); //Write bytes to the debug serial log
 
     //TODO: consider adding code to SysDebug to allow it to provide support for user mode debuggers
 

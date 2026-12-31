@@ -131,9 +131,16 @@ typedef uint64_t cs_id;
 
 #define CS_SYSCALLSET_DEFAULT 0
 
-#define CS_SYSCALL_NANOSLEEP 0
-#define CS_SYSCALL_ENDTASK 1
-#define CS_SYSCALL_OPENSPECIALSET 2
+// Keep these in lockstep with SysTaskMgr's syscall_sethandler() registrations.
+#define CS_SYSCALL_NANOSLEEP 1
+#define CS_SYSCALL_TASK_MAP 2
+#define CS_SYSCALL_TASK_UPDATEMAP 3
+#define CS_SYSCALL_TASK_UNMAP 4
+#define CS_SYSCALL_TASK_CREATE 5
+#define CS_SYSCALL_TASK_START 6
+#define CS_SYSCALL_ENDTASK 7
+#define CS_SYSCALL_OPENSPECIALSET 8
+#define CS_SYSCALL_WRITE 9
 
 static __inline cs_error cs_nanosleep(uint64_t ns) {
     return cs_syscall1(CS_SYSCALLSET_DEFAULT, CS_SYSCALL_NANOSLEEP, ns);
@@ -145,6 +152,12 @@ static __inline cs_error cs_endtask() {
 
 static __inline cs_error cs_openspecialset(uint32_t set_id, uint32_t *call_idx) {
     return cs_syscall2(CS_SYSCALLSET_DEFAULT, CS_SYSCALL_OPENSPECIALSET, set_id, (uint64_t)call_idx);
+}
+
+// Write bytes to the kernel debug serial log. The kernel validates the range
+// against the caller's address space and caps the transfer size.
+static __inline cs_error cs_write(const char *buf, uint64_t len) {
+    return cs_syscall2(CS_SYSCALLSET_DEFAULT, CS_SYSCALL_WRITE, (uint64_t)buf, len);
 }
 
 #endif

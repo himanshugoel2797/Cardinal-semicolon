@@ -112,14 +112,15 @@ PRIVATE NAKED NORETURN void syscall_handler(void)
                                   "movq %r8, %gs:0x68(%rsp)\r\n"  //R8
                                   "movq %r9, %gs:0x70(%rsp)\r\n"  //R9
                                   "movq %r10, %gs:0x78(%rsp)\r\n" //R10
-                                  //Read the dispatch table while rsp still points at
-                                  //the TLS state, then switch to the kernel stack.
-                                  "movq %gs:0x80(%rsp), %rax\r\n"
+                                  //Read the dispatch table for set r13 while rsp
+                                  //still points at the TLS state, then switch to
+                                  //the kernel stack. (rsp is the GS-relative
+                                  //offset of syscall_state here.)
+                                  "movq %gs:0x80(%rsp, %r13, 8), %rax\r\n" //syscall_set_table[%r13]
                                   "movq %gs:(%rsp), %rsp\r\n"     //Load the kernel stack pointer
 
                                   //Call the syscall function. The user ABI passes
                                   //argument 4 in r10; SysV C functions expect rcx.
-                                  "movq (%rax, %r13, 8), %rax\r\n" //syscall_set_table[%r13]
                                   "testq %rax, %rax\r\n"
                                   "jz syscall_nullset_handler\r\n"
                                   "movq (%rax, %r12, 8), %rax\r\n" //Call syscall_set_table[%r13][%r12]
