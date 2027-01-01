@@ -265,6 +265,28 @@ class CompilerTests(unittest.TestCase):
         for reg in ARG_REGS:
             self.assertIn(f"popq {reg}", call_six)
 
+    def test_scalar_match_patterns(self):
+        src = """
+        (fn m_lit [x i64] -> i64 (match x (0 10) (1 20) (_ 30)))
+        (fn m_neg [x i64] -> i64 (match x (-5 1) (_ 2)))
+        (fn m_bool [x bool] -> i64 (match x (true 1) (false 0)))
+        (fn m_bind [x i64] -> i64 (match x (v (+ v 1)) (0 0)))
+        (fn m_u64 [x u64] -> i64
+          (match x (18446744073709551615 1) (_ 2)))
+        """
+        asm = self._compile_ok(src)
+        lit = _function_asm(asm, "m_lit")
+        self.assertTrue(_has_insn(lit, "cmpq"))
+        self.assertIn("jne", lit)
+        self.assertIn("movq $0, %rcx", lit)
+        self.assertIn("movq $-5, %rcx", _function_asm(asm, "m_neg"))
+        self.assertIn("cmpq $1, %rax", _function_asm(asm, "m_bool"))
+        bind = _function_asm(asm, "m_bind")
+        self.assertIn("movq -", bind)
+        self.assertTrue(_has_insn(bind, "addq"))
+        self.assertIn("movabsq $18446744073709551615, %rcx",
+                      _function_asm(asm, "m_u64"))
+
     def test_control_flow_constructs(self):
         src = """
         (fn flow [n i64] -> i64
@@ -314,6 +336,23 @@ class CompilerTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # Floats
     # ------------------------------------------------------------------
+
+    def test_cap_scalar_support(self):
+        src = """
+        (fn cap_to_u64 [c cap] -> u64 (as c u64))
+        (fn u64_to_cap [x u64] -> cap (as x cap))
+        (fn cap_eq [a cap b cap] -> bool (== a b))
+        (fn cap_ne [a cap b cap] -> bool (!= a b))
+        (fn cap_echo [c cap] -> cap c)
+        (fn cap_call [c cap] -> bool (== (cap_echo c) c))
+        """
+        asm = self._compile_ok(src)
+        self.assertIn("movq %rdi, -8(%rbp)", _function_asm(asm, "cap_to_u64"))
+        self.assertIn("movq -8(%rbp), %rax", _function_asm(asm, "cap_to_u64"))
+        self.assertIn("movq %rdi, -8(%rbp)", _function_asm(asm, "cap_echo"))
+        self.assertTrue(_has_insn(_function_asm(asm, "cap_eq"), "sete"))
+        self.assertTrue(_has_insn(_function_asm(asm, "cap_ne"), "setne"))
+        self.assertIn("call cap_echo", _function_asm(asm, "cap_call"))
 
     def test_float_arithmetic_literals_and_casts(self):
         src = """
@@ -550,7 +589,8 @@ class CompilerTests(unittest.TestCase):
                 "(type P (struct [x i64])) (fn f [] -> i64 (field (P 1) x))",
             ),
             ("enum parameter", "(type E (enum [A])) (fn f [e E] -> i64 0)"),
-            ("match", "(fn f [x i64] -> i64 (match x (_ 1)))"),
+            ("match float", "(fn f [x f64] -> i64 (match x (_ 1)))"),
+            ("match string", '(fn f [x str] -> i64 (match x (_ 1)))'),
             (
                 "match enum",
                 "(type E (enum [A] [B])) (fn f [] -> i64 (match (E.A) ((A) 1) ((B) 2)))",

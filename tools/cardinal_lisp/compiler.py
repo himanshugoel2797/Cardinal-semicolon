@@ -47,6 +47,7 @@ from interpreter import (  # noqa: E402
     SIGNED_INT_TYPES,
     UNSIGNED_INT_TYPES,
     NEVER,
+    CAP,
     type_name,
     CardinalError,
 )
@@ -104,7 +105,7 @@ class Compiler:
         return ty
 
     def is_supported_scalar(self, ty: Type) -> bool:
-        return ty in INT_TYPES or ty in FLOAT_TYPES or ty in (BOOL, VOID, NEVER)
+        return ty in INT_TYPES or ty in FLOAT_TYPES or ty in (BOOL, CAP, VOID, NEVER)
 
     def require_scalar(self, ty: Type, node: Any, what: str = "expression") -> None:
         if not self.is_supported_scalar(ty):
@@ -229,7 +230,7 @@ class Compiler:
                 param_stores.append("  setne %al")
                 param_stores.append("  movzbq %al, %rax")
                 param_stores.append(f"  movq %rax, -{slot}(%rbp)")
-            elif int_bits(pty) == 64:
+            elif pty == CAP or int_bits(pty) == 64:
                 param_stores.append(f"  movq {reg}, -{slot}(%rbp)")
             else:
                 # Normalize incoming register values to the declared width so
@@ -377,6 +378,8 @@ class Compiler:
                 self.normalize(self.fn.ret)
             self.emit(f"  jmp {self.return_label}")
             return NEVER
+        if h == "match":
+            return self.compile_match(node, ty)
         if h in self.checked.functions or h in self.checked.externs:
             return self.compile_call(node, ty)
         raise self.err(f"compiler spike does not yet support form '{h}'", node)
@@ -575,6 +578,11 @@ class Compiler:
         self.compile_expr(node[1])
         if src == ty:
             return ty
+        if src == CAP and ty in INT_TYPES:
+            self.normalize(ty)
+            return ty
+        if src in INT_TYPES and ty == CAP:
+            return ty
         if src in INT_TYPES and ty in INT_TYPES:
             self.normalize(ty)
             return ty
@@ -745,6 +753,55 @@ class Compiler:
         self.emit(f"  jmp {l_start}")
         self.emit_label(l_end)
         self.loop_stack.pop()
+
+    def compile_match(self, node: Any, ty: Type) -> Type:
+        scrut = node[1]
+        scrut_ty = self.node_type(scrut)
+        if not (scrut_ty in INT_TYPES or scrut_ty == BOOL):
+            raise self.err(
+                f"compiler spike does not yet support match on {type_name(scrut_ty)}",
+                node)
+        self.compile_expr(scrut)
+        scrut_slot = self.alloc_slot()
+        self.emit_store_slot(scrut_slot, scrut_ty)
+        l_end = self.label("match_end")
+        for clause in node[2:]:
+            pat = clause[0]
+            l_next = self.label("match_next")
+            self.scopes.append({})
+            try:
+                if isinstance(pat, Symbol):
+                    if pat != "_":
+                        slot = self.alloc_slot()
+                        self.emit_load_slot(scrut_slot, scrut_ty)
+                        self.emit_store_slot(slot, scrut_ty)
+                        self.scopes[-1][str(pat)] = (slot, scrut_ty)
+                elif isinstance(pat, bool):
+                    self.emit_load_slot(scrut_slot, scrut_ty)
+                    self.emit(f"  cmpq ${1 if pat else 0}, %rax")
+                    self.emit(f"  jne {l_next}")
+                elif isinstance(pat, int) and not isinstance(pat, bool):
+                    self.emit_load_slot(scrut_slot, scrut_ty)
+                    if -2147483648 <= pat <= 2147483647:
+                        self.emit(f"  movq ${pat}, %rcx")
+                    else:
+                        self.emit(f"  movabsq ${pat}, %rcx")
+                    self.emit("  cmpq %rcx, %rax")
+                    self.emit(f"  jne {l_next}")
+                else:
+                    raise self.err(
+                        f"compiler spike does not yet support match pattern {pat!r}", pat)
+                self.compile_body(clause[1:], ty)
+                self.emit(f"  jmp {l_end}")
+            finally:
+                self.scopes.pop()
+            self.emit_label(l_next)
+        if ty in FLOAT_TYPES:
+            self.emit("  xorps %xmm0, %xmm0")
+        else:
+            self.emit("  xorl %eax, %eax")
+        self.emit_label(l_end)
+        return ty
 
     def compile_call(self, node: Any, ty: Type) -> Type:
         name = str(node[0])

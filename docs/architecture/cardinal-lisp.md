@@ -288,15 +288,18 @@ x86-64 assembly for the integer/bool core:
 - functions, calls, recursion, parameters (up to 6 integer / 8 float), return
   values
 - `let`, `var`/`set!`, `if`, `cond`, `do`, `while`, `break`, `continue`,
-  `return`
+  `return`, scalar `match` (integer/bool literals, wildcard, binding)
 - fixed-width integer arithmetic/comparisons/bitwise/casts, bool logic
 - `f32`/`f64` literals, arithmetic, comparisons (including ordered/NaN-aware
   equality/inequality), int<->float and f32<->f64 casts, mixed integer/SSE
   parameters and calls
+- `cap` as an opaque 64-bit scalar (casts to/from `u64`, equality, calls)
+- scalar `match` on integer/bool values (literal, wildcard, binding patterns)
 - extern calls (emitted as external assembly symbols)
 
-It intentionally rejects structs/enums/match, strings, collections, float
-modulo, and builtins for now; those are the next backend milestones. The
+It intentionally rejects structs/enums (including enum/string/float match
+patterns), strings, collections, float modulo, and builtins for now; those are
+the next backend milestones. The
 emitted assembly uses a simple SysV-compatible register convention
 (rdi/rsi/rdx/rcx/r8/r9 and xmm0..xmm7 args, rax/xmm0 results) so it can be
 assembled with a cross assembler for structural tests. The final Cardinal ABI
