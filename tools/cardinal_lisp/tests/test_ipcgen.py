@@ -315,11 +315,10 @@ class IPCTests(IPCTestBase):
         with self.assertRaises(IPCGenError):
             generate_stubs(Program(
                 "(interface A (op f [] -> void))").checked, ["Missing"])
-        # Dynamic enum payloads are not supported by the fixed-payload enum
-        # wire layout yet.
-        with self.assertRaises(IPCGenError):
-            generate_stubs(Program(
-                "(type E (enum [A bytes])) (interface I (op f [] -> E))").checked)
+        # Dynamic enum payloads use variable tag + unpadded payload codecs.
+        dyn_stubs = generate_stubs(Program(
+            "(type E (enum [A bytes])) (interface I (op f [] -> E))").checked)
+        self.assertIn("(fn cardinal-wire-size-e_E", dyn_stubs)
         # Interface selection works.
         src = """
         (interface A (op f [x u32] -> u32))

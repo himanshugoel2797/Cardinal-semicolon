@@ -251,7 +251,8 @@ Generated pieces per interface `Iface` and operation `op`:
 - dispatcher `(Iface-dispatch op req-bytes) -> reply-bytes` with unknown-op trap
 - wire codecs for fixed-size types: little-endian integers, `f32`/`f64` IEEE
   bits, bool as 0/1 byte, `cap` as u64, structs sequential with no padding,
-  enums as u32 tag + zero-padded fixed payload area
+  fixed-payload enums as u32 tag + zero-padded fixed payload area, and
+  dynamic-payload enums as u32 tag + unpadded variant-specific payload
 - host transport imports expected:
   - `ipc-call [endpoint cap op u32 req bytes] -> bytes`
   - `ipc-call-oneway [endpoint cap op u32 req bytes] -> void`
@@ -266,9 +267,11 @@ dynamic requests/replies, generated stubs compute the encoded size with
 checked `u64` arithmetic (`cardinal-wire-size-*` helpers, `str-byte-len`) and
 trap if it exceeds `max_wire`; the post-encode `cardinal-wire-require-max`
 check remains as defense in depth. Zero-size vector elements are
-rejected (avoiding count-only unbounded decode loops), enum padding bytes must
-be zero, and length/count encoders trap on >u32 values. Enum payloads remain
-fixed-size only for now. Generated internal names use a reserved
+rejected (avoiding count-only unbounded decode loops), fixed-enum padding
+bytes must be zero, and length/count encoders trap on >u32 values. Dynamic
+enum payloads (`bytes`, `str`, `(vec T)`, dynamic structs) are supported via
+the tag + unpadded variant payload layout; fixed-payload enums keep the padded
+layout. Generated internal names use a reserved
 `cardinal-wire-` prefix and local names are chosen to avoid parameter
 collisions; generated function/interface name collisions fail generation with
 a clear error. Generated stubs target the interpreter/type-checker; the
@@ -355,7 +358,5 @@ in priority:
 - **Descriptor function metadata does not encode parameter mutability**
   (interface/extern parameters are immutable by value); mutability is a
   call-site binding property, not part of the IPC wire schema.
-- **Enum payloads remain fixed-size in IPC wire stubs**; dynamic payloads are
-  rejected by the generator.
 - The C descriptor validator uses a sorted type-ID table/binary search; other
   descriptor validation remains intentionally simple and bounded.

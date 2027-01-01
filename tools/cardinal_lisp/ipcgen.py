@@ -17,8 +17,9 @@ module:
 Wire format:
   * little-endian integers, f32/f64 IEEE bits, bool = 0/1 byte, cap = u64
   * struct: fields in declaration order, no padding
-  * enum: u32 tag + fixed zero-padded payload area (dynamic enum payloads are
-    rejected for now)
+  * enum: fixed-payload enums use u32 tag + fixed zero-padded payload area;
+    enums with any dynamic payload variant use u32 tag + unpadded payload
+    (encoded/decoded per variant, with checked size prechecks)
   * bytes/str: u32 byte length + raw bytes (str encoded as UTF-8)
   * (vec T): u32 element count + encoded elements
   * messages have no trailing bytes; dynamic messages are bounded by max_wire
@@ -201,16 +202,18 @@ def wire_size(ty: Type, checked: CheckedProgram,
         visiting.add(ty.name)
         try:
             max_payload = 0
+            dynamic = False
             for v in checked.enums[ty.name].variants:
                 if v.payload is not None:
                     sz = wire_size(v.payload, checked, visiting)
                     if sz is None:
-                        raise IPCGenError(
-                            f"enum '{ty.name}' has dynamic payload in variant '{v.name}'; "
-                            "fixed-size enum payloads are required for IPC stubs")
-                    if sz > max_payload:
+                        dynamic = True
+                    elif sz > max_payload:
                         max_payload = sz
-            return 4 + max_payload
+            # Fixed-payload enums use the compact tag + padded payload area.
+            # If any variant has a dynamic payload, the whole enum uses the
+            # variable tag + unpadded payload encoding (see emit_type_codec).
+            return None if dynamic else 4 + max_payload
         finally:
             visiting.remove(ty.name)
     raise IPCGenError(f"unsupported type in IPC stub: {ty!r}")
@@ -302,7 +305,7 @@ class StubGenerator:
         if isinstance(ty, EnumType):
             sz = wire_size(ty, self.checked)
             if sz is None:
-                raise IPCGenError(f"enum '{ty.name}' has dynamic payload")
+                return f"(cardinal-wire-size-{type_key(ty)} {expr} {max_expr})"
             return str(sz)
         if isinstance(ty, VecType):
             return f"(cardinal-wire-size-{type_key(ty)} {expr} {max_expr})"
@@ -644,46 +647,59 @@ class StubGenerator:
             edef = self.checked.enums[ty.name]
             if not edef.variants:
                 raise IPCGenError(f"enum '{ty.name}' has no variants")
-            payload_sizes = []
+            dynamic = wire_size(ty, self.checked) is None
+            payload_sizes: List[Optional[int]] = []
             for v in edef.variants:
                 if v.payload is None:
                     payload_sizes.append(0)
                 else:
-                    sz = wire_size(v.payload, self.checked)
-                    if sz is None:
-                        raise IPCGenError(
-                            f"enum '{ty.name}' has dynamic payload in variant '{v.name}'")
-                    payload_sizes.append(sz)
-            max_payload = max(payload_sizes)
+                    payload_sizes.append(wire_size(v.payload, self.checked))
+            max_payload = 0 if dynamic else max(sz or 0 for sz in payload_sizes)
             self.emit(f"(fn cardinal-wire-encode-{tn} [b bytes v {ty.name}] -> void")
             self.emit("  (match v")
             for idx, v in enumerate(edef.variants):
-                pad = max_payload - payload_sizes[idx]
-                if v.payload is None:
-                    self.emit(f"    (({v.name})")
-                    self.emit(f"      (do (cardinal-wire-put-u32 b {idx}) (cardinal-wire-pad b {pad})))")
+                if dynamic:
+                    if v.payload is None:
+                        self.emit(f"    (({v.name})")
+                        self.emit(f"      (cardinal-wire-put-u32 b {idx}))")
+                    else:
+                        self.emit(f"    (({v.name} x)")
+                        self.emit(f"      (do (cardinal-wire-put-u32 b {idx})")
+                        self.emit(f"          {self.encode_expr(v.payload, 'b', 'x')}))")
                 else:
-                    self.emit(f"    (({v.name} x)")
-                    self.emit(f"      (do (cardinal-wire-put-u32 b {idx})")
-                    self.emit(f"          {self.encode_expr(v.payload, 'b', 'x')}")
-                    self.emit(f"          (cardinal-wire-pad b {pad})))")
+                    pad = max_payload - (payload_sizes[idx] or 0)
+                    if v.payload is None:
+                        self.emit(f"    (({v.name})")
+                        self.emit(f"      (do (cardinal-wire-put-u32 b {idx}) (cardinal-wire-pad b {pad})))")
+                    else:
+                        self.emit(f"    (({v.name} x)")
+                        self.emit(f"      (do (cardinal-wire-put-u32 b {idx})")
+                        self.emit(f"          {self.encode_expr(v.payload, 'b', 'x')}")
+                        self.emit(f"          (cardinal-wire-pad b {pad})))")
             self.emit("    ))")
             self.emit("")
             self.emit(f"(fn cardinal-wire-decode-{tn} [(mut c CardinalWireCursor)] -> {ty.name}")
             self.emit("  (match (cardinal-wire-decode-u32 c)")
             for idx, v in enumerate(edef.variants):
-                pad = max_payload - payload_sizes[idx]
-                if v.payload is None:
-                    if pad == 0:
+                if dynamic:
+                    if v.payload is None:
                         self.emit(f"    ({idx} ({ty.name}.{v.name}))")
                     else:
-                        self.emit(f"    ({idx} (do (cardinal-wire-skip-zero c {pad}) ({ty.name}.{v.name})))")
-                else:
-                    payload = self.decode_expr(v.payload, "c")
-                    if pad == 0:
+                        payload = self.decode_expr(v.payload, "c")
                         self.emit(f"    ({idx} ({ty.name}.{v.name} {payload}))")
+                else:
+                    pad = max_payload - (payload_sizes[idx] or 0)
+                    if v.payload is None:
+                        if pad == 0:
+                            self.emit(f"    ({idx} ({ty.name}.{v.name}))")
+                        else:
+                            self.emit(f"    ({idx} (do (cardinal-wire-skip-zero c {pad}) ({ty.name}.{v.name})))")
                     else:
-                        self.emit(f"    ({idx} (let [x {payload}] (do (cardinal-wire-skip-zero c {pad}) ({ty.name}.{v.name} x))))")
+                        payload = self.decode_expr(v.payload, "c")
+                        if pad == 0:
+                            self.emit(f"    ({idx} ({ty.name}.{v.name} {payload}))")
+                        else:
+                            self.emit(f"    ({idx} (let [x {payload}] (do (cardinal-wire-skip-zero c {pad}) ({ty.name}.{v.name} x))))")
             self.emit('    (_ (panic "invalid enum tag"))))')
             self.emit("")
             self.emit(f"(fn cardinal-wire-validate-{tn} [v {ty.name}] -> void")
@@ -695,6 +711,17 @@ class StubGenerator:
                     self.emit(f"    (({v.name} x) {self.validate_expr(v.payload, 'x')})")
             self.emit("  ))")
             self.emit("")
+            if dynamic:
+                self.emit(f"(fn cardinal-wire-size-{tn} [v {ty.name} max u64] -> u64")
+                self.emit("  (match v")
+                for v in edef.variants:
+                    if v.payload is None:
+                        self.emit(f"    (({v.name}) 4)")
+                    else:
+                        sexpr = self.size_expr(v.payload, "x", "max")
+                        self.emit(f"    (({v.name} x) (cardinal-wire-size-add 4 {sexpr} max))")
+                self.emit("  ))")
+                self.emit("")
         elif isinstance(ty, VecType):
             tn = type_key(ty)
             tname = type_lisp_name(ty)

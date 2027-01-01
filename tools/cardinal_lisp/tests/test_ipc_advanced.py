@@ -427,12 +427,62 @@ class PrimitiveWireTests(unittest.TestCase):
             p.call("En-echo-color", [5, p.call("mk-blue", [1])])
         self.assertIn("invalid enum tag", str(cm.exception))
 
-        # Dynamic enum payloads are rejected by the fixed-payload wire format.
-        for payload_ty in ("bytes", "str", "(vec u8)"):
-            with self.subTest(payload_ty=payload_ty):
-                bad = f"(type E (enum [A {payload_ty}])) (interface I (op f [] -> E))"
-                with self.assertRaises(IPCGenError):
-                    generate_stubs(Program(bad).checked)
+        # Enums with any dynamic payload switch to tag + unpadded payload.
+        src_dyn = """
+        (type DynE (enum [Empty] [Data bytes] [Text str] [Nums (vec u8)] [Fixed u16]))
+        (interface DE
+          (op echo [e DynE] -> DynE)
+          (oneway send [e DynE]))
+        (fn DE-echo-impl [e DynE] -> DynE e)
+        (fn DE-send-impl [e DynE] -> void (do))
+        (fn mk-empty [] -> DynE (DynE.Empty))
+        (fn mk-data [b bytes] -> DynE (DynE.Data b))
+        (fn mk-text [s str] -> DynE (DynE.Text s))
+        (fn mk-nums [] -> DynE
+          (let [v (vec-new u8)]
+            (do (vec-push! v 1) (vec-push! v 2) (DynE.Nums v))))
+        (fn mk-fixed [x u16] -> DynE (DynE.Fixed x))
+        """
+        pd, td = build_ipc(src_dyn)
+        pd.call("DE-send", [5, pd.call("mk-empty", [])])
+        self.assertEqual(td.oneway_calls[-1][2], struct.pack("<I", 0))
+        pd.call("DE-send", [5, pd.call("mk-data", [b"ab"])])
+        self.assertEqual(td.oneway_calls[-1][2],
+                         struct.pack("<I", 1) + struct.pack("<I", 2) + b"ab")
+        pd.call("DE-send", [5, pd.call("mk-text", ["hé"])])
+        self.assertEqual(td.oneway_calls[-1][2],
+                         struct.pack("<I", 2) + struct.pack("<I", 3) + "hé".encode("utf-8"))
+        pd.call("DE-send", [5, pd.call("mk-nums", [])])
+        self.assertEqual(td.oneway_calls[-1][2],
+                         struct.pack("<I", 3) + struct.pack("<I", 2) + bytes([1, 2]))
+        pd.call("DE-send", [5, pd.call("mk-fixed", [0x1234])])
+        self.assertEqual(td.oneway_calls[-1][2],
+                         struct.pack("<I", 4) + struct.pack("<H", 0x1234))
+
+        # Dynamic enum variants roundtrip through client and server stubs.
+        cases = [
+            ("Empty", pd.call("mk-empty", []), None),
+            ("Data", pd.call("mk-data", [b"xyz"]), b"xyz"),
+            ("Text", pd.call("mk-text", ["hé"]), "hé"),
+            ("Fixed", pd.call("mk-fixed", [7]), 7),
+        ]
+        for variant, val, payload in cases:
+            with self.subTest(dynamic_enum=variant):
+                out = pd.call("DE-echo", [5, val])
+                self.assertEqual(out.variant, variant)
+                if variant == "Data":
+                    self.assertEqual(bytes(out.payload), payload)
+                elif variant == "Text":
+                    self.assertEqual(out.payload, payload)
+                else:
+                    self.assertEqual(out.payload, payload)
+        # Server decode path handles dynamic enum request.
+        req = bytearray(struct.pack("<I", 1) + struct.pack("<I", 2) + b"ok")
+        rep = bytes(pd.call("DE-echo-server", [req]))
+        self.assertEqual(rep, struct.pack("<I", 1) + struct.pack("<I", 2) + b"ok")
+        with self.assertRaises(RuntimeError_) as cm:
+            pd.call("DE-echo-server", [bytearray(struct.pack("<I", 99))])
+        self.assertIn("invalid enum tag", str(cm.exception))
 
     def test_enum_roundtrip_all_variants(self):
         src = """
