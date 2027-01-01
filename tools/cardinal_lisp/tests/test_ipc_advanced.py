@@ -1706,6 +1706,16 @@ class LanguageFeatureTests(unittest.TestCase):
         (fn f64-to [x f64] -> u64 (f64-bits x))
         (fn f64-point-one [] -> u64 (f64-bits 0.1))
         (fn f32-literal-bits [] -> u32 (f32-to 0.1))
+        (type FHold (struct [f f32]))
+        (fn echo-f32 [v f32] -> f32 v)
+        (fn f32-roundtrip-bits [x u32] -> u32 (f32-bits (bits-f32 x)))
+        (fn f32-snan-through [x u32] -> u32
+          (let [p (FHold (bits-f32 x))]
+            (let [v (vec-new f32)]
+              (do
+                (vec-push! v (field p f))
+                (f32-bits (echo-f32 (as (vec-get v 0) f32)))))))
+        (fn f64-roundtrip-bits [x u64] -> u64 (f64-bits (bits-f64 x)))
         """
         p = Program(src)
         self.assertEqual(p.call("f32-one"), 0x3F800000)
@@ -1735,6 +1745,14 @@ class LanguageFeatureTests(unittest.TestCase):
                          struct.unpack("<Q", struct.pack("<d", 0.1))[0])
         self.assertEqual(p.call("f32-literal-bits"),
                          struct.unpack("<I", struct.pack("<f", 0.1))[0])
+        # Signaling/quiet NaN payloads survive f32/f64 bitcasts and value flow.
+        for bits in (0x7F800001, 0xFF800001, 0x7FC00001, 0xFFFFFFFF):
+            with self.subTest(f32_nan_bits=hex(bits)):
+                self.assertEqual(p.call("f32-roundtrip-bits", [bits]), bits)
+                self.assertEqual(p.call("f32-snan-through", [bits]), bits)
+        for bits in (0x7FF0000000000001, 0xFFF0000000000001, 0x7FF8000000000001):
+            with self.subTest(f64_nan_bits=hex(bits)):
+                self.assertEqual(p.call("f64-roundtrip-bits", [bits]), bits)
 
         bad_sources = [
             "(fn f [] -> u32 (f32-bits (as 1.0 f64)))",

@@ -386,12 +386,40 @@ def wrap_int(v: int, t: PrimType) -> int:
     return v
 
 
+class F32Value(float):
+    """f32 value that remembers its exact 32-bit pattern.
+
+    Python floats are doubles, and converting a signaling NaN through a double
+    can quiet its payload. Keeping the original f32 bits lets bitcasts preserve
+    them even when the numeric double view is quieted.
+    """
+    __slots__ = ("bits",)
+
+    def __new__(cls, value: float, bits: int):
+        obj = super().__new__(cls, value)
+        obj.bits = bits & 0xFFFFFFFF
+        return obj
+
+
+def f32_from_bits(bits: int) -> F32Value:
+    bits &= 0xFFFFFFFF
+    val = struct.unpack("<f", struct.pack("<I", bits))[0]
+    return F32Value(val, bits)
+
+
 def wrap_float(v: float, t: PrimType) -> float:
     if t == F32:
+        if isinstance(v, F32Value):
+            return v
         try:
-            return struct.unpack("<f", struct.pack("<f", v))[0]
+            packed = struct.pack("<f", v)
+            bits = struct.unpack("<I", packed)[0]
+            val = struct.unpack("<f", packed)[0]
+            return F32Value(val, bits)
         except OverflowError:
-            return math.copysign(math.inf, v)
+            val = math.copysign(math.inf, v)
+            bits = 0xFF800000 if val < 0 else 0x7F800000
+            return F32Value(val, bits)
     return float(v)
 
 
@@ -1927,11 +1955,14 @@ class Interpreter:
         if h == "panic":
             raise RuntimeError_(str(self.eval(node[1], env)))
         if h == "f32-bits":
-            v = wrap_float(float(self.eval(node[1], env)), F32)
-            return struct.unpack("<I", struct.pack("<f", v))[0]
+            v = self.eval(node[1], env)
+            if isinstance(v, F32Value):
+                return v.bits
+            v = wrap_float(float(v), F32)
+            return v.bits
         if h == "bits-f32":
             bits = int(self.eval(node[1], env)) & 0xFFFFFFFF
-            return wrap_float(struct.unpack("<f", struct.pack("<I", bits))[0], F32)
+            return f32_from_bits(bits)
         if h == "f64-bits":
             v = float(self.eval(node[1], env))
             return struct.unpack("<Q", struct.pack("<d", v))[0]
@@ -2038,6 +2069,8 @@ class Interpreter:
                 val = math.trunc(val)
             return wrap_int(int(val), target)
         if target in FLOAT_TYPES:
+            if target == F32 and isinstance(val, F32Value):
+                return val
             return wrap_float(float(val), target)
         return val
 

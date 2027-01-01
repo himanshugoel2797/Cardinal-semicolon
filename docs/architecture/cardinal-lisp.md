@@ -345,9 +345,6 @@ assumptions.
 These are intentionally documented rather than hidden; they are not all equal
 in priority:
 
-- **`f32` bitcasts can quiet signaling-NaN payloads** because values pass
-  through Python's double representation. `f64` round-trips exactly. This is a
-  reference-interpreter edge case; a native backend can preserve bits exactly.
 - **Descriptor binary omits module/imports/exports metadata** (available in
   `Program.describe()`); type IDs are FNV-1a32 with collision detection, not a
   cryptographic hash.
