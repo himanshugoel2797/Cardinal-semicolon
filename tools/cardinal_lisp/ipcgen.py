@@ -10,7 +10,8 @@ module:
   * a dispatcher: `(Interface-dispatch op req-bytes) -> reply-bytes`
   * wire codecs for primitives, structs, enums, bytes, str, and (vec T)
   * exact-size checks for fixed-size messages and max-size + cursor-end checks
-    for dynamic messages
+    for dynamic messages, with pre-encode encoded-size estimation (checked u64)
+    so oversized dynamic requests/replies trap before buffers are built
   * recursive capability validation via `ipc-cap-valid`
 
 Wire format:
@@ -220,6 +221,8 @@ class StubGenerator:
                  interface_names: Optional[Sequence[str]] = None,
                  max_wire: int = DEFAULT_MAX_WIRE):
         self.checked = checked
+        if max_wire < 0 or max_wire > 0xFFFFFFFFFFFFFFFF:
+            raise IPCGenError("max_wire must fit in u64")
         self.max_wire = max_wire
         if interface_names is None:
             self.ifaces = [checked.interfaces[n] for n in sorted(checked.interfaces)]
@@ -277,6 +280,32 @@ class StubGenerator:
             return f"(cardinal-wire-validate-e_{sanitize(ty.name)} {expr})"
         if isinstance(ty, VecType):
             return f"(cardinal-wire-validate-{type_key(ty)} {expr})"
+        raise IPCGenError(f"unsupported type in IPC stub: {ty!r}")
+
+    def size_expr(self, ty: Type, expr: str, max_expr: str) -> str:
+        if isinstance(ty, PrimType):
+            if ty == VOID:
+                return "0"
+            if ty == BYTES:
+                return f"(cardinal-wire-size-bytes {expr} {max_expr})"
+            if ty == STR:
+                return f"(cardinal-wire-size-str {expr} {max_expr})"
+            sz = wire_size(ty, self.checked)
+            if sz is None:
+                raise IPCGenError(f"type '{ty.name}' has no encoded size")
+            return str(sz)
+        if isinstance(ty, StructType):
+            sz = wire_size(ty, self.checked)
+            if sz is None:
+                return f"(cardinal-wire-size-{type_key(ty)} {expr} {max_expr})"
+            return str(sz)
+        if isinstance(ty, EnumType):
+            sz = wire_size(ty, self.checked)
+            if sz is None:
+                raise IPCGenError(f"enum '{ty.name}' has dynamic payload")
+            return str(sz)
+        if isinstance(ty, VecType):
+            return f"(cardinal-wire-size-{type_key(ty)} {expr} {max_expr})"
         raise IPCGenError(f"unsupported type in IPC stub: {ty!r}")
 
     def collect_types(self) -> List[Type]:
@@ -374,6 +403,28 @@ class StubGenerator:
         self.emit("")
         self.emit("(fn cardinal-wire-require-max [b bytes max u64] -> void")
         self.emit('  (if (> (bytes-len b) max) (panic "wire size exceeds limit") (do)))')
+        self.emit("")
+        self.emit("(fn cardinal-wire-precheck [n u64 max u64] -> void")
+        self.emit('  (if (> n max) (panic "wire size exceeds limit") (do)))')
+        self.emit("")
+        self.emit("(fn cardinal-wire-size-add [a u64 b u64 max u64] -> u64")
+        self.emit("  (do")
+        self.emit('    (if (> a max) (panic "wire size exceeds limit") (do))')
+        self.emit('    (if (> b (- max a)) (panic "wire size exceeds limit") (do))')
+        self.emit("    (+ a b)))")
+        self.emit("")
+        self.emit("(fn cardinal-wire-size-mul [n u64 size u64 max u64] -> u64")
+        self.emit("  (if (== size 0)")
+        self.emit("      0")
+        self.emit("      (if (> n (/ max size))")
+        self.emit('          (panic "wire size exceeds limit")')
+        self.emit("          (* n size))))")
+        self.emit("")
+        self.emit("(fn cardinal-wire-size-bytes [v bytes max u64] -> u64")
+        self.emit("  (cardinal-wire-size-add 4 (bytes-len v) max))")
+        self.emit("")
+        self.emit("(fn cardinal-wire-size-str [v str max u64] -> u64")
+        self.emit("  (cardinal-wire-size-add 4 (str-byte-len v) max))")
         self.emit("")
         self.emit("(fn cardinal-wire-skip [(mut c CardinalWireCursor) n u64] -> void")
         self.emit("  (let [off (field c off)]")
@@ -579,6 +630,15 @@ class StubGenerator:
                     self.emit(f"    {self.validate_expr(f.ty, f'(field v {f.name})')}")
                 self.emit("    (do)))")
             self.emit("")
+            if wire_size(ty, self.checked) is None:
+                self.emit(f"(fn cardinal-wire-size-{tn} [v {ty.name} max u64] -> u64")
+                self.emit("  (do")
+                self.emit("    (var total u64 0)")
+                for f in sdef.fields:
+                    sexpr = self.size_expr(f.ty, f"(field v {f.name})", "max")
+                    self.emit(f"    (set! total (cardinal-wire-size-add total {sexpr} max))")
+                self.emit("    total))")
+                self.emit("")
         elif isinstance(ty, EnumType):
             tn = type_key(ty)
             edef = self.checked.enums[ty.name]
@@ -667,6 +727,21 @@ class StubGenerator:
             self.emit("      (set! i (+ i 1)))")
             self.emit("    (do)))")
             self.emit("")
+            elem_sz = wire_size(elem, self.checked)
+            self.emit(f"(fn cardinal-wire-size-{tn} [v {tname} max u64] -> u64")
+            if elem_sz is not None:
+                self.emit(f"  (cardinal-wire-size-add 4 (cardinal-wire-size-mul (vec-len v) {elem_sz} max) max))")
+            else:
+                self.emit("  (do")
+                self.emit("    (var total u64 0)")
+                self.emit("    (set! total (cardinal-wire-size-add total 4 max))")
+                self.emit("    (var i u64 0)")
+                self.emit("    (while (< i (vec-len v))")
+                sexpr = self.size_expr(elem, "(vec-get v i)", "max")
+                self.emit(f"      (set! total (cardinal-wire-size-add total {sexpr} max))")
+                self.emit("      (set! i (+ i 1)))")
+                self.emit("    total))")
+            self.emit("")
 
     # ------------------------------------------------------------------
     # Interface stubs
@@ -700,6 +775,12 @@ class StubGenerator:
             self.emit(f"    (cardinal-wire-validate-cap {endpoint_var})")
             for pname, pty in op.params:
                 self.emit(f"    {self.validate_expr(pty, pname)}")
+            if req_fixed is None:
+                size_var = fresh_name("size", param_names | {endpoint_var, req_var, rep_var, cur_var, res_var})
+                self.emit(f"    (var {size_var} u64 0)")
+                for pname, pty in op.params:
+                    sexpr = self.size_expr(pty, pname, str(self.max_wire))
+                    self.emit(f"    (set! {size_var} (cardinal-wire-size-add {size_var} {sexpr} {self.max_wire}))")
             self.emit(f"    (let [{req_var} (bytes-new {req_fixed if req_fixed is not None else 0})]")
             self.emit("      (do")
             for pname, pty in op.params:
@@ -766,6 +847,9 @@ class StubGenerator:
                 self.emit(f"{indent}(let [{srv_res} {call_expr}]")
                 self.emit(f"{indent}  (do")
                 self.emit(f"{indent}    {self.validate_expr(op.ret, srv_res)}")
+                if rep_fixed is None:
+                    sexpr = self.size_expr(op.ret, srv_res, str(self.max_wire))
+                    self.emit(f"{indent}    (cardinal-wire-precheck {sexpr} {self.max_wire})")
                 self.emit(f"{indent}    (let [{srv_out} (bytes-new {rep_fixed if rep_fixed is not None else 0})]")
                 self.emit(f"{indent}      (do")
                 self.emit(f"{indent}        {self.encode_expr(op.ret, srv_out, srv_res)}")

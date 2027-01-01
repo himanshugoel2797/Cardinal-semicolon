@@ -84,8 +84,8 @@ experiments:
 - explicit mutable parameters: `(fn f [p Point (mut c Cursor)] -> ...)`;
   mutable parameters are passed by reference to a caller lvalue, while normal
   parameters are immutable value bindings.
-- builtins: `println`, `len`, `str-concat`, `int->str`, `float->str`,
-  `panic`, `f32-bits`/`bits-f32`, `f64-bits`/`bits-f64`.
+- builtins: `println`, `len`, `str-byte-len`, `str-concat`, `int->str`,
+  `float->str`, `panic`, `f32-bits`/`bits-f32`, `f64-bits`/`bits-f64`.
 
 ### Types
 
@@ -258,7 +258,11 @@ Wire codecs now support fixed-size primitives/structs/enums plus dynamic
 `bytes`, `str`, and `(vec T)` (u32 length/count followed by data/elements;
 UTF-8 for strings). All messages are checked against a configurable `max_wire`
 bound; fixed messages also get exact length checks; dynamic messages get
-cursor-end/trailing-byte and truncation checks. Zero-size vector elements are
+cursor-end/trailing-byte and truncation checks. Before allocating or encoding
+dynamic requests/replies, generated stubs compute the encoded size with
+checked `u64` arithmetic (`cardinal-wire-size-*` helpers, `str-byte-len`) and
+trap if it exceeds `max_wire`; the post-encode `cardinal-wire-require-max`
+check remains as defense in depth. Zero-size vector elements are
 rejected (avoiding count-only unbounded decode loops), enum padding bytes must
 be zero, and length/count encoders trap on >u32 values. Enum payloads remain
 fixed-size only for now. Generated internal names use a reserved
@@ -335,10 +339,6 @@ assumptions.
 These are intentionally documented rather than hidden; they are not all equal
 in priority:
 
-- **Dynamic encode checks `max_wire` after building the buffer.** A huge local
-  `bytes`/`vec` can allocate before the bound check. Production service code
-  should pre-validate lengths or add encoded-size estimation before
-  allocation.
 - **`f32` bitcasts can quiet signaling-NaN payloads** because values pass
   through Python's double representation. `f64` round-trips exactly. This is a
   reference-interpreter edge case; a native backend can preserve bits exactly.

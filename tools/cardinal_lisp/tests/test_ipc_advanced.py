@@ -584,6 +584,80 @@ class WireBoundsAndMaxWireTests(unittest.TestCase):
                    [0, bytearray(struct.pack("<I", 5) + b"12345")])
         self.assertIn("wire size exceeds limit", str(cm.exception))
 
+    def test_dynamic_encode_prechecks_before_allocation(self):
+        src = """
+        (module adv.precheck)
+        (type Dyn (struct [name str] [data bytes] [nums (vec u16)]))
+        (interface I
+          (op echo [p Dyn] -> Dyn)
+          (op echo-bytes [data bytes] -> bytes)
+          (oneway send-vec [xs (vec bytes)])
+          (op echo-str [s str] -> str))
+        (fn I-echo-impl [p Dyn] -> Dyn p)
+        (fn I-echo-bytes-impl [data bytes] -> bytes data)
+        (fn I-send-vec-impl [xs (vec bytes)] -> void (do))
+        (fn I-echo-str-impl [s str] -> str s)
+        (fn mk-dyn [name str data bytes] -> Dyn
+          (let [v (vec-new u16)]
+            (do (vec-push! v 7) (Dyn name data v))))
+        (fn mk-vec-bytes [] -> (vec bytes)
+          (let [v (vec-new bytes)]
+            (do
+              (vec-push! v (bytes-from-str "a"))
+              (vec-push! v (bytes-from-str "bc"))
+              v)))
+        """
+        checked = Program(src).checked
+        stubs = generate_stubs(checked, max_wire=32)
+        self.assertIn("(fn cardinal-wire-size-s_Dyn", stubs)
+        self.assertIn("(fn cardinal-wire-size-v_u16", stubs)
+        self.assertIn("cardinal-wire-size-bytes", stubs)
+        self.assertIn("cardinal-wire-size-str", stubs)
+        self.assertIn("cardinal-wire-precheck", stubs)
+
+        def fn_block(name):
+            start = stubs.index(f"(fn {name} ")
+            nxt = stubs.find("\n(fn ", start + 1)
+            return stubs[start:nxt if nxt != -1 else len(stubs)]
+
+        client = fn_block("I-echo")
+        self.assertLess(client.index("cardinal-wire-size-s_Dyn"), client.index("bytes-new"))
+        self.assertLess(client.index("cardinal-wire-size-add"), client.index("bytes-new"))
+        server = fn_block("I-echo-server")
+        self.assertLess(server.index("cardinal-wire-precheck"), server.index("bytes-new"))
+        vec_client = fn_block("I-send-vec")
+        self.assertLess(vec_client.index("cardinal-wire-size-v_bytes"), vec_client.index("bytes-new"))
+
+        p, t = build_ipc(src, max_wire=32)
+        dyn = p.call("mk-dyn", ["abc", b"xyz"])
+        out = p.call("I-echo", [5, dyn])
+        self.assertEqual(p.call("I-echo-str", [5, "ok"]), "ok")
+        # 4 + (4+1) + (4+2) = 15 fits; an oversized vector traps before transport.
+        vb = p.call("mk-vec-bytes", [])
+        self.assertIsNone(p.call("I-send-vec", [5, vb]))
+        self.assertEqual(len(t.oneway_calls), 1)
+        big = p.call("mk-dyn", ["abcdefghijklmnop", b"12345678"])
+        before_calls = len(t.calls)
+        with self.assertRaises(RuntimeError_) as cm:
+            p.call("I-echo", [5, big])
+        self.assertIn("wire size exceeds limit", str(cm.exception))
+        self.assertEqual(len(t.calls), before_calls)
+        # Oversized oneway request also traps before transport.
+        with self.assertRaises(RuntimeError_) as cm:
+            p.call("I-echo-str", [5, "é" * 15])  # 4 + 30 > 32
+        self.assertIn("wire size exceeds limit", str(cm.exception))
+        # Server reply size is prechecked too (impl returns fixed oversized str).
+        src_big = """
+        (interface B (op big [x bytes] -> bytes))
+        (fn B-big-impl [x bytes] -> bytes (bytes-from-str "123456789"))
+        """
+        pb, tb = build_ipc(src_big, max_wire=8)
+        before = len(tb.calls)
+        with self.assertRaises(RuntimeError_) as cm:
+            pb.call("B-big-server", [bytearray(struct.pack("<I", 0))])
+        self.assertIn("wire size exceeds limit", str(cm.exception))
+        self.assertEqual(len(tb.calls), before)
+
     def test_generator_rejects_unsupported_wire_shapes(self):
         bad_sources = [
             "(interface I (op f [x void] -> u32))",

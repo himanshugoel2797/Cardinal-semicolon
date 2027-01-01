@@ -1040,6 +1040,11 @@ class TypeChecker:
                 raise self.err("(len str)", node)
             self.check_expr(node[1], env, STR)
             return U64
+        if h == "str-byte-len":
+            if len(node) != 2:
+                raise self.err("(str-byte-len str)", node)
+            self.check_expr(node[1], env, STR)
+            return U64
         if h == "str-concat":
             if len(node) < 2:
                 raise self.err("(str-concat str...)", node)
@@ -1823,6 +1828,11 @@ class Interpreter:
         if h == "len":
             s = self.eval(node[1], env)
             return len(s)
+        if h == "str-byte-len":
+            s = self.eval(node[1], env)
+            if not isinstance(s, str) or isinstance(s, Symbol):
+                raise RuntimeError_("str-byte-len requires a string")
+            return len(s.encode("utf-8"))
         if h == "str-concat":
             return "".join(str(self.eval(a, env)) for a in node[1:])
         if h == "int->str":
