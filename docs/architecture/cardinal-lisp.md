@@ -311,3 +311,34 @@ The hard parts are not the parser or type checker; they are the native backend
 and runtime/memory model (buffers, strings, allocators, host I/O). Those should
 be designed as explicit language/library features, not hidden C/libc
 assumptions.
+
+## Known prototype limitations
+
+These are intentionally documented rather than hidden; they are not all equal
+in priority:
+
+- **`set-field!` aliases struct values in the interpreter.** `StructValue` is
+  mutated by reference so generated wire cursors work, but passing a struct to
+  a function can mutate the caller's value. Before the language semantics
+  freeze this should become explicit mutable/ref semantics or a value-returning
+  update form. Generated stubs rely on the current behavior.
+- **Dynamic encode checks `max_wire` after building the buffer.** A huge local
+  `bytes`/`vec` can allocate before the bound check. Production service code
+  should pre-validate lengths or add encoded-size estimation before
+  allocation.
+- **`f32` bitcasts can quiet signaling-NaN payloads** because values pass
+  through Python's double representation. `f64` round-trips exactly. This is a
+  reference-interpreter edge case; a native backend can preserve bits exactly.
+- **Descriptor binary omits module/imports/exports metadata** (available in
+  `Program.describe()`); type IDs are FNV-1a32 with collision detection, not a
+  cryptographic hash.
+- **C bridge header uses a static descriptor array**; include it in one
+  translation unit (or move the definition to a generated `.c` later) to avoid
+  duplicate blobs in the same section.
+- **Native compiler backend is still partial:** structs/enums/match, strings,
+  bytes/vec, and cap codegen are not yet implemented there, so generated IPC
+  stubs currently run under the interpreter/type-checker.
+- **Enum payloads remain fixed-size in IPC wire stubs**; dynamic payloads are
+  rejected by the generator.
+- The C descriptor validator uses a sorted type-ID table/binary search; other
+  descriptor validation remains intentionally simple and bounded.

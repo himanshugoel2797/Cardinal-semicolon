@@ -172,13 +172,27 @@ static uint64_t crdt_fnv1a64_three(const uint8_t *a, size_t alen,
     return h;
 }
 
+static int crdt_cmp_u32(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
 static bool crdt_has_type(const uint32_t *ids, uint32_t n, uint32_t id)
 {
     if (id == 0)
         return false;
-    for (uint32_t i = 0; i < n; i++)
-        if (ids[i] == id)
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (ids[mid] == id)
             return true;
+        if (ids[mid] < id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
     return false;
 }
 
@@ -248,7 +262,8 @@ static cs_error crdt_parse(const void *data, size_t len, const char *target_ifac
     if (crdt_fnv1a64(b + payload_start, len - payload_start) != schema_hash)
         return CS_FAILURE;
 
-    // Pass 1: collect type IDs.
+    // Collect type IDs and parse type structures (references validated in
+    // the next pass after sorting IDs).
     uint32_t *type_ids = NULL;
     if (ntypes > 0) {
         type_ids = (uint32_t *)malloc((size_t)ntypes * sizeof(uint32_t));
@@ -256,37 +271,11 @@ static cs_error crdt_parse(const void *data, size_t len, const char *target_ifac
             return CS_OUTOFMEM;
     }
     uint32_t got = 0;
-    crdt_rd_t p1 = { b, len, payload_start };
-    for (uint32_t i = 0; i < ntypes; i++) {
-        uint32_t id = 0;
-        if (!crdt_u32(&p1, &id) || id == 0 || crdt_has_type(type_ids, got, id)) {
-            free(type_ids);
-            return CS_FAILURE;
-        }
-        type_ids[got++] = id;
-        // Rewind and use the full skipper (id already read, so skip remainder
-        // manually by resetting to just before id).
-        p1.off -= 4;
-        if (!crdt_skip_type(&p1)) {
-            free(type_ids);
-            return CS_FAILURE;
-        }
-    }
-    free(type_ids);
-    type_ids = NULL;
-
-    // Pass 2: allocate IDs again and validate all references and hashes.
-    if (ntypes > 0) {
-        type_ids = (uint32_t *)malloc((size_t)ntypes * sizeof(uint32_t));
-        if (type_ids == NULL)
-            return CS_OUTOFMEM;
-    }
-    got = 0;
     crdt_rd_t r2 = { b, len, payload_start };
     for (uint32_t i = 0; i < ntypes; i++) {
         uint32_t id = 0, size = 0, align = 0, u = 0;
         uint8_t kind = 0;
-        if (!crdt_u32(&r2, &id) || id == 0 || crdt_has_type(type_ids, got, id) ||
+        if (!crdt_u32(&r2, &id) || id == 0 ||
             !crdt_str(&r2, NULL, NULL) || !crdt_u8(&r2, &kind) ||
             !crdt_u32(&r2, &size) || !crdt_u32(&r2, &align)) {
             free(type_ids);
@@ -334,6 +323,15 @@ static cs_error crdt_parse(const void *data, size_t len, const char *target_ifac
         } else {
             free(type_ids);
             return CS_FAILURE;
+        }
+    }
+    if (got > 1) {
+        qsort(type_ids, got, sizeof(uint32_t), crdt_cmp_u32);
+        for (uint32_t i = 1; i < got; i++) {
+            if (type_ids[i] == type_ids[i - 1]) {
+                free(type_ids);
+                return CS_FAILURE;
+            }
         }
     }
 
