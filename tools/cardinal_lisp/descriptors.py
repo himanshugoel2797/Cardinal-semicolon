@@ -11,6 +11,7 @@ Two layers:
 The binary format is deliberately simple and pointer-free:
   header: "CRDT" u16 version(2) u16 flags u64 schema_hash
           u32 ntypes u32 ninterfaces u32 nfunctions
+          flags bit0 = reflect enabled, bit1 = module metadata present
           (schema_hash is FNV-1a64 over the encoded payload after the header)
   string: u32 byte_len + UTF-8 bytes
   type:   u32 id, string name, u8 kind, u32 size, u32 align, kind-specific body
@@ -26,7 +27,9 @@ The binary format is deliberately simple and pointer-free:
           the interface hash.
   fn:     string name, u8 flags(bit0 extern), u32 nparams; param: string name,
           u32 type_id; u32 return_type_id; extern: string module
-  module/imports/exports metadata is not carried in the binary blob.
+  metadata (present when flags bit1 is set, appended after functions):
+          u8 has_module; if 1: string module;
+          u32 nimports; string imports...; u32 nexports; string exports...
 """
 
 from __future__ import annotations
@@ -173,6 +176,29 @@ def interface_schema_hash(iface: Dict[str, Any], types_bytes: bytes = b"") -> in
     return fnv1a64(_encode_interface_body(iface, types_bytes))
 
 
+def _has_metadata(desc: Dict[str, Any]) -> bool:
+    return (desc.get("module") is not None or bool(desc.get("imports")) or
+            bool(desc.get("exports")))
+
+
+def _encode_metadata(desc: Dict[str, Any]) -> bytes:
+    out = bytearray()
+    mod = desc.get("module")
+    if mod is None:
+        out.append(0)
+    else:
+        out.append(1)
+        _encode_str(out, str(mod))
+    for key in ("imports", "exports"):
+        entries = desc.get(key, [])
+        if len(entries) > MAX_MEMBERS:
+            raise DescriptorError(f"too many {key} in descriptor")
+        out += len(entries).to_bytes(4, "little")
+        for entry in entries:
+            _encode_str(out, str(entry))
+    return bytes(out)
+
+
 def _encode_payload(desc: Dict[str, Any]) -> bytes:
     payload = bytearray()
     payload += _encode_types(desc)
@@ -190,6 +216,8 @@ def _encode_payload(desc: Dict[str, Any]) -> bytes:
         payload += int(fn["return_type_id"]).to_bytes(4, "little")
         if fn["extern"]:
             _encode_str(payload, fn.get("module", ""))
+    if _has_metadata(desc):
+        payload += _encode_metadata(desc)
     return bytes(payload)
 
 
@@ -475,7 +503,8 @@ def encode_descriptors(checked: CheckedProgram) -> bytes:
     out = bytearray()
     out += MAGIC
     _put_u16(out, VERSION)
-    _put_u16(out, 1 if checked.reflect_enabled else 0)
+    flags = (1 if checked.reflect_enabled else 0) | (2 if _has_metadata(desc) else 0)
+    _put_u16(out, flags)
     out += int(desc["schema_hash"] & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little")
     _put_u32(out, len(desc["types"]))
     _put_u32(out, len(desc["interfaces"]))
@@ -541,7 +570,7 @@ def decode_descriptors(data: bytes) -> Dict[str, Any]:
     if version != VERSION:
         raise DescriptorError(f"unsupported descriptor version {version}")
     flags = r.u16()
-    if flags & ~1:
+    if flags & ~3:
         raise DescriptorError("unknown descriptor flags")
     r.need(8)
     schema_hash = int.from_bytes(data[r.off:r.off + 8], "little")
@@ -667,6 +696,22 @@ def decode_descriptors(data: bytes) -> Dict[str, Any]:
             fn["module"] = r.string()
         functions.append(fn)
 
+    module = None
+    imports: List[str] = []
+    exports: List[str] = []
+    if flags & 2:
+        has_module = r.u8()
+        if has_module not in (0, 1):
+            raise DescriptorError("invalid descriptor has_module flag")
+        if has_module:
+            module = r.string()
+        for target in (imports, exports):
+            count = r.u32()
+            if count > MAX_MEMBERS:
+                raise DescriptorError("too many module metadata entries")
+            for _ in range(count):
+                target.append(r.string())
+
     if r.off != len(data):
         raise DescriptorError("trailing bytes in descriptor blob")
 
@@ -698,9 +743,9 @@ def decode_descriptors(data: bytes) -> Dict[str, Any]:
             raise DescriptorError("function return references unknown type id")
 
     return {
-        "module": None,
-        "imports": [],
-        "exports": [],
+        "module": module,
+        "imports": imports,
+        "exports": exports,
         "reflect_enabled": bool(flags & 1),
         "schema_hash": schema_hash,
         "types": types,

@@ -522,13 +522,17 @@ static void test_crdt_header_errors(void)
         CHECK_EQ_U(crdt_validate(buf, GEN_LEN, NULL), CS_FAILURE);
     }
 
-    // Flags bit0 is the reflect flag; both values are valid headers.
+    // Flags bit0 is reflect, bit1 marks appended module metadata; both
+    // reflect values are valid when metadata is present.
     gen_copy(buf);
-    put_u16le(buf + 6, 0);
+    put_u16le(buf + 6, 2);
     CHECK_EQ_U(crdt_validate(buf, GEN_LEN, NULL), CS_OK);
     gen_copy(buf);
-    put_u16le(buf + 6, 1);
+    put_u16le(buf + 6, 3);
     CHECK_EQ_U(crdt_validate(buf, GEN_LEN, NULL), CS_OK);
+    gen_copy(buf);
+    put_u16le(buf + 6, 4);
+    CHECK_EQ_U(crdt_validate(buf, GEN_LEN, NULL), CS_FAILURE);
 
     // Oversized header counts (bounds enforced before allocation/loops).
     gen_copy(buf);

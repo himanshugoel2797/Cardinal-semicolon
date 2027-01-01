@@ -236,6 +236,24 @@ static bool crdt_skip_type(crdt_rd_t *r)
     return false;
 }
 
+static bool crdt_skip_metadata(crdt_rd_t *r)
+{
+    uint8_t has_module = 0;
+    uint32_t count = 0;
+    if (!crdt_u8(r, &has_module) || has_module > 1u)
+        return false;
+    if (has_module && !crdt_str(r, NULL, NULL))
+        return false;
+    for (int part = 0; part < 2; part++) {
+        if (!crdt_u32(r, &count) || count > CRDT_MAX_MEMBERS)
+            return false;
+        for (uint32_t i = 0; i < count; i++)
+            if (!crdt_str(r, NULL, NULL))
+                return false;
+    }
+    return true;
+}
+
 static cs_error crdt_parse(const void *data, size_t len, const char *target_iface,
                            crdt_info_t *out_info, uint64_t *out_iface_hash,
                            uint32_t *out_iface_ops)
@@ -253,7 +271,7 @@ static cs_error crdt_parse(const void *data, size_t len, const char *target_ifac
         !crdt_u64(&r, &schema_hash) || !crdt_u32(&r, &ntypes) ||
         !crdt_u32(&r, &ninterfaces) || !crdt_u32(&r, &nfunctions))
         return CS_FAILURE;
-    if ((flags & ~1u) != 0)
+    if ((flags & ~3u) != 0)
         return CS_FAILURE;
     if (ntypes > CRDT_MAX_TYPES || ninterfaces > CRDT_MAX_INTERFACES ||
         nfunctions > CRDT_MAX_FUNCTIONS)
@@ -479,6 +497,10 @@ static cs_error crdt_parse(const void *data, size_t len, const char *target_ifac
                 return CS_FAILURE;
             }
         }
+    }
+    if ((flags & 2u) != 0 && !crdt_skip_metadata(&r2)) {
+        free(type_ids);
+        return CS_FAILURE;
     }
     if (r2.off != len) {
         free(type_ids);

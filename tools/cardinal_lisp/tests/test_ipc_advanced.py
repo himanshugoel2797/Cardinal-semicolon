@@ -992,7 +992,7 @@ class DescriptorV2Tests(unittest.TestCase):
         self.assertEqual(raw[:4], b"CRDT")
         self.assertEqual(struct.unpack_from("<H", raw, 4)[0], VERSION)
         self.assertEqual(VERSION, 2)
-        self.assertEqual(struct.unpack_from("<H", raw, 6)[0], 1)
+        self.assertEqual(struct.unpack_from("<H", raw, 6)[0], 3)
         self.assertEqual(struct.unpack_from("<Q", raw, 8)[0], desc["schema_hash"])
         self.assertEqual(struct.unpack_from("<I", raw, 16)[0], len(desc["types"]))
         self.assertEqual(struct.unpack_from("<I", raw, 20)[0], len(desc["interfaces"]))
@@ -1005,6 +1005,9 @@ class DescriptorV2Tests(unittest.TestCase):
         self.assertEqual(dec["types"], desc["types"])
         self.assertEqual(dec["interfaces"], desc["interfaces"])
         self.assertEqual(dec["functions"], desc["functions"])
+        self.assertEqual(dec["module"], desc["module"])
+        self.assertEqual(dec["imports"], desc["imports"])
+        self.assertEqual(dec["exports"], desc["exports"])
         # JSON serializability of describe().
         self.assertIsInstance(json.dumps(desc), str)
 
@@ -1180,12 +1183,20 @@ class DescriptorV2Tests(unittest.TestCase):
         self.assertFalse(desc["reflect_enabled"])
         self.assertNotEqual(desc["schema_hash"], 0)
         self.assertEqual(desc["interfaces"], [])
-        # Direct encoding still produces a valid blob with flags=0.
+        # Direct encoding still produces a valid blob; reflect=0, metadata=1.
         raw = encode_descriptors(p.checked)
-        self.assertEqual(struct.unpack_from("<H", raw, 6)[0], 0)
+        self.assertEqual(struct.unpack_from("<H", raw, 6)[0], 2)
         dec = decode_descriptors(raw)
         self.assertFalse(dec["reflect_enabled"])
+        self.assertEqual(dec["module"], "plain")
         self.assertEqual(dec["schema_hash"], desc["schema_hash"])
+        # A program with no module metadata keeps flags=0.
+        raw_plain = encode_descriptors(Program("(fn f [] -> i64 1)").checked)
+        self.assertEqual(struct.unpack_from("<H", raw_plain, 6)[0], 0)
+        dec_plain = decode_descriptors(raw_plain)
+        self.assertIsNone(dec_plain["module"])
+        self.assertEqual(dec_plain["imports"], [])
+        self.assertEqual(dec_plain["exports"], [])
 
 
 # ---------------------------------------------------------------------------
@@ -1402,6 +1413,8 @@ class DescriptorValidationTests(unittest.TestCase):
 
         # Invalid flags and oversized member counts.
         cases = [
+            ("unknown descriptor flags",
+             _blob(types=[prim], flags=4)),
             ("iface op flags",
              _blob(types=[prim], ifaces=[_iface_entry("I", [_op("f", 2, [], 1)], types_bytes=prim)])),
             ("iface nops too many",

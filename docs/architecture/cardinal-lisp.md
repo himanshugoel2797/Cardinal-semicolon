@@ -196,7 +196,9 @@ compiler emit a bounded, pointer-free descriptor blob:
   flags, overall 64-bit schema hash, counts, length-prefixed UTF-8 strings,
   type descriptors (primitive/struct/enum/vec, size/align/fields/offsets/
   variants), interface descriptors (name, interface schema hash, ops/params/
-  return types/oneway flag), and function signatures (extern flag + module).
+  return types/oneway flag), function signatures (extern flag + module), and
+  optional module/imports/exports metadata (flags bit1, appended after
+  functions).
 - `describe_program()` returns `schema_hash` and per-interface `schema_hash`;
   the overall schema hash is FNV-1a64 over the canonical encoded payload and
   each interface hash covers the encoded type section + interface name +
@@ -345,8 +347,9 @@ assumptions.
 These are intentionally documented rather than hidden; they are not all equal
 in priority:
 
-- **Descriptor binary omits module/imports/exports metadata** (available in
-  `Program.describe()`); type IDs are FNV-1a32 with collision detection, not a
+- **Descriptor binary module/imports/exports metadata** is appended after the
+  function table when present (header flags bit1), so older blobs without the
+  flag remain readable; type IDs are FNV-1a32 with collision detection, not a
   cryptographic hash.
 - **Native compiler backend is still partial:** structs/enums/match, strings,
   bytes/vec, cap, and mutable parameters/`set-field!` codegen are not yet
