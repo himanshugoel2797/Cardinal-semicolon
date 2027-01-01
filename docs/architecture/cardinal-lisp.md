@@ -327,9 +327,10 @@ A practical bootstrap path:
    semantics with tests; mutable `bytes`/`(vec T)` collections and host externs
    are already available for compiler/tool experiments.
 2. **Stage 1 — Python compiler -> native x86-64 ELF/CELF (in progress):** the
-   integer/bool and float core now emits x86-64 assembly and assembles cleanly;
-   next add structs/enums/match, collections, and direct ELF/CELF emission for
-   a Cardinal ABI.
+   integer/bool, float, `cap`, and scalar-`match` core now emits x86-64
+   assembly and assembles cleanly; next add structs/enums, collections,
+   mutable parameters/`set-field!`, and direct ELF/CELF emission for a
+   Cardinal ABI.
 3. **Grow the language for compiler-writing:** arrays/slices, pointers/regions/
    capability types, explicit allocator/region APIs, maybe maps/hash tables in
    a small standard module.
@@ -350,14 +351,12 @@ assumptions.
 These are intentionally documented rather than hidden; they are not all equal
 in priority:
 
-- **Descriptor binary module/imports/exports metadata** is appended after the
-  function table when present (header flags bit1), so older blobs without the
-  flag remain readable; type IDs are FNV-1a32 with collision detection, not a
-  cryptographic hash.
-- **Native compiler backend is still partial:** structs/enums/match, strings,
-  bytes/vec, cap, and mutable parameters/`set-field!` codegen are not yet
-  implemented there, so generated IPC stubs currently run under the
-  interpreter/type-checker.
+- **Native compiler backend is still partial:** structs/enums (including
+  enum/string/float match patterns), strings, bytes/vec, mutable
+  parameters/`set-field!`, and builtins are not yet implemented there; scalar
+  `cap` and scalar `match` are supported. Generated IPC stubs currently run
+  under the interpreter/type-checker.
+- Type IDs are FNV-1a32 with collision detection, not a cryptographic hash.
 - **Descriptor function metadata does not encode parameter mutability**
   (interface/extern parameters are immutable by value); mutability is a
   call-site binding property, not part of the IPC wire schema.
