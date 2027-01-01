@@ -53,7 +53,7 @@ from descriptors import (  # noqa: E402
     schema_compatible,
     type_id,
 )
-from c_bridge import generate_header  # noqa: E402
+from c_bridge import generate_header, generate_source  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -1421,6 +1421,75 @@ class CBridgeTests(unittest.TestCase):
         self.assertIn("#ifndef CARDINAL_MY_PREFIX_DESCRIPTOR_H", sanitized)
         self.assertIn("#define MY_PREFIX_SCHEMA_HASH", sanitized)
         self.assertEqual(_extract_header_descriptor_bytes(sanitized, "my_prefix"), raw)
+
+    def test_split_header_and_source_avoid_duplicate_descriptor_blobs(self):
+        raw = Program(DESCRIPTOR_SOURCE).descriptor_bytes()
+        header = generate_header(DESCRIPTOR_SOURCE, prefix="demo", include_definition=False)
+        source = generate_source(DESCRIPTOR_SOURCE, prefix="demo")
+        self.assertIn("extern const unsigned char demo_cardinal_types[];", header)
+        self.assertIn("extern const size_t demo_cardinal_types_len;", header)
+        self.assertNotIn("static const unsigned char", header)
+        self.assertIn("const unsigned char demo_cardinal_types[]", source)
+        self.assertNotIn("static const unsigned char", source)
+        self.assertIn("const size_t demo_cardinal_types_len", source)
+        m = re.search(r"const unsigned char demo_cardinal_types\[\][^{]*\{(.*?)\};", source, re.S)
+        self.assertIsNotNone(m)
+        self.assertEqual(bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", m.group(1))), raw)
+
+        # CLI writes both files and the header contains declarations only.
+        with tempfile.TemporaryDirectory() as td:
+            cardl = os.path.join(td, "mod.cardl")
+            hdr = os.path.join(td, "demo.h")
+            src = os.path.join(td, "demo.c")
+            with open(cardl, "w", encoding="utf-8") as f:
+                f.write(DESCRIPTOR_SOURCE)
+            r = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "c_bridge.py"),
+                 cardl, "--header", hdr, "--source", src, "--prefix", "demo"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(hdr, encoding="utf-8") as f:
+                self.assertIn("extern const unsigned char demo_cardinal_types[];", f.read())
+            with open(src, encoding="utf-8") as f:
+                self.assertIn("const unsigned char demo_cardinal_types[]", f.read())
+
+        clang = shutil.which("clang")
+        if clang is not None:
+            with tempfile.TemporaryDirectory() as td:
+                hp = os.path.join(td, "demo.h")
+                sp = os.path.join(td, "demo.c")
+                a = os.path.join(td, "a.c")
+                b = os.path.join(td, "b.c")
+                with open(hp, "w", encoding="utf-8") as f:
+                    f.write(header)
+                with open(sp, "w", encoding="utf-8") as f:
+                    f.write(source)
+                with open(a, "w", encoding="utf-8") as f:
+                    f.write('#include "demo.h"\nsize_t a_len(void) { return demo_cardinal_types_len; }\n')
+                with open(b, "w", encoding="utf-8") as f:
+                    f.write('#include "demo.h"\n#include <stddef.h>\nsize_t a_len(void);\n'
+                            'int main(void) { return (a_len() == demo_cardinal_types_len'
+                            ' && DEMO_SCHEMA_HASH != 0) ? 0 : 1; }\n')
+                objs = []
+                for i, srcp in enumerate((sp, a, b)):
+                    op = os.path.join(td, f"o{i}.o")
+                    rr = subprocess.run([clang, "-c", srcp, "-o", op],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    self.assertEqual(rr.returncode, 0, rr.stderr)
+                    objs.append(op)
+                exe = os.path.join(td, "check")
+                rr = subprocess.run([clang, *objs, "-o", exe],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertEqual(rr.returncode, 0, rr.stderr)
+                rr = subprocess.run([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertEqual(rr.returncode, 0, rr.stderr)
+                objdump = shutil.which("objdump")
+                if objdump is not None:
+                    for obj in objs[1:]:
+                        r2 = subprocess.run([objdump, "-h", obj],
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        if r2.returncode == 0:
+                            self.assertNotIn(".cardinal_types", r2.stdout)
 
     def test_missing_reflect_is_an_error(self):
         with self.assertRaises(ValueError) as cm:

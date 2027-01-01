@@ -209,6 +209,9 @@ compiler emit a bounded, pointer-free descriptor blob:
 - C bridge: `tools/cardinal_lisp/c_bridge.py` emits a C header with schema and
   interface hash/op constants plus the descriptor array in `.cardinal_types`
   (so host-Clang-built CELF modules carry the same metadata as TinyCC images).
+  By default the header embeds a `static const` array for single-TU use; pass
+  `--source out.c` to generate a declarations-only header plus one `.c`
+  definition so multiple TUs can include the header without duplicate blobs.
   The C-side validator lives in `modules/inc/SysIPC/crdt.h` and
   `modules/SysIPC/src/crdt.c` (`crdt_validate`, `crdt_find_interface`,
   `crdt_interface_compatible`), compiled into SysIPC and covered by host and
@@ -345,9 +348,6 @@ in priority:
 - **Descriptor binary omits module/imports/exports metadata** (available in
   `Program.describe()`); type IDs are FNV-1a32 with collision detection, not a
   cryptographic hash.
-- **C bridge header uses a static descriptor array**; include it in one
-  translation unit (or move the definition to a generated `.c` later) to avoid
-  duplicate blobs in the same section.
 - **Native compiler backend is still partial:** structs/enums/match, strings,
   bytes/vec, cap, and mutable parameters/`set-field!` codegen are not yet
   implemented there, so generated IPC stubs currently run under the
