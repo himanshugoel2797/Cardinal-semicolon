@@ -375,13 +375,13 @@ class StubGenerator:
         self.emit("(fn cardinal-wire-require-max [b bytes max u64] -> void")
         self.emit('  (if (> (bytes-len b) max) (panic "wire size exceeds limit") (do)))')
         self.emit("")
-        self.emit("(fn cardinal-wire-skip [c CardinalWireCursor n u64] -> void")
+        self.emit("(fn cardinal-wire-skip [(mut c CardinalWireCursor) n u64] -> void")
         self.emit("  (let [off (field c off)]")
         self.emit("    (do")
         self.emit("      (cardinal-wire-need c n)")
         self.emit("      (set-field! c off (+ off n)))))")
         self.emit("")
-        self.emit("(fn cardinal-wire-skip-zero [c CardinalWireCursor n u64] -> void")
+        self.emit("(fn cardinal-wire-skip-zero [(mut c CardinalWireCursor) n u64] -> void")
         self.emit("  (let [b (field c b) off (field c off)]")
         self.emit("    (do")
         self.emit("      (cardinal-wire-need c n)")
@@ -493,7 +493,7 @@ class StubGenerator:
         self.emit("(fn cardinal-wire-get-f64 [b bytes off u64] -> f64 (bits-f64 (cardinal-wire-get-u64 b off)))")
         self.emit("")
         # Cursor decoders
-        self.emit("""(fn cardinal-wire-decode-u8 [c CardinalWireCursor] -> u8
+        self.emit("""(fn cardinal-wire-decode-u8 [(mut c CardinalWireCursor)] -> u8
   (let [b (field c b) off (field c off)]
     (do
       (cardinal-wire-need c 1)
@@ -511,22 +511,22 @@ class StubGenerator:
             ("f32", 4, "cardinal-wire-get-f32", "f32"),
             ("f64", 8, "cardinal-wire-get-f64", "f64"),
         ]:
-            self.emit(f"""(fn cardinal-wire-decode-{name} [c CardinalWireCursor] -> {typ}
+            self.emit(f"""(fn cardinal-wire-decode-{name} [(mut c CardinalWireCursor)] -> {typ}
   (let [b (field c b) off (field c off)]
     (do
       (cardinal-wire-need c {size})
       (let [v ({getter} b off)]
         (do (set-field! c off (+ off {size})) v)))))""")
-        self.emit("""(fn cardinal-wire-decode-i8 [c CardinalWireCursor] -> i8
+        self.emit("""(fn cardinal-wire-decode-i8 [(mut c CardinalWireCursor)] -> i8
   (let [b (field c b) off (field c off)]
     (do
       (cardinal-wire-need c 1)
       (let [v (cardinal-wire-get-i8 b off)]
         (do (set-field! c off (+ off 1)) v)))))""")
-        self.emit("""(fn cardinal-wire-decode-bool [c CardinalWireCursor] -> bool
+        self.emit("""(fn cardinal-wire-decode-bool [(mut c CardinalWireCursor)] -> bool
   (let [v (cardinal-wire-decode-u8 c)]
     (if (== v 0) false (if (== v 1) true (panic "wire bool out of range")))))""")
-        self.emit("""(fn cardinal-wire-decode-bytes [c CardinalWireCursor] -> bytes
+        self.emit("""(fn cardinal-wire-decode-bytes [(mut c CardinalWireCursor)] -> bytes
   (let [n (as (cardinal-wire-decode-u32 c) u64)]
     (do
       (cardinal-wire-need c n)
@@ -539,7 +539,7 @@ class StubGenerator:
               (set! i (+ i 1)))
             (set-field! c off (+ off n))
             out))))))""")
-        self.emit("(fn cardinal-wire-decode-str [c CardinalWireCursor] -> str (bytes-to-str (cardinal-wire-decode-bytes c)))")
+        self.emit("(fn cardinal-wire-decode-str [(mut c CardinalWireCursor)] -> str (bytes-to-str (cardinal-wire-decode-bytes c)))")
         self.emit("")
 
     # ------------------------------------------------------------------
@@ -559,7 +559,7 @@ class StubGenerator:
                     self.emit(f"    {self.encode_expr(f.ty, 'b', f'(field v {f.name})')}")
                 self.emit("    (do)))")
             self.emit("")
-            self.emit(f"(fn cardinal-wire-decode-{tn} [c CardinalWireCursor] -> {ty.name}")
+            self.emit(f"(fn cardinal-wire-decode-{tn} [(mut c CardinalWireCursor)] -> {ty.name}")
             if not sdef.fields:
                 self.emit(f"  ({ty.name}))")
             else:
@@ -609,7 +609,7 @@ class StubGenerator:
                     self.emit(f"          (cardinal-wire-pad b {pad})))")
             self.emit("    ))")
             self.emit("")
-            self.emit(f"(fn cardinal-wire-decode-{tn} [c CardinalWireCursor] -> {ty.name}")
+            self.emit(f"(fn cardinal-wire-decode-{tn} [(mut c CardinalWireCursor)] -> {ty.name}")
             self.emit("  (match (cardinal-wire-decode-u32 c)")
             for idx, v in enumerate(edef.variants):
                 pad = max_payload - payload_sizes[idx]
@@ -649,7 +649,7 @@ class StubGenerator:
             self.emit("      (set! i (+ i 1)))")
             self.emit("    (do)))")
             self.emit("")
-            self.emit(f"(fn cardinal-wire-decode-{tn} [c CardinalWireCursor] -> {tname}")
+            self.emit(f"(fn cardinal-wire-decode-{tn} [(mut c CardinalWireCursor)] -> {tname}")
             self.emit("  (let [n (as (cardinal-wire-decode-u32 c) u64)]")
             self.emit(f"    (let [out (vec-new {elem_type})]")
             self.emit("      (do")
@@ -715,7 +715,8 @@ class StubGenerator:
                     self.emit(f"            (cardinal-wire-require-len {rep_var} {rep_fixed})")
                 if op.ret != VOID:
                     dec = self.decode_expr(op.ret, cur_var)
-                    self.emit(f"            (let [{cur_var} (CardinalWireCursor {rep_var} 0)]")
+                    self.emit("            (do")
+                    self.emit(f"              (var {cur_var} CardinalWireCursor (CardinalWireCursor {rep_var} 0))")
                     self.emit(f"              (let [{res_var} {dec}]")
                     self.emit("                (do")
                     self.emit(f"                  (cardinal-wire-cursor-end {cur_var})")
@@ -743,7 +744,8 @@ class StubGenerator:
             if req_fixed is not None:
                 self.emit(f"    (cardinal-wire-require-len {srv_req} {req_fixed})")
             if op.params:
-                self.emit(f"    (let [{srv_cur} (CardinalWireCursor {srv_req} 0)]")
+                self.emit("    (do")
+                self.emit(f"      (var {srv_cur} CardinalWireCursor (CardinalWireCursor {srv_req} 0))")
                 bindings = []
                 for pname, pty in op.params:
                     bindings.append(f"{pname} {self.decode_expr(pty, srv_cur)}")

@@ -540,6 +540,7 @@ class CompilerTests(unittest.TestCase):
     def test_unsupported_constructs_raise_compile_error(self):
         cases = [
             ("struct parameter", "(type P (struct [x i64])) (fn f [p P] -> i64 0)"),
+            ("mutable parameter", "(fn f [(mut x i64)] -> void (set! x 1))"),
             (
                 "struct constructor",
                 "(type P (struct [x i64])) (fn f [] -> i64 (let [p (P 1)] 0))",

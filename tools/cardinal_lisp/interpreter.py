@@ -17,8 +17,8 @@ import math
 import re
 import struct
 import sys
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 # When this file is executed as a script, make lazy imports of `interpreter`
 # (e.g. descriptors.py) resolve to the already-running module so type classes
@@ -435,6 +435,7 @@ class FnDef:
     ret: Type
     body: List[Any]
     line: int
+    mut_params: Set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -649,20 +650,40 @@ class TypeChecker:
             raise self.err(f"duplicate function/extern '{name}'", form)
         params_node = form[2]
         if not isinstance(params_node, SVector):
-            raise self.err("function parameters must be [name type ...]", params_node)
-        if len(params_node) % 2 != 0:
-            raise self.err("function parameters must be [name type ...] pairs", params_node)
+            raise self.err("function parameters must be [name type ...] or [(mut name type) ...]", params_node)
         params: List[Tuple[str, Type]] = []
+        mut_params: Set[str] = set()
         seen = set()
-        for i in range(0, len(params_node), 2):
-            pname_node = params_node[i]
-            if not isinstance(pname_node, Symbol):
-                raise self.err("parameter name must be a symbol", pname_node)
+        i = 0
+        while i < len(params_node):
+            item = params_node[i]
+            if isinstance(item, SList):
+                if (len(item) != 3 or not isinstance(item[0], Symbol) or
+                        item[0] != "mut" or not isinstance(item[1], Symbol)):
+                    raise self.err("mutable parameter must be (mut name type)", item)
+                pname_node = item[1]
+                ptype_node = item[2]
+                is_mut = True
+                i += 1
+            elif isinstance(item, Symbol):
+                if i + 1 >= len(params_node):
+                    raise self.err("function parameters must be [name type ...] pairs or (mut name type)", item)
+                pname_node = item
+                ptype_node = params_node[i + 1]
+                if (isinstance(ptype_node, SList) and ptype_node and
+                        isinstance(ptype_node[0], Symbol) and ptype_node[0] == "mut"):
+                    raise self.err("mutable parameter must be (mut name type)", ptype_node)
+                is_mut = False
+                i += 2
+            else:
+                raise self.err("parameter must be name type or (mut name type)", item)
             pname = str(pname_node)
             if pname in seen:
                 raise self.err(f"duplicate parameter '{pname}'", pname_node)
             seen.add(pname)
-            params.append((pname, self.parse_type(params_node[i + 1])))
+            params.append((pname, self.parse_type(ptype_node)))
+            if is_mut:
+                mut_params.add(pname)
         if not isinstance(form[3], Symbol) or form[3] != "->":
             raise self.err("expected '-> return-type' after parameters", form[3] if len(form) > 3 else form)
         if len(form) < 5:
@@ -671,7 +692,7 @@ class TypeChecker:
         body = form[5:]
         if not body:
             raise self.err("function body cannot be empty", form)
-        self.prog.functions[name] = FnDef(name, params, ret, body, form_line(form))
+        self.prog.functions[name] = FnDef(name, params, ret, body, form_line(form), mut_params)
 
     def parse_params(self, params_node: Any, what: str) -> List[Tuple[str, Type]]:
         if not isinstance(params_node, SVector) or len(params_node) % 2 != 0:
@@ -679,8 +700,13 @@ class TypeChecker:
         params: List[Tuple[str, Type]] = []
         seen = set()
         for i in range(0, len(params_node), 2):
+            if isinstance(params_node[i], SList):
+                raise self.err(f"mutable parameters are only allowed on functions, not {what}", params_node[i])
             if not isinstance(params_node[i], Symbol):
                 raise self.err(f"{what} parameter name must be a symbol", params_node[i])
+            if (isinstance(params_node[i + 1], SList) and params_node[i + 1] and
+                    isinstance(params_node[i + 1][0], Symbol) and params_node[i + 1][0] == "mut"):
+                raise self.err(f"mutable parameters are only allowed on functions, not {what}", params_node[i + 1])
             pname = str(params_node[i])
             if pname in seen:
                 raise self.err(f"duplicate {what} parameter '{pname}'", params_node[i])
@@ -740,8 +766,13 @@ class TypeChecker:
         params: List[Tuple[str, Type]] = []
         seen = set()
         for i in range(0, len(params_node), 2):
+            if isinstance(params_node[i], SList):
+                raise self.err("mutable parameters are only allowed on functions, not externs", params_node[i])
             if not isinstance(params_node[i], Symbol):
                 raise self.err("extern parameter name must be a symbol", params_node[i])
+            if (isinstance(params_node[i + 1], SList) and params_node[i + 1] and
+                    isinstance(params_node[i + 1][0], Symbol) and params_node[i + 1][0] == "mut"):
+                raise self.err("mutable parameters are only allowed on functions, not externs", params_node[i + 1])
             pname = str(params_node[i])
             if pname in seen:
                 raise self.err(f"duplicate extern parameter '{pname}'", params_node[i])
@@ -752,12 +783,42 @@ class TypeChecker:
         ret = self.parse_type(form[5])
         self.prog.externs[name] = ExternDef(name, str(form[1]), params, ret, form_line(form))
 
+    def check_mutable_lvalue(self, node: Any, env: TypeEnv,
+                             expected: Optional[Type] = None) -> Type:
+        if isinstance(node, Symbol):
+            name = str(node)
+            ty = env.lookup(name)
+            if ty is None:
+                raise self.err(f"unknown variable '{name}'", node)
+            if not env.is_mutable(name):
+                raise self.err(
+                    f"cannot mutate immutable binding '{name}' "
+                    "(declare it with var or as a (mut name type) parameter)", node)
+            if expected is not None and ty != expected:
+                raise self.err(f"expected {type_name(expected)}, got {type_name(ty)}", node)
+            return ty
+        if (isinstance(node, SList) and len(node) == 3 and
+                isinstance(node[0], Symbol) and node[0] == "field"):
+            if not isinstance(node[2], Symbol):
+                raise self.err("(field struct-expr field-name)", node)
+            base_ty = self.check_mutable_lvalue(node[1], env)
+            if not isinstance(base_ty, StructType):
+                raise self.err(f"field access requires a struct, got {type_name(base_ty)}", node)
+            sdef = self.prog.structs[base_ty.name]
+            for f in sdef.fields:
+                if f.name == str(node[2]):
+                    if expected is not None and f.ty != expected:
+                        raise self.err(f"expected {type_name(expected)}, got {type_name(f.ty)}", node)
+                    return f.ty
+            raise self.err(f"struct '{base_ty.name}' has no field '{node[2]}'", node)
+        raise self.err("mutable target must be a mutable variable or a field path rooted at one", node)
+
     def check_fn_body(self, form: Any) -> None:
         name = str(form[1])
         fn = self.prog.functions[name]
         env = TypeEnv()
         for pname, pty in fn.params:
-            env.define(pname, pty, False)
+            env.define(pname, pty, pname in fn.mut_params)
         self._current_fn = fn
         self.loop_depth = 0
         body_ty = self.check_body(fn.body, env, fn.ret)
@@ -961,7 +1022,7 @@ class TypeChecker:
         if h == "set-field!":
             if len(node) != 4 or not isinstance(node[2], Symbol):
                 raise self.err("(set-field! struct-expr field-name value)", node)
-            st = self.check_expr(node[1], env, None)
+            st = self.check_mutable_lvalue(node[1], env)
             if not isinstance(st, StructType):
                 raise self.err(f"set-field! requires a struct, got {type_name(st)}", node)
             sdef = self.prog.structs[st.name]
@@ -1121,8 +1182,12 @@ class TypeChecker:
                     f"function '{h}' expects {len(fn.params)} arguments, got {len(node) - 1}",
                     node,
                 )
-            for arg, (_, pty) in zip(node[1:], fn.params):
-                self.check_expr(arg, env, pty)
+            mut_params = getattr(fn, "mut_params", set())
+            for arg, (pname, pty) in zip(node[1:], fn.params):
+                if pname in mut_params:
+                    self.check_mutable_lvalue(arg, env, pty)
+                else:
+                    self.check_expr(arg, env, pty)
             if expected is not None and fn.ret != expected:
                 raise self.err(f"expected {type_name(expected)}, got {type_name(fn.ret)}", node)
             return fn.ret
@@ -1423,17 +1488,69 @@ class _ContinueSignal(Exception):
     pass
 
 
+def copy_value(v: Any) -> Any:
+    """Copy value-type structs/enums; bytes and vec are mutable reference types."""
+    if isinstance(v, StructValue):
+        return StructValue(v.ty, {k: copy_value(x) for k, x in v.fields.items()})
+    if isinstance(v, EnumValue):
+        return EnumValue(v.ty, v.variant, copy_value(v.payload))
+    return v
+
+
+class ValueRef:
+    def __init__(self, mutable: bool = True):
+        self.mutable = mutable
+
+    def get(self) -> Any:
+        raise NotImplementedError
+
+    def set(self, value: Any) -> None:
+        raise NotImplementedError
+
+
+class SlotRef(ValueRef):
+    def __init__(self, value: Any, mutable: bool = True):
+        super().__init__(mutable)
+        self.value = value
+
+    def get(self) -> Any:
+        return self.value
+
+    def set(self, value: Any) -> None:
+        self.value = value
+
+
+class FieldRef(ValueRef):
+    def __init__(self, parent: ValueRef, field: str):
+        super().__init__(parent.mutable)
+        self.parent = parent
+        self.field = field
+
+    def get(self) -> Any:
+        st = self.parent.get()
+        if not isinstance(st, StructValue):
+            raise RuntimeError_("field access requires a struct")
+        return st.fields[self.field]
+
+    def set(self, value: Any) -> None:
+        st = self.parent.get()
+        if not isinstance(st, StructValue):
+            raise RuntimeError_("field access requires a struct")
+        st.fields[self.field] = value
+
+
 class RuntimeEnv:
     def __init__(self, parent: Optional["RuntimeEnv"] = None):
         self.parent = parent
-        self.vars: Dict[str, Any] = {}
-        self.mutable: Dict[str, bool] = {}
+        self.vars: Dict[str, ValueRef] = {}
 
     def define(self, name: str, value: Any, mutable: bool = False) -> None:
-        self.vars[name] = value
-        self.mutable[name] = mutable
+        self.vars[name] = SlotRef(value, mutable)
 
-    def get(self, name: str) -> Any:
+    def define_ref(self, name: str, ref: ValueRef) -> None:
+        self.vars[name] = ref
+
+    def lookup_ref(self, name: str) -> ValueRef:
         env: Optional[RuntimeEnv] = self
         while env is not None:
             if name in env.vars:
@@ -1441,16 +1558,14 @@ class RuntimeEnv:
             env = env.parent
         raise RuntimeError_(f"unknown variable '{name}'")
 
+    def get(self, name: str) -> Any:
+        return copy_value(self.lookup_ref(name).get())
+
     def set(self, name: str, value: Any) -> None:
-        env: Optional[RuntimeEnv] = self
-        while env is not None:
-            if name in env.vars:
-                if not env.mutable.get(name, False):
-                    raise RuntimeError_(f"cannot assign to immutable binding '{name}'")
-                env.vars[name] = value
-                return
-            env = env.parent
-        raise RuntimeError_(f"unknown variable '{name}'")
+        ref = self.lookup_ref(name)
+        if not ref.mutable:
+            raise RuntimeError_(f"cannot assign to immutable binding '{name}'")
+        ref.set(copy_value(value))
 
     def child(self) -> "RuntimeEnv":
         return RuntimeEnv(self)
@@ -1499,25 +1614,53 @@ class Interpreter:
         if cb is None:
             raise RuntimeError_(f"no host function bound for extern '{fn.name}'")
         try:
-            return cb(*args)
+            return copy_value(cb(*[copy_value(a) for a in args]))
         except RuntimeError_:
             raise
         except Exception as e:
             raise RuntimeError_(f"host function '{fn.name}' failed: {e}")
 
-    def call_fn(self, fn: FnDef, args: List[Any]) -> Any:
+    def call_fn(self, fn: FnDef, args: List[Any],
+                refs: Optional[Dict[int, ValueRef]] = None) -> Any:
         if len(args) != len(fn.params):
             raise RuntimeError_(f"function '{fn.name}' expects {len(fn.params)} args, got {len(args)}")
         env = RuntimeEnv()
-        for (pname, _), val in zip(fn.params, args):
-            env.define(pname, val, False)
+        for idx, ((pname, _), val) in enumerate(zip(fn.params, args)):
+            if pname in fn.mut_params:
+                ref = refs.get(idx) if refs is not None else None
+                if ref is None:
+                    ref = SlotRef(copy_value(val), True)
+                if not ref.mutable:
+                    raise RuntimeError_(f"mutable parameter '{pname}' requires a mutable argument")
+                env.define_ref(pname, ref)
+            else:
+                env.define(pname, copy_value(val), False)
         try:
             result: Any = None
             for e in fn.body:
                 result = self.eval(e, env)
-            return result
+            return copy_value(result)
         except _ReturnSignal as r:
-            return r.value
+            return copy_value(r.value)
+
+    def resolve_lvalue(self, node: Any, env: RuntimeEnv) -> ValueRef:
+        if isinstance(node, Symbol):
+            ref = env.lookup_ref(str(node))
+            if not ref.mutable:
+                raise RuntimeError_(f"cannot mutate immutable binding '{node}'")
+            return ref
+        if (isinstance(node, SList) and len(node) == 3 and
+                isinstance(node[0], Symbol) and node[0] == "field" and
+                isinstance(node[2], Symbol)):
+            parent = self.resolve_lvalue(node[1], env)
+            parent_val = parent.get()
+            if not isinstance(parent_val, StructValue):
+                raise RuntimeError_("field access requires a struct")
+            fname = str(node[2])
+            if fname not in parent_val.fields:
+                raise RuntimeError_(f"struct '{parent_val.ty.name}' has no field '{fname}'")
+            return FieldRef(parent, fname)
+        raise RuntimeError_("mutable target must be a mutable variable or a field path rooted at one")
 
     def _node_type(self, node: Any) -> Optional[Type]:
         return self.prog.node_types.get(id(node))
@@ -1593,15 +1736,15 @@ class Interpreter:
             child = env.child()
             for i in range(0, len(bindings), 2):
                 name = str(bindings[i])
-                child.define(name, self.eval(bindings[i + 1], child), False)
+                child.define(name, copy_value(self.eval(bindings[i + 1], child)), False)
             result: Any = None
             for e in node[2:]:
                 result = self.eval(e, child)
-            return result
+            return copy_value(result)
         if h == "var":
             name = str(node[1])
             val = self.eval(node[3], env)
-            env.define(name, val, True)
+            env.define(name, copy_value(val), True)
             return None
         if h == "set!":
             val = self.eval(node[2], env)
@@ -1630,18 +1773,18 @@ class Interpreter:
                 if self.match_pattern(pat, val, binds):
                     child = env.child()
                     for k, v in binds.items():
-                        child.define(k, v, False)
+                        child.define(k, copy_value(v), False)
                     result = None
                     for e in clause[1:]:
                         result = self.eval(e, child)
-                    return result
+                    return copy_value(result)
             raise RuntimeError_("no match clause matched")
         if h == "do":
             child = env.child()
             result = None
             for e in node[1:]:
                 result = self.eval(e, child)
-            return result
+            return copy_value(result)
         if h == "while":
             while self.eval(node[1], env):
                 child = env.child()
@@ -1663,15 +1806,16 @@ class Interpreter:
             st = self.eval(node[1], env)
             if not isinstance(st, StructValue):
                 raise RuntimeError_("field access requires a struct")
-            return st.fields[str(node[2])]
+            return copy_value(st.fields[str(node[2])])
         if h == "set-field!":
-            st = self.eval(node[1], env)
+            target = self.resolve_lvalue(node[1], env)
+            st = target.get()
             if not isinstance(st, StructValue):
                 raise RuntimeError_("set-field! requires a struct")
             fname = str(node[2])
             if fname not in st.fields:
                 raise RuntimeError_(f"struct '{st.ty.name}' has no field '{fname}'")
-            st.fields[fname] = self.eval(node[3], env)
+            st.fields[fname] = copy_value(self.eval(node[3], env))
             return None
         if h == "println":
             print(" ".join(format_value(self.eval(a, env)) for a in node[1:]))
@@ -1697,7 +1841,7 @@ class Interpreter:
             v = self.eval(node[1], env)
             if not isinstance(v, VecValue):
                 raise RuntimeError_("vec-push! requires a vector")
-            v.items.append(self.eval(node[2], env))
+            v.items.append(copy_value(self.eval(node[2], env)))
             return None
         if h == "vec-len":
             v = self.eval(node[1], env)
@@ -1711,7 +1855,7 @@ class Interpreter:
             idx = self.eval(node[2], env)
             if idx < 0 or idx >= len(v.items):
                 raise RuntimeError_("vec-get index out of range")
-            return v.items[idx]
+            return copy_value(v.items[idx])
         if h == "vec-set!":
             v = self.eval(node[1], env)
             if not isinstance(v, VecValue):
@@ -1719,7 +1863,7 @@ class Interpreter:
             idx = self.eval(node[2], env)
             if idx < 0 or idx >= len(v.items):
                 raise RuntimeError_("vec-set! index out of range")
-            v.items[idx] = self.eval(node[3], env)
+            v.items[idx] = copy_value(self.eval(node[3], env))
             return None
         if h == "bytes-new":
             cap = self.eval(node[1], env)
@@ -1786,20 +1930,28 @@ class Interpreter:
             return struct.unpack("<d", struct.pack("<Q", bits))[0]
         if h in self.prog.functions:
             fn = self.prog.functions[h]
-            args = [self.eval(a, env) for a in node[1:]]
-            return self.call_fn(fn, args)
+            args: List[Any] = []
+            refs: Dict[int, ValueRef] = {}
+            for idx, (arg_node, (pname, _)) in enumerate(zip(node[1:], fn.params)):
+                if pname in fn.mut_params:
+                    ref = self.resolve_lvalue(arg_node, env)
+                    refs[idx] = ref
+                    args.append(ref.get())
+                else:
+                    args.append(self.eval(arg_node, env))
+            return self.call_fn(fn, args, refs)
         if h in self.prog.externs:
             fn = self.prog.externs[h]
             args = [self.eval(a, env) for a in node[1:]]
             return self.call_extern(fn, args)
         if h in self.prog.structs:
             sdef = self.prog.structs[h]
-            vals = [self.eval(a, env) for a in node[1:]]
+            vals = [copy_value(self.eval(a, env)) for a in node[1:]]
             return StructValue(self.prog.type_names[h], {f.name: v for f, v in zip(sdef.fields, vals)})
         if "." in h:
             ename, vname = h.rsplit(".", 1)
             if ename in self.prog.enums:
-                val = self.eval(node[1], env) if len(node) == 2 else None
+                val = copy_value(self.eval(node[1], env)) if len(node) == 2 else None
                 return EnumValue(self.prog.type_names[ename], vname, val)
         raise RuntimeError_(f"unknown function or form '{h}'")
 

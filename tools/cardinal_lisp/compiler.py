@@ -187,6 +187,9 @@ class Compiler:
         return "\n".join(self.lines) + "\n"
 
     def compile_function(self, fn: FnDef) -> None:
+        if fn.mut_params:
+            raise self.err("compiler spike does not yet support mutable parameters",
+                           fn.body[0] if fn.body else None)
         self.fn = fn
         self.slots = 0
         self.scopes = [{}]

@@ -78,7 +78,12 @@ experiments:
   - `str-get`
 - host imports: `(extern "cardinal" name [params] -> ret)` declarations bound to
   host callbacks by the embedding interpreter;
-- mutable struct fields: `(set-field! struct-expr field value)`.
+- mutable struct fields: `(set-field! target field value)`, where `target` is
+  a mutable variable or a field path rooted at one (`var` local or
+  `(mut name type)` parameter).
+- explicit mutable parameters: `(fn f [p Point (mut c Cursor)] -> ...)`;
+  mutable parameters are passed by reference to a caller lvalue, while normal
+  parameters are immutable value bindings.
 - builtins: `println`, `len`, `str-concat`, `int->str`, `float->str`,
   `panic`, `f32-bits`/`bits-f32`, `f64-bits`/`bits-f64`.
 
@@ -108,7 +113,17 @@ User types: named structs and enums. Type checking is static and explicit:
   division by zero traps in the reference interpreter (native backend may
   choose IEEE inf/NaN explicitly if desired);
 - `if`/`cond`/`match` branches must have the same type;
-- functions check argument count/types and return type.
+- functions check argument count/types and return type;
+- structs and enums are value types: reads, `let`/`var` bindings, `set!`,
+  function arguments/returns, field access, and `(vec T)` elements copy
+  value-type structs/enums recursively. `bytes` and `(vec T)` are mutable
+  reference collections; copying a struct shares those collections;
+- `set-field!` mutates only an explicit mutable lvalue: a `var` local, a
+  `(mut name type)` parameter, or a field path rooted at one. Immutable `let`
+  bindings and ordinary parameters are rejected at type-check time;
+- a `(mut name type)` parameter requires a mutable lvalue argument at the call
+  site; `set!` inside the callee rebinds that caller lvalue. Passing a value
+  expression or immutable binding to a mutable parameter is a type error.
 
 ### Macro discipline
 
@@ -222,6 +237,9 @@ Generated pieces per interface `Iface` and operation `op`:
   - calls host transport `ipc-call` (or `ipc-call-oneway`)
   - validates exact reply length, decodes the reply, and validates any
     returned capabilities
+- generated wire cursors are passed to decode helpers as explicit
+  `(mut c CardinalWireCursor)` parameters and stored in mutable local `var`
+  bindings, matching the language's value/mutable-reference rules;
 - server handler `(Iface-op-server req-bytes) -> reply-bytes`:
   - checks exact request length
   - decodes/validates request params (including recursive caps)
@@ -317,11 +335,6 @@ assumptions.
 These are intentionally documented rather than hidden; they are not all equal
 in priority:
 
-- **`set-field!` aliases struct values in the interpreter.** `StructValue` is
-  mutated by reference so generated wire cursors work, but passing a struct to
-  a function can mutate the caller's value. Before the language semantics
-  freeze this should become explicit mutable/ref semantics or a value-returning
-  update form. Generated stubs rely on the current behavior.
 - **Dynamic encode checks `max_wire` after building the buffer.** A huge local
   `bytes`/`vec` can allocate before the bound check. Production service code
   should pre-validate lengths or add encoded-size estimation before
@@ -336,8 +349,12 @@ in priority:
   translation unit (or move the definition to a generated `.c` later) to avoid
   duplicate blobs in the same section.
 - **Native compiler backend is still partial:** structs/enums/match, strings,
-  bytes/vec, and cap codegen are not yet implemented there, so generated IPC
-  stubs currently run under the interpreter/type-checker.
+  bytes/vec, cap, and mutable parameters/`set-field!` codegen are not yet
+  implemented there, so generated IPC stubs currently run under the
+  interpreter/type-checker.
+- **Descriptor function metadata does not encode parameter mutability**
+  (interface/extern parameters are immutable by value); mutability is a
+  call-site binding property, not part of the IPC wire schema.
 - **Enum payloads remain fixed-size in IPC wire stubs**; dynamic payloads are
   rejected by the generator.
 - The C descriptor validator uses a sorted type-ID table/binary search; other

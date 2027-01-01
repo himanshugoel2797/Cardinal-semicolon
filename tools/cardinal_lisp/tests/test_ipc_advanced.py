@@ -1563,18 +1563,71 @@ class LanguageFeatureTests(unittest.TestCase):
         src = """
         (type Point (struct [x i64] [y i64]))
         (type Line (struct [a Point] [b Point]))
-        (fn mutate [p Point] -> Point
+        (fn mutate [(mut p Point)] -> Point
           (do (set-field! p x 11)
               (set-field! p y -5)
               p))
-        (fn mutate-nested [l Line] -> Line
+        (fn mutate-nested [(mut l Line)] -> Line
           (do (set-field! (field l a) x 42) l))
+        (fn bump-nested [(mut l Line)] -> void
+          (set-field! (field l a) y (+ (field (field l a) y) 1)))
+        (fn set-param [(mut p Point)] -> void (set-field! p x 3))
+        (fn rebind-param [(mut p Point) q Point] -> void (set! p q))
         (fn mutate-let [] -> i64
-          (let [p (Point 1 2)]
-            (do (set-field! p x 100)
-                (+ (field p x) (field p y)))))
+          (do
+            (var p Point (Point 1 2))
+            (set-field! p x 100)
+            (+ (field p x) (field p y))))
+        (fn copy-on-read [] -> i64
+          (do
+            (var p Point (Point 1 2))
+            (let [q p]
+              (do
+                (set-field! p x 9)
+                (field q x)))))
+        (fn copy-on-assign [] -> i64
+          (do
+            (var p Point (Point 1 2))
+            (var q Point (Point 0 0))
+            (set! q p)
+            (set-field! p x 7)
+            (field q x)))
+        (fn nested-copy [] -> i64
+          (do
+            (var l Line (Line (Point 1 2) (Point 3 4)))
+            (let [l2 l]
+              (do
+                (set-field! (field l a) x 99)
+                (field (field l2 a) x)))))
+        (fn vec-copy [] -> i64
+          (do
+            (var v (vec Point) (vec-new Point))
+            (vec-push! v (Point 5 6))
+            (var p Point (vec-get v 0))
+            (set-field! p x 77)
+            (field (vec-get v 0) x)))
         (fn mk-line [] -> Line (Line (Point 1 2) (Point 3 4)))
-        (fn set-returns-void [p Point] -> void (set-field! p x 3))
+        (fn set-returns-void [(mut p Point)] -> void (set-field! p x 3))
+        (fn call-mut [] -> i64
+          (do
+            (var p Point (Point 1 2))
+            (set-param p)
+            (field p x)))
+        (fn call-mut-nested [] -> i64
+          (do
+            (var l Line (Line (Point 1 2) (Point 3 4)))
+            (bump-nested l)
+            (field (field l a) y)))
+        (fn call-mut-field [] -> i64
+          (do
+            (var l Line (Line (Point 1 2) (Point 3 4)))
+            (set-param (field l a))
+            (field (field l a) x)))
+        (fn rebind [] -> i64
+          (do
+            (var p Point (Point 1 2))
+            (rebind-param p (Point 8 9))
+            (field p x)))
         """
         p = Program(src)
         pt = p.call("mutate", [StructValue(StructType("Point"), {"x": 1, "y": 2})])
@@ -1584,8 +1637,16 @@ class LanguageFeatureTests(unittest.TestCase):
         self.assertEqual(line.fields["a"].fields["y"], 2)
         self.assertEqual(line.fields["b"].fields["x"], 3)
         self.assertEqual(p.call("mutate-let", []), 102)
+        self.assertEqual(p.call("copy-on-read", []), 1)
+        self.assertEqual(p.call("copy-on-assign", []), 1)
+        self.assertEqual(p.call("nested-copy", []), 1)
+        self.assertEqual(p.call("vec-copy", []), 5)
         self.assertIsNone(p.call("set-returns-void",
                                  [StructValue(StructType("Point"), {"x": 1, "y": 2})]))
+        self.assertEqual(p.call("call-mut", []), 3)
+        self.assertEqual(p.call("call-mut-nested", []), 3)
+        self.assertEqual(p.call("call-mut-field", []), 3)
+        self.assertEqual(p.call("rebind", []), 8)
 
         # Runtime guard when a non-struct is passed dynamically.
         with self.assertRaises(RuntimeError_) as cm:
@@ -1602,6 +1663,19 @@ class LanguageFeatureTests(unittest.TestCase):
             "(fn f [x i64] -> void (set-field! x x 1))",
             "(type P (struct [x i64])) (fn f [p P] -> i64 (set-field! p x 1))",
             "(type P (struct [x i64])) (fn f [p P] -> void (set-field! p x))",
+            # Immutable bindings and non-lvalue targets are rejected.
+            "(type P (struct [x i64])) (fn f [] -> void (let [p (P 1)] (set-field! p x 2)))",
+            "(type P (struct [x i64])) (fn f [p P] -> void (set-field! p x 2))",
+            "(type P (struct [x i64])) (fn f [] -> void (set-field! (P 1) x 2))",
+            # Passing immutable/non-lvalue arguments to mutable parameters fails.
+            "(type P (struct [x i64])) (fn g [(mut p P)] -> void (set-field! p x 2)) (fn f [] -> void (do (let [p (P 1)] (g p))))",
+            "(type P (struct [x i64])) (fn g [(mut p P)] -> void (set-field! p x 2)) (fn f [] -> void (g (P 1)))",
+            # Malformed mutable parameter syntax and disallowed positions.
+            "(type P (struct [x i64])) (fn f [(mut p P q P)] -> void (do))",
+            "(type P (struct [x i64])) (fn f [(mut p) P] -> void (do))",
+            "(type P (struct [x i64])) (fn f [p (mut P)] -> void (do))",
+            "(type P (struct [x i64])) (interface I (op f [(mut p P) P] -> void))",
+            "(type P (struct [x i64])) (extern \"m\" f [(mut p P) P] -> void)",
         ]
         for src_bad in bad_sources:
             with self.subTest(src=src_bad):
