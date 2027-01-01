@@ -5,25 +5,33 @@ Two layers:
   1. describe_program(checked) -> JSON-serializable metadata for tooling/stub
      generation (types, fields/offsets, enums, interfaces, functions).
   2. encode_descriptors(checked) -> canonical bounded binary descriptor blob
-     (magic "CRDT", version 1) emitted only when a module opts in with
+     (magic "CRDT", version 2) emitted only when a module opts in with
      `(reflect)`. decode_descriptors(data) validates and decodes it.
 
 The binary format is deliberately simple and pointer-free:
-  header: "CRDT" u16 version u16 flags u32 ntypes u32 ninterfaces u32 nfunctions
+  header: "CRDT" u16 version(2) u16 flags u64 schema_hash
+          u32 ntypes u32 ninterfaces u32 nfunctions
+          (schema_hash is FNV-1a64 over the encoded payload after the header)
   string: u32 byte_len + UTF-8 bytes
   type:   u32 id, string name, u8 kind, u32 size, u32 align, kind-specific body
           kind 0=primitive (u8 prim_code)
           kind 1=struct    (u32 nfields; field: string name, u32 type_id, u32 offset)
           kind 2=enum      (u32 nvariants; variant: string name, u8 has_payload, u32 payload_type_id)
           kind 3=vec       (u32 elem_type_id)
-  iface:  string name, u32 nops; op: string name, u8 flags(bit0 oneway),
-          u32 nparams; param: string name, u32 type_id; u32 return_type_id
+  iface:  string name, u64 interface_schema_hash, u32 nops;
+          op: string name, u8 flags(bit0 oneway), u32 nparams;
+          param: string name, u32 type_id; u32 return_type_id
+          interface_schema_hash covers the encoded type section + interface
+          name + operations, so referenced type layout/variant changes change
+          the interface hash.
   fn:     string name, u8 flags(bit0 extern), u32 nparams; param: string name,
-          u32 type_id; u32 return_type_id
+          u32 type_id; u32 return_type_id; extern: string module
+  module/imports/exports metadata is not carried in the binary blob.
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -60,7 +68,7 @@ from interpreter import (
 )
 
 MAGIC = b"CRDT"
-VERSION = 1
+VERSION = 2
 MAX_TYPES = 4096
 MAX_INTERFACES = 1024
 MAX_FUNCTIONS = 4096
@@ -80,6 +88,109 @@ def fnv1a32(text: str) -> int:
     if h == 0:
         h = 1
     return h
+
+
+def fnv1a64(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _encode_str(out: bytearray, text: str) -> None:
+    b = text.encode("utf-8")
+    if len(b) > MAX_STRING:
+        raise DescriptorError("descriptor string too long")
+    out += len(b).to_bytes(4, "little")
+    out += b
+
+
+def _encode_type_entry(t: Dict[str, Any]) -> bytes:
+    out = bytearray()
+    out += int(t["id"]).to_bytes(4, "little")
+    _encode_str(out, t["name"])
+    kind = t["kind"]
+    out.append({"prim": 0, "struct": 1, "enum": 2, "vec": 3}[kind])
+    out += int(t["size"]).to_bytes(4, "little")
+    out += int(t["align"]).to_bytes(4, "little")
+    if kind == "prim":
+        out.append({"void": 0, "bool": 1, "i8": 2, "i16": 3, "i32": 4,
+                    "i64": 5, "u8": 6, "u16": 7, "u32": 8, "u64": 9,
+                    "usize": 10, "f32": 11, "f64": 12, "str": 13,
+                    "bytes": 14, "never": 15, "cap": 16}[t["prim"]])
+    elif kind == "struct":
+        out += len(t["fields"]).to_bytes(4, "little")
+        for f in t["fields"]:
+            _encode_str(out, f["name"])
+            out += int(f["type_id"]).to_bytes(4, "little")
+            out += int(f["offset"]).to_bytes(4, "little")
+    elif kind == "enum":
+        out += len(t["variants"]).to_bytes(4, "little")
+        for v in t["variants"]:
+            _encode_str(out, v["name"])
+            out.append(1 if v["has_payload"] else 0)
+            out += int(v["payload_type_id"]).to_bytes(4, "little")
+    else:
+        out += int(t["elem_type_id"]).to_bytes(4, "little")
+    return bytes(out)
+
+
+def _encode_types(desc: Dict[str, Any]) -> bytes:
+    out = bytearray()
+    for t in desc["types"]:
+        out += _encode_type_entry(t)
+    return bytes(out)
+
+
+def _encode_interface_ops(iface: Dict[str, Any]) -> bytes:
+    out = bytearray()
+    out += len(iface["ops"]).to_bytes(4, "little")
+    for op in iface["ops"]:
+        _encode_str(out, op["name"])
+        out.append(1 if op["oneway"] else 0)
+        out += len(op["params"]).to_bytes(4, "little")
+        for p in op["params"]:
+            _encode_str(out, p["name"])
+            out += int(p["type_id"]).to_bytes(4, "little")
+        out += int(op["return_type_id"]).to_bytes(4, "little")
+    return bytes(out)
+
+
+def _encode_interface_body(iface: Dict[str, Any], types_bytes: bytes = b"") -> bytes:
+    out = bytearray()
+    out += types_bytes
+    _encode_str(out, iface["name"])
+    out += _encode_interface_ops(iface)
+    return bytes(out)
+
+
+def interface_schema_hash(iface: Dict[str, Any], types_bytes: bytes = b"") -> int:
+    return fnv1a64(_encode_interface_body(iface, types_bytes))
+
+
+def _encode_payload(desc: Dict[str, Any]) -> bytes:
+    payload = bytearray()
+    payload += _encode_types(desc)
+    for iface in desc["interfaces"]:
+        _encode_str(payload, iface["name"])
+        payload += int(iface["schema_hash"] & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little")
+        payload += _encode_interface_ops(iface)
+    for fn in desc["functions"]:
+        _encode_str(payload, fn["name"])
+        payload.append(1 if fn["extern"] else 0)
+        payload += len(fn["params"]).to_bytes(4, "little")
+        for p in fn["params"]:
+            _encode_str(payload, p["name"])
+            payload += int(p["type_id"]).to_bytes(4, "little")
+        payload += int(fn["return_type_id"]).to_bytes(4, "little")
+        if fn["extern"]:
+            _encode_str(payload, fn.get("module", ""))
+    return bytes(payload)
 
 
 def type_key(ty: Type) -> str:
@@ -122,7 +233,6 @@ def type_layout(ty: Type, checked: CheckedProgram,
     if isinstance(ty, PrimType):
         return PRIM_LAYOUT.get(ty.name, (0, 1))
     if isinstance(ty, VecType):
-        type_layout(ty.elem, checked, visiting)
         return (8, 8)
     if isinstance(ty, StructType):
         visiting = visiting or set()
@@ -173,6 +283,8 @@ def collect_types(checked: CheckedProgram) -> List[Tuple[int, Type]]:
             return
         tid = type_id(ty)
         if tid in types:
+            if type_key(types[tid]) != type_key(ty):
+                raise DescriptorError("type id hash collision in descriptor")
             return
         types[tid] = ty
         if isinstance(ty, VecType):
@@ -210,6 +322,8 @@ def collect_types(checked: CheckedProgram) -> List[Tuple[int, Type]]:
 def build_description(checked: CheckedProgram) -> Dict[str, Any]:
     type_entries: Dict[int, Dict[str, Any]] = {}
     type_list = collect_types(checked)
+    if len(type_list) > MAX_TYPES:
+        raise DescriptorError("too many types in descriptor")
     for tid, ty in type_list:
         size, align = type_layout(ty, checked)
         entry: Dict[str, Any] = {
@@ -235,6 +349,8 @@ def build_description(checked: CheckedProgram) -> Dict[str, Any]:
                     "offset": off,
                 })
                 off += fsize
+            if len(fields) > MAX_MEMBERS:
+                raise DescriptorError("too many struct fields in descriptor")
             entry["fields"] = fields
         elif isinstance(ty, EnumType):
             entry["kind"] = "enum"
@@ -246,17 +362,26 @@ def build_description(checked: CheckedProgram) -> Dict[str, Any]:
                     "has_payload": v.payload is not None,
                     "payload_type_id": type_id(v.payload) if v.payload is not None else 0,
                 })
+            if len(variants) > MAX_MEMBERS:
+                raise DescriptorError("too many enum variants in descriptor")
             entry["variants"] = variants
         elif isinstance(ty, VecType):
             entry["kind"] = "vec"
             entry["elem_type_id"] = type_id(ty.elem)
         type_entries[tid] = entry
 
+    if len(checked.interfaces) > MAX_INTERFACES:
+        raise DescriptorError("too many interfaces in descriptor")
+    types_bytes = _encode_types({"types": [type_entries[tid] for tid, _ in type_list]})
     interfaces = []
     for name in sorted(checked.interfaces):
         iface = checked.interfaces[name]
+        if len(iface.ops) > MAX_MEMBERS:
+            raise DescriptorError("too many interface operations in descriptor")
         ops = []
         for op in iface.ops:
+            if len(op.params) > MAX_MEMBERS:
+                raise DescriptorError("too many interface operation params in descriptor")
             ops.append({
                 "name": op.name,
                 "oneway": op.oneway,
@@ -266,11 +391,17 @@ def build_description(checked: CheckedProgram) -> Dict[str, Any]:
                 ],
                 "return_type_id": type_id(op.ret),
             })
-        interfaces.append({"name": name, "ops": ops})
+        entry = {"name": name, "ops": ops}
+        entry["schema_hash"] = interface_schema_hash(entry, types_bytes)
+        interfaces.append(entry)
 
+    if len(checked.functions) + len(checked.externs) > MAX_FUNCTIONS:
+        raise DescriptorError("too many functions in descriptor")
     functions = []
     for name in sorted(checked.functions):
         fn = checked.functions[name]
+        if len(fn.params) > MAX_MEMBERS:
+            raise DescriptorError("too many function params in descriptor")
         functions.append({
             "name": name,
             "extern": False,
@@ -282,6 +413,8 @@ def build_description(checked: CheckedProgram) -> Dict[str, Any]:
         })
     for name in sorted(checked.externs):
         fn = checked.externs[name]
+        if len(fn.params) > MAX_MEMBERS:
+            raise DescriptorError("too many function params in descriptor")
         functions.append({
             "name": name,
             "extern": True,
@@ -294,7 +427,7 @@ def build_description(checked: CheckedProgram) -> Dict[str, Any]:
         })
     functions.sort(key=lambda x: (x["name"], x["extern"]))
 
-    return {
+    desc = {
         "module": checked.module,
         "imports": list(checked.imports),
         "exports": list(checked.exports),
@@ -303,6 +436,8 @@ def build_description(checked: CheckedProgram) -> Dict[str, Any]:
         "interfaces": interfaces,
         "functions": functions,
     }
+    desc["schema_hash"] = fnv1a64(_encode_payload(desc))
+    return desc
 
 
 def describe_program(checked: CheckedProgram) -> Dict[str, Any]:
@@ -336,63 +471,16 @@ def _put_str(out: bytearray, s: str) -> None:
 
 def encode_descriptors(checked: CheckedProgram) -> bytes:
     desc = build_description(checked)
+    payload = _encode_payload(desc)
     out = bytearray()
     out += MAGIC
     _put_u16(out, VERSION)
     _put_u16(out, 1 if checked.reflect_enabled else 0)
+    out += int(desc["schema_hash"] & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little")
     _put_u32(out, len(desc["types"]))
     _put_u32(out, len(desc["interfaces"]))
     _put_u32(out, len(desc["functions"]))
-
-    for t in desc["types"]:
-        _put_u32(out, t["id"])
-        _put_str(out, t["name"])
-        kind = t["kind"]
-        _put_u8(out, {"prim": 0, "struct": 1, "enum": 2, "vec": 3}[kind])
-        _put_u32(out, t["size"])
-        _put_u32(out, t["align"])
-        if kind == "prim":
-            _put_u8(out, {"void": 0, "bool": 1, "i8": 2, "i16": 3, "i32": 4,
-                          "i64": 5, "u8": 6, "u16": 7, "u32": 8, "u64": 9,
-                          "usize": 10, "f32": 11, "f64": 12, "str": 13,
-                          "bytes": 14, "never": 15, "cap": 16}[t["prim"]])
-        elif kind == "struct":
-            _put_u32(out, len(t["fields"]))
-            for f in t["fields"]:
-                _put_str(out, f["name"])
-                _put_u32(out, f["type_id"])
-                _put_u32(out, f["offset"])
-        elif kind == "enum":
-            _put_u32(out, len(t["variants"]))
-            for v in t["variants"]:
-                _put_str(out, v["name"])
-                _put_u8(out, 1 if v["has_payload"] else 0)
-                _put_u32(out, v["payload_type_id"])
-        else:
-            _put_u32(out, t["elem_type_id"])
-
-    for iface in desc["interfaces"]:
-        _put_str(out, iface["name"])
-        _put_u32(out, len(iface["ops"]))
-        for op in iface["ops"]:
-            _put_str(out, op["name"])
-            _put_u8(out, 1 if op["oneway"] else 0)
-            _put_u32(out, len(op["params"]))
-            for p in op["params"]:
-                _put_str(out, p["name"])
-                _put_u32(out, p["type_id"])
-            _put_u32(out, op["return_type_id"])
-
-    for fn in desc["functions"]:
-        _put_str(out, fn["name"])
-        _put_u8(out, 1 if fn["extern"] else 0)
-        _put_u32(out, len(fn["params"]))
-        for p in fn["params"]:
-            _put_str(out, p["name"])
-            _put_u32(out, p["type_id"])
-        _put_u32(out, fn["return_type_id"])
-        if fn["extern"]:
-            _put_str(out, fn.get("module", ""))
+    out += payload
     return bytes(out)
 
 
@@ -445,19 +533,27 @@ class _Reader:
 
 
 def decode_descriptors(data: bytes) -> Dict[str, Any]:
-    r = _Reader(data)
-    if len(data) < 20 or data[:4] != MAGIC:
+    if len(data) < 28 or data[:4] != MAGIC:
         raise DescriptorError("bad descriptor magic")
+    r = _Reader(data)
     r.off = 4
     version = r.u16()
     if version != VERSION:
         raise DescriptorError(f"unsupported descriptor version {version}")
     flags = r.u16()
+    if flags & ~1:
+        raise DescriptorError("unknown descriptor flags")
+    r.need(8)
+    schema_hash = int.from_bytes(data[r.off:r.off + 8], "little")
+    r.off += 8
     ntypes = r.u32()
     ninterfaces = r.u32()
     nfunctions = r.u32()
     if ntypes > MAX_TYPES or ninterfaces > MAX_INTERFACES or nfunctions > MAX_FUNCTIONS:
         raise DescriptorError("descriptor count exceeds bounds")
+    payload_start = r.off
+    if fnv1a64(data[payload_start:]) != schema_hash:
+        raise DescriptorError("descriptor schema hash mismatch")
 
     types: List[Dict[str, Any]] = []
     type_ids: Set[int] = set()
@@ -509,8 +605,16 @@ def decode_descriptors(data: bytes) -> Dict[str, Any]:
             raise DescriptorError("unknown type kind")
 
     interfaces: List[Dict[str, Any]] = []
+    seen_ifaces: Set[str] = set()
+    types_end = r.off
     for _ in range(ninterfaces):
+        iface_start = r.off
         iname = r.string()
+        name_end = r.off
+        r.need(8)
+        ischema = int.from_bytes(data[r.off:r.off + 8], "little")
+        r.off += 8
+        ops_start = r.off
         nops = r.u32()
         if nops > MAX_MEMBERS:
             raise DescriptorError("too many interface operations")
@@ -528,11 +632,25 @@ def decode_descriptors(data: bytes) -> Dict[str, Any]:
                 params.append({"name": r.string(), "type_id": r.u32()})
             ops.append({"name": oname, "oneway": bool(oflags & 1),
                         "params": params, "return_type_id": r.u32()})
-        interfaces.append({"name": iname, "ops": ops})
+        ops_end = r.off
+        hashed = (data[payload_start:types_end] +
+                  data[iface_start:name_end] +
+                  data[ops_start:ops_end])
+        if fnv1a64(hashed) != ischema:
+            raise DescriptorError("interface schema hash mismatch")
+        if iname in seen_ifaces:
+            raise DescriptorError("duplicate interface name in descriptor")
+        seen_ifaces.add(iname)
+        ientry = {"name": iname, "ops": ops, "schema_hash": ischema}
+        interfaces.append(ientry)
 
     functions: List[Dict[str, Any]] = []
+    seen_funcs: Set[str] = set()
     for _ in range(nfunctions):
         fname = r.string()
+        if fname in seen_funcs:
+            raise DescriptorError("duplicate function name in descriptor")
+        seen_funcs.add(fname)
         fflags = r.u8()
         if fflags & ~1:
             raise DescriptorError("unknown function flags")
@@ -584,7 +702,25 @@ def decode_descriptors(data: bytes) -> Dict[str, Any]:
         "imports": [],
         "exports": [],
         "reflect_enabled": bool(flags & 1),
+        "schema_hash": schema_hash,
         "types": types,
         "interfaces": interfaces,
         "functions": functions,
     }
+
+
+def schema_compatible(desc_a: Dict[str, Any], desc_b: Dict[str, Any]) -> bool:
+    return desc_a.get("schema_hash") == desc_b.get("schema_hash")
+
+
+def interface_schema_hash_from_desc(desc: Dict[str, Any], name: str) -> Optional[int]:
+    for iface in desc.get("interfaces", []):
+        if iface.get("name") == name:
+            return iface.get("schema_hash")
+    return None
+
+
+def interface_compatible(desc_a: Dict[str, Any], desc_b: Dict[str, Any], name: str) -> bool:
+    ha = interface_schema_hash_from_desc(desc_a, name)
+    hb = interface_schema_hash_from_desc(desc_b, name)
+    return ha is not None and ha == hb

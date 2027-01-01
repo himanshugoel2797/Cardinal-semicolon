@@ -22,6 +22,7 @@ int main(void) {
     test_tinycc();
     test_wasmvm();
     test_forth();
+    test_crdt();
 
     printf("-------------------------\n");
     printf("%d checks, %d failed\n", g_checks_run, g_checks_failed);

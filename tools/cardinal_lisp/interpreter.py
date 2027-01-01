@@ -958,6 +958,18 @@ class TypeChecker:
                         raise self.err(f"expected {type_name(expected)}, got {type_name(f.ty)}", node)
                     return f.ty
             raise self.err(f"struct '{st.name}' has no field '{node[2]}'", node)
+        if h == "set-field!":
+            if len(node) != 4 or not isinstance(node[2], Symbol):
+                raise self.err("(set-field! struct-expr field-name value)", node)
+            st = self.check_expr(node[1], env, None)
+            if not isinstance(st, StructType):
+                raise self.err(f"set-field! requires a struct, got {type_name(st)}", node)
+            sdef = self.prog.structs[st.name]
+            fld = next((f for f in sdef.fields if f.name == str(node[2])), None)
+            if fld is None:
+                raise self.err(f"struct '{st.name}' has no field '{node[2]}'", node)
+            self.check_expr(node[3], env, fld.ty)
+            return VOID
         if h == "println":
             for a in node[1:]:
                 self.check_expr(a, env, None)
@@ -1652,6 +1664,15 @@ class Interpreter:
             if not isinstance(st, StructValue):
                 raise RuntimeError_("field access requires a struct")
             return st.fields[str(node[2])]
+        if h == "set-field!":
+            st = self.eval(node[1], env)
+            if not isinstance(st, StructValue):
+                raise RuntimeError_("set-field! requires a struct")
+            fname = str(node[2])
+            if fname not in st.fields:
+                raise RuntimeError_(f"struct '{st.ty.name}' has no field '{fname}'")
+            st.fields[fname] = self.eval(node[3], env)
+            return None
         if h == "println":
             print(" ".join(format_value(self.eval(a, env)) for a in node[1:]))
             return None

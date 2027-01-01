@@ -47,5 +47,6 @@ void test_time(void);
 void test_tinycc(void);
 void test_wasmvm(void);
 void test_forth(void);
+void test_crdt(void);
 
 #endif

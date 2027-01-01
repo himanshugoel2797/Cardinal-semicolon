@@ -37,7 +37,7 @@ Clang/LLVM port is measured in millions of lines and hundreds of megabytes,
 before libc/binutils.
 
 All tests run in the normal in-OS suite (`cardinal.test`): as of this branch
-the suite is **196 tests, 0 failed** under KVM and TCG.
+the suite is **197 tests, 0 failed** under KVM and TCG.
 
 ---
 
@@ -304,7 +304,7 @@ cmake --build build --target tinycc-kernel-image
 
 A QEMU boot of an ISO with `build/kernel/kernel-tinycc.bin` replacing
 `kernel.bin` boots the full OS and passes the complete in-OS suite
-(**196 tests, 0 failed** under KVM and TCG). The kernel C is compiled by
+(**197 tests, 0 failed** under KVM and TCG). The kernel C is compiled by
 TinyCC and the boot/trampoline stubs are assembled by the in-tree mini
 assembler; no host assembler is involved.
 
@@ -617,7 +617,7 @@ portability", pursue WasmVM.
 ## Verification commands
 
 ```sh
-# host tests (incl. TinyCC/WasmVM/Forth checks; 1158 checks) + dispatchgen
+# host tests (incl. TinyCC/WasmVM/Forth checks; 1991 checks) + dispatchgen
 ./scripts/run-tests.sh
 python3 tools/dispatchgen/tests/test_dispatchgen.py
 
@@ -637,6 +637,6 @@ cmake --build build --target forth-image
 ACCEL=kvm ./scripts/run-forth-qemu.py
 ```
 
-Expected in-OS result: `[SysTest] ============ 196 tests, 0 failed ============`
+Expected in-OS result: `[SysTest] ============ 197 tests, 0 failed ============`
 and `TINYCC-SELFHOST-OK` in the serial log.
 Expected Forth REPL result: `[run-forth] RESULT: PASS`.

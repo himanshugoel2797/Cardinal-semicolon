@@ -100,6 +100,115 @@ class IPCTestBase(unittest.TestCase):
 
 
 class IPCTests(IPCTestBase):
+    def test_dynamic_wire_types(self):
+        src = """
+        (module dyn)
+        (type DynStruct (struct [name str] [data bytes] [nums (vec u16)]))
+        (interface Dyn
+          (op echo-bytes [data bytes] -> bytes)
+          (op echo-str [s str] -> str)
+          (op sum-vec [xs (vec u32)] -> u32)
+          (op echo-struct [p DynStruct] -> DynStruct)
+          (oneway send-bytes [data bytes]))
+        (fn Dyn-echo-bytes-impl [data bytes] -> bytes data)
+        (fn Dyn-echo-str-impl [s str] -> str s)
+        (fn Dyn-sum-vec-impl [xs (vec u32)] -> u32
+          (do
+            (var s u32 0)
+            (var i u64 0)
+            (while (< i (vec-len xs))
+              (set! s (+ s (vec-get xs i)))
+              (set! i (+ i 1)))
+            s))
+        (fn Dyn-echo-struct-impl [p DynStruct] -> DynStruct p)
+        (fn Dyn-send-bytes-impl [data bytes] -> void (do))
+        (fn mk-vec3 [a u32 b u32 c u32] -> (vec u32)
+          (let [v (vec-new u32)]
+            (do (vec-push! v a) (vec-push! v b) (vec-push! v c) v)))
+        (fn mk-nums [] -> (vec u16)
+          (let [v (vec-new u16)]
+            (do (vec-push! v 7) (vec-push! v 9) v)))
+        (fn mk-dyn [name str data bytes] -> DynStruct
+          (DynStruct name data (mk-nums)))
+        (fn dyn-name [p DynStruct] -> str (field p name))
+        (fn dyn-data-len [p DynStruct] -> u64 (bytes-len (field p data)))
+        (fn dyn-num1 [p DynStruct] -> u16 (vec-get (field p nums) 1))
+        """
+        stubs = generate_stubs(Program(src).checked)
+        calls = []
+        oneways = []
+
+        def ipc_call(endpoint, op, req):
+            req = bytes(req)
+            calls.append((endpoint, op, req))
+            if op == 0:  # echo-bytes
+                return bytearray(req)
+            if op == 1:  # echo-str
+                return bytearray(req)
+            if op == 2:  # sum-vec
+                n = struct.unpack_from("<I", req, 0)[0]
+                vals = struct.unpack_from("<" + "I" * n, req, 4)
+                return bytearray(struct.pack("<I", sum(vals) & 0xFFFFFFFF))
+            if op == 3:  # echo-struct
+                return bytearray(req)
+            raise AssertionError(op)
+
+        def ipc_oneway(endpoint, op, req):
+            oneways.append((endpoint, op, bytes(req)))
+
+        p = Program(src + stubs, host_functions={
+            "ipc-cap-valid": lambda c: c != 0,
+            "ipc-call": ipc_call,
+            "ipc-call-oneway": ipc_oneway,
+        })
+        # bytes roundtrip
+        out = p.call("Dyn-echo-bytes", [5, b"hello"])
+        self.assertEqual(bytes(out), b"hello")
+        self.assertEqual(calls[-1][2], struct.pack("<I", 5) + b"hello")
+        # str roundtrip
+        self.assertEqual(p.call("Dyn-echo-str", [5, "héllo"]), "héllo")
+        # vec roundtrip and server path
+        vec = p.call("mk-vec3", [1, 2, 3])
+        self.assertEqual(p.call("Dyn-sum-vec", [5, vec]), 6)
+        self.assertEqual(calls[-1][2], struct.pack("<IIII", 3, 1, 2, 3))
+        req = bytearray(struct.pack("<IIII", 3, 1, 2, 3))
+        self.assertEqual(bytes(p.call("Dyn-sum-vec-server", [req])), struct.pack("<I", 6))
+        # struct with dynamic fields
+        st = p.call("mk-dyn", ["abc", b"xyz"])
+        out_st = p.call("Dyn-echo-struct", [5, st])
+        self.assertEqual(p.call("dyn-name", [out_st]), "abc")
+        self.assertEqual(p.call("dyn-data-len", [out_st]), 3)
+        self.assertEqual(p.call("dyn-num1", [out_st]), 9)
+        # oneway dynamic bytes
+        self.assertIsNone(p.call("Dyn-send-bytes", [5, b"zz"]))
+        self.assertEqual(oneways[-1][2], struct.pack("<I", 2) + b"zz")
+
+        # Trailing bytes and truncated dynamic data trap.
+        with self.assertRaises(RuntimeError_) as cm:
+            p.call("Dyn-echo-bytes-server", [bytearray(struct.pack("<I", 1) + b"ab")])
+        self.assertIn("wire size mismatch", str(cm.exception))
+        with self.assertRaises(RuntimeError_) as cm:
+            p.call("Dyn-echo-bytes-server", [bytearray(struct.pack("<I", 100) + b"ab")])
+        self.assertIn("wire read out of bounds", str(cm.exception))
+        # Bad server dispatch op.
+        with self.assertRaises(RuntimeError_):
+            p.call("Dyn-dispatch", [99, bytearray()])
+
+        # Max wire bound applies to dynamic messages.
+        tiny_src = """
+        (interface Tiny (op send [data bytes] -> void))
+        (fn Tiny-send-impl [data bytes] -> void (do))
+        """
+        tiny_stubs = generate_stubs(Program(tiny_src).checked, max_wire=8)
+        tiny = Program(tiny_src + tiny_stubs, host_functions={
+            "ipc-cap-valid": lambda c: True,
+            "ipc-call": lambda e, o, r: bytearray(),
+            "ipc-call-oneway": lambda e, o, r: None,
+        })
+        with self.assertRaises(RuntimeError_) as cm:
+            tiny.call("Tiny-send", [5, b"12345678"])  # 4 + 8 > 8
+        self.assertIn("wire size exceeds limit", str(cm.exception))
+
     def test_client_stubs_encode_call_and_decode(self):
         p = self.make_program()
         self.assertEqual(p.call("Rpc-add", [5, 2, 3]), 5)
@@ -200,15 +309,17 @@ class IPCTests(IPCTestBase):
             p.call("Rpc-use-handle-server", [bad_handle])
         self.assertIn("invalid capability", str(cm.exception))
 
-    def test_generator_rejects_dynamic_and_empty_interfaces(self):
-        with self.assertRaises(IPCGenError):
-            generate_stubs(Program(
-                "(interface Dyn (op f [data bytes] -> bytes))").checked)
+    def test_generator_rejects_bad_interfaces(self):
         with self.assertRaises(IPCGenError):
             generate_stubs(Program("(interface Empty)").checked)
         with self.assertRaises(IPCGenError):
             generate_stubs(Program(
                 "(interface A (op f [] -> void))").checked, ["Missing"])
+        # Dynamic enum payloads are not supported by the fixed-payload enum
+        # wire layout yet.
+        with self.assertRaises(IPCGenError):
+            generate_stubs(Program(
+                "(type E (enum [A bytes])) (interface I (op f [] -> E))").checked)
         # Interface selection works.
         src = """
         (interface A (op f [x u32] -> u32))

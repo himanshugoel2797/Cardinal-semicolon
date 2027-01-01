@@ -13,7 +13,9 @@
 #include <string.h>
 
 #include "ipc.h"
+#include "crdt.h"
 #include "ipc_test_iface.h"
+#include "crdt_test_descriptor.h"
 #include "SysTest/test.h"
 
 static cs_error echo_handler(void *ctx, const void *req, uint32_t req_len, void *rep, uint32_t rep_len)
@@ -816,6 +818,34 @@ static void test_generated_dispatch(test_ctx_t *ctx)
     TEST_CHECK_EQ_U(ctx, ipc_cap_is_valid(owner), 0);
 }
 
+static void test_crdt_descriptor(test_ctx_t *ctx)
+{
+    crdt_info_t info;
+    memset(&info, 0, sizeof(info));
+    TEST_CHECK_EQ_U(ctx, crdt_validate(crdt_test_cardinal_types,
+                                       crdt_test_cardinal_types_len, &info), CS_OK);
+    TEST_CHECK_EQ_U(ctx, info.schema_hash, CRDT_TEST_SCHEMA_HASH);
+    TEST_CHECK_EQ_U(ctx, info.ninterfaces, 1);
+    uint64_t ihash = 0;
+    uint32_t iops = 0;
+    TEST_CHECK_EQ_U(ctx, crdt_find_interface(crdt_test_cardinal_types,
+                                             crdt_test_cardinal_types_len,
+                                             "Storage", &ihash, &iops), CS_OK);
+    TEST_CHECK_EQ_U(ctx, ihash, CRDT_TEST_IFACE_STORAGE_HASH);
+    TEST_CHECK_EQ_U(ctx, iops, CRDT_TEST_IFACE_STORAGE_OPS);
+    TEST_CHECK(ctx, crdt_interface_compatible(crdt_test_cardinal_types,
+                                              crdt_test_cardinal_types_len,
+                                              crdt_test_cardinal_types,
+                                              crdt_test_cardinal_types_len, "Storage"));
+    TEST_CHECK_EQ_U(ctx, crdt_find_interface(crdt_test_cardinal_types,
+                                             crdt_test_cardinal_types_len,
+                                             "Missing", NULL, NULL), CS_DNE);
+    uint8_t bad[32];
+    memcpy(bad, crdt_test_cardinal_types, sizeof(bad));
+    bad[10] ^= 0x01;
+    TEST_CHECK(ctx, crdt_validate(bad, sizeof(bad), NULL) != CS_OK);
+}
+
 #define REGISTER(nm, func)                                          \
     do {                                                            \
         test_def_t t = {                                            \
@@ -840,4 +870,5 @@ void sysipc_register_tests(void)
     REGISTER("diagnostics", test_diagnostics);
     REGISTER("self_release", test_self_release);
     REGISTER("generated_dispatch", test_generated_dispatch);
+    REGISTER("crdt_descriptor", test_crdt_descriptor);
 }

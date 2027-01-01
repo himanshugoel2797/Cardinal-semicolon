@@ -31,6 +31,11 @@ that header, and call it from `test_main.c`. Sources are globbed, so re-run
 `run-tests.sh` (which re-configures). Keep tests free of kernel dependencies;
 link real library sources via the `tests/CMakeLists.txt` rather than copying code.
 
+- **`test_crdt.c`** — host-side CRDT v2 descriptor validator tests using a
+  descriptor header generated from a Cardinal Lisp interface fixture:
+  schema/interface hashes, op IDs, truncation/tampering, malformed flags/
+  counts/strings/UTF-8/type references, interface lookup/compatibility.
+
 - **`test_tinycc.c`** — host-side TinyCC compile pipeline checks: lexer/
   parser/preprocessor coverage (comments, literal/escape handling, operator
   precedence, declarations, typedefs/enums/structs/unions/bitfields, arrays,

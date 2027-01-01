@@ -47,6 +47,34 @@ SET_SOURCE_FILES_PROPERTIES("${FORTH_SRC}" PROPERTIES
     COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
     INCLUDE_DIRECTORIES "${COMMON_DIR}/inc;${CMAKE_CURRENT_SOURCE_DIR}/../servers/Forth/inc")
 
+SET(CRDT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../modules/SysIPC/src/crdt.c")
+SET(CRDT_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test_crdt.c")
+SET_SOURCE_FILES_PROPERTIES("${CRDT_SRC}" PROPERTIES
+    COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../modules/inc/SysIPC"
+    COMPILE_OPTIONS "-idirafter;${COMMON_DIR}/inc")
+SET_SOURCE_FILES_PROPERTIES("${CRDT_TEST_SRC}" PROPERTIES
+    COMPILE_DEFINITIONS "ISA_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/types.h;PLATFORM_TYPES_H=${COMMON_DIR}/inc/platform/x86_64/pc/types.h"
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../modules/inc/SysIPC"
+    COMPILE_OPTIONS "-idirafter;${COMMON_DIR}/inc")
+
+SET(CRDT_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/crdt_generated")
+SET(CRDT_HEADER "${CRDT_GEN_DIR}/crdt_test_descriptor.h")
+ADD_CUSTOM_COMMAND(
+    OUTPUT "${CRDT_HEADER}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CRDT_GEN_DIR}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../tools/cardinal_lisp/c_bridge.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/crdt_test_interface.cardl"
+            --header "${CRDT_HEADER}" --prefix crdt_test
+    DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/cardinal_lisp/c_bridge.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/cardinal_lisp/interpreter.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/cardinal_lisp/descriptors.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/crdt_test_interface.cardl"
+    COMMENT "Generating C CRDT descriptor bridge header for host tests"
+)
+ADD_CUSTOM_TARGET(CardinalLisp_crdt_header DEPENDS "${CRDT_HEADER}")
+
 
 SET(TINYCC_SELFHOST_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/tinycc_selfhost_generated")
 SET(TINYCC_SELFHOST_HEADER "${TINYCC_SELFHOST_GEN_DIR}/tinycc_selfhost_generated.h")
@@ -102,10 +130,12 @@ ADD_CUSTOM_TARGET(TinyCC_kernel_generated_host DEPENDS "${TINYCC_KERNEL_HEADER}"
 
 ADD_EXECUTABLE(cardinal_tests "${TEST_SRCS}" "${TIME_SRC}" "${PNG_SRC}"
     "${MINIZ_SRC}" "${MODULE_SRC}" "${TINYCC_SRC}" "${TINYCC_MINI_ASM_SRC}"
-    "${TINYCC_KERNEL_IMAGE_SRC}" "${WASMVM_SRC}" "${FORTH_SRC}")
-ADD_DEPENDENCIES(cardinal_tests TinyCC_selfhost_generated_host TinyCC_kernel_generated_host)
+    "${TINYCC_KERNEL_IMAGE_SRC}" "${WASMVM_SRC}" "${FORTH_SRC}" "${CRDT_SRC}")
+ADD_DEPENDENCIES(cardinal_tests TinyCC_selfhost_generated_host TinyCC_kernel_generated_host
+    CardinalLisp_crdt_header)
 TARGET_INCLUDE_DIRECTORIES(cardinal_tests PRIVATE
     "${TINYCC_SELFHOST_GEN_DIR}"
+    "${CRDT_GEN_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${LIBS_DIR}/crypto"
     "${LIBS_DIR}/png"

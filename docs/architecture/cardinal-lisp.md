@@ -78,6 +78,7 @@ experiments:
   - `str-get`
 - host imports: `(extern "cardinal" name [params] -> ret)` declarations bound to
   host callbacks by the embedding interpreter;
+- mutable struct fields: `(set-field! struct-expr field value)`.
 - builtins: `println`, `len`, `str-concat`, `int->str`, `float->str`,
   `panic`, `f32-bits`/`bits-f32`, `f64-bits`/`bits-f64`.
 
@@ -90,7 +91,8 @@ Primitive types:
 - unsigned integers: `u8`, `u16`, `u32`, `u64`, `usize`
 - floats: `f32`, `f64`
 - `bytes` (mutable byte buffer)
-- `cap` (opaque capability handle; wire/native size 8; explicit u64<->cap casts)
+- `cap` (opaque capability handle; wire/native size 8; explicit u64<->cap casts,
+  equality, recursive capability validation in IPC stubs)
 - `str` (v0; immutable string value)
 - `(vec T)` (mutable generic vector)
 
@@ -175,12 +177,27 @@ compiler emit a bounded, pointer-free descriptor blob:
 - Interpreter: `Program.descriptor_bytes()` returns the same canonical bytes
   (or `None` when `(reflect)` is absent); CLI:
   `--descriptor-out file.bin`.
-- Format (`tools/cardinal_lisp/descriptors.py`): magic `CRDT`, version 1,
-  counts, length-prefixed strings, type descriptors (primitive/struct/enum/vec,
-  size/align/fields/offsets/variants), interface descriptors (ops, params,
-  return types, oneway flag), and function signatures (extern flag + module).
+- Format (`tools/cardinal_lisp/descriptors.py`): magic `CRDT`, version 2,
+  flags, overall 64-bit schema hash, counts, length-prefixed UTF-8 strings,
+  type descriptors (primitive/struct/enum/vec, size/align/fields/offsets/
+  variants), interface descriptors (name, interface schema hash, ops/params/
+  return types/oneway flag), and function signatures (extern flag + module).
+- `describe_program()` returns `schema_hash` and per-interface `schema_hash`;
+  the overall schema hash is FNV-1a64 over the canonical encoded payload and
+  each interface hash covers the encoded type section + interface name +
+  operations (so referenced type layout/variant changes invalidate it).
+  `schema_compatible()`, `interface_schema_hash_from_desc()` and
+  `interface_compatible()` provide compatibility checks.
 - `decode_descriptors(data)` validates magic/version/counts/string bounds/type
-  references/trailing bytes and returns structured metadata.
+  references/trailing bytes/schema hash/interface hashes and returns structured
+  metadata.
+- C bridge: `tools/cardinal_lisp/c_bridge.py` emits a C header with schema and
+  interface hash/op constants plus the descriptor array in `.cardinal_types`
+  (so host-Clang-built CELF modules carry the same metadata as TinyCC images).
+  The C-side validator lives in `modules/inc/SysIPC/crdt.h` and
+  `modules/SysIPC/src/crdt.c` (`crdt_validate`, `crdt_find_interface`,
+  `crdt_interface_compatible`), compiled into SysIPC and covered by host and
+  in-OS tests.
 
 The descriptor table is intended for service registration, interface
 introspection, generic IPC validation, and compatibility hashes. It is
@@ -219,11 +236,19 @@ Generated pieces per interface `Iface` and operation `op`:
   - `ipc-call-oneway [endpoint cap op u32 req bytes] -> void`
   - `ipc-cap-valid [c cap] -> bool`
 
-Fixed-size types only for now (`str`/`bytes`/`(vec T)` interfaces are rejected
-by the generator with a clear error until dynamic length-prefixed wire codecs
-are added). Generated stubs currently target the interpreter/type-checker; the
-native compiler will need struct/enum/match/bytes codegen before it can compile
-them directly.
+Wire codecs now support fixed-size primitives/structs/enums plus dynamic
+`bytes`, `str`, and `(vec T)` (u32 length/count followed by data/elements;
+UTF-8 for strings). All messages are checked against a configurable `max_wire`
+bound; fixed messages also get exact length checks; dynamic messages get
+cursor-end/trailing-byte and truncation checks. Zero-size vector elements are
+rejected (avoiding count-only unbounded decode loops), enum padding bytes must
+be zero, and length/count encoders trap on >u32 values. Enum payloads remain
+fixed-size only for now. Generated internal names use a reserved
+`cardinal-wire-` prefix and local names are chosen to avoid parameter
+collisions; generated function/interface name collisions fail generation with
+a clear error. Generated stubs target the interpreter/type-checker; the
+native compiler will need struct/enum/match/bytes/vec codegen before it can
+compile them directly.
 
 ## Stage-1 compiler spike
 

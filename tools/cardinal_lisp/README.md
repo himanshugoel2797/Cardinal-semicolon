@@ -23,10 +23,13 @@ the optional `CRDT` v1 runtime type/interface descriptor format
 interfaces are declared with `(interface Name (op ...) (oneway ...))` and the
 compiler emits `.cardinal_types` metadata when requested.
 
-`ipcgen.py` generates typed IPC client/server stubs, dispatchers, fixed-size
-wire codecs, exact-size validation, and recursive capability validation from
-`interface` metadata. Dynamic `str`/`bytes`/`vec` interface payloads are not
-supported by the fixed-size stub generator yet.
+`ipcgen.py` generates typed IPC client/server stubs, dispatchers, wire codecs
+for primitives/structs/enums plus dynamic `bytes`/`str`/`(vec T)`, exact-size
+or max-wire/cursor-end validation, and recursive capability validation from
+`interface` metadata. `descriptors.py` emits CRDT v2 blobs with schema and
+interface hashes; `c_bridge.py` emits a C header embedding the same descriptor
+blob in `.cardinal_types` for CELF/SysIPC integration (`modules/SysIPC/src/crdt.c`
+validates it on the C side).
 
 `compiler.py` is an early stage-1 backend spike: it emits AT&T x86-64 assembly
 for the integer/bool and `f32`/`f64` core (functions, calls, recursion, control

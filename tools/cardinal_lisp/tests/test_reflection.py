@@ -13,6 +13,9 @@ from descriptors import (  # noqa: E402
     decode_descriptors,
     describe_program,
     encode_descriptors,
+    schema_compatible,
+    interface_compatible,
+    interface_schema_hash_from_desc,
 )
 
 
@@ -146,6 +149,44 @@ class ReflectionTests(unittest.TestCase):
         bad[4] = 99
         with self.assertRaises(DescriptorError):
             decode_descriptors(bytes(bad))
+
+    def test_schema_hashes_and_compatibility(self):
+        a = Program(SOURCE)
+        b = Program(SOURCE)
+        da, db = a.describe(), b.describe()
+        self.assertEqual(da["schema_hash"], db["schema_hash"])
+        self.assertNotEqual(da["schema_hash"], 0)
+        self.assertTrue(schema_compatible(da, db))
+        self.assertTrue(interface_compatible(da, db, "Storage"))
+        self.assertEqual(interface_schema_hash_from_desc(da, "Storage"),
+                         interface_schema_hash_from_desc(db, "Storage"))
+        self.assertFalse(interface_compatible(da, db, "Missing"))
+
+        # Changing an interface signature changes its hash and the overall
+        # schema hash, while an unrelated change leaves the interface hash
+        # stable.
+        changed = Program(SOURCE.replace("-> u32", "-> u64", 1))
+        dc = changed.describe()
+        self.assertNotEqual(da["schema_hash"], dc["schema_hash"])
+        self.assertFalse(interface_compatible(da, dc, "Storage"))
+        self.assertNotEqual(interface_schema_hash_from_desc(da, "Storage"),
+                            interface_schema_hash_from_desc(dc, "Storage"))
+
+        # Decoder returns the same schema/interface hashes.
+        dec = decode_descriptors(a.descriptor_bytes())
+        self.assertEqual(dec["schema_hash"], da["schema_hash"])
+        self.assertEqual(dec["interfaces"][0]["schema_hash"],
+                         da["interfaces"][0]["schema_hash"])
+
+        # Tampering with payload or schema hash is rejected.
+        raw = bytearray(a.descriptor_bytes())
+        raw[-1] ^= 0x01
+        with self.assertRaises(DescriptorError):
+            decode_descriptors(bytes(raw))
+        raw2 = bytearray(a.descriptor_bytes())
+        raw2[8] ^= 0x01
+        with self.assertRaises(DescriptorError):
+            decode_descriptors(bytes(raw2))
 
     def test_compiler_emits_optional_descriptor_section(self):
         compiler_src = """
